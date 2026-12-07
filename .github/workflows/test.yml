@@ -18,12 +18,10 @@ on:
   schedule:
     - cron: "0 7 * * 1"
 
-# What this workflow can claim. It runs the tests this public repository holds,
-# against the fork on upstream 1.0.3. Upstream's private test suites are not
-# public, so no job here runs them and no result here says they passed. The
-# external protocol suites (Dovecot imaptest, Fastmail's JMAP test suite,
-# Apple's CalDAVTester) are deferred to a follow-up plan by the 1.0 upgrade
-# design's scope exclusions; no job runs them either.
+# This workflow runs the public tests in this repository against the fork.
+# Upstream's private test suites are unavailable. The 1.0 upgrade deferred
+# the external protocol suites (Dovecot imaptest, Fastmail's JMAP test suite,
+# Apple's CalDAVTester).
 
 # A newer push to a pull request cancels that pull request's run in progress.
 # Every other trigger (push to main, schedule, manual dispatch) gets a group of
@@ -233,7 +231,7 @@ jobs:
         # UNIT_TEST_FEATURES). `-p http` is ambiguous in this workspace. The
         # gates' configuration test.yml__unit-tests__http-unit-tests is this
         # step; its name and command are the selection move's.
-        run: cargo test -p http@1.0.3 --lib --bins --features test_mode,enterprise
+        run: cargo test -p http@1.1.1 --lib --bins --features test_mode,enterprise
 
   upstream-suites:
     name: Upstream Suites

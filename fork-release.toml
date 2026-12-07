@@ -1,4 +1,4 @@
 # Independent product identity; internal crates retain the upstream compatibility version.
-version = "0.4.0-beta.1"
-upstream_tag = "v1.0.3"
-upstream_commit = "8b32686532d34623e9ce8e1237cf2bed9554af38"
+version = "0.5.0-dev"
+upstream_tag = "v1.1.1"
+upstream_commit = "3adead91f3c87e7415b58c9ed8e6ec05a5dda521"

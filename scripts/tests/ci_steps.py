@@ -132,7 +132,7 @@ STEPS = [
          "SMTP Unit Tests (without enterprise)",
          "cargo test -p smtp --lib --bins --features test_mode", when=None),
     Step("test.yml__unit-tests__http-unit-tests", "unit-tests", "HTTP Unit Tests",
-         "cargo test -p http@1.0.3 --lib --bins --features test_mode,enterprise", when=None),
+         "cargo test -p http@1.1.1 --lib --bins --features test_mode,enterprise", when=None),
     # upstream-suites
     Step("test.yml__upstream-suites__caldav-query-expansion-tests", "upstream-suites",
          "CalDAV Query Expansion Tests", "cargo test -p tests 'webdav::cal_query::' -- --nocapture",

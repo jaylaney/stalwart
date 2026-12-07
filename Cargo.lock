@@ -345,7 +345,7 @@ dependencies = [
  "serde",
  "serde_json",
  "url",
- "webpki-roots 1.0.11",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -740,7 +740,7 @@ checksum = "dbe8358268799ebb3e4df23cb9d47f4c72bbc4f5247e2fa6a1bf7b6c0baea220"
 dependencies = [
  "async-stream",
  "base64 0.22.1",
- "bitflags 2.13.2",
+ "bitflags",
  "bollard-buildkit-proto",
  "bollard-stubs",
  "bytes",
@@ -758,7 +758,7 @@ dependencies = [
  "log",
  "num",
  "pin-project-lite",
- "rand 0.10.3",
+ "rand 0.10.4",
  "rustls",
  "rustls-native-certs",
  "rustls-pki-types",
@@ -2309,7 +2309,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee93edf3c501f0035bbeffeccfed0b79e14c311f12195ec0e661e114a0f60da4"
 dependencies = [
  "portable-atomic",
- "rand 0.10.3",
+ "rand 0.10.4",
  "web-time",
 ]
 
@@ -3170,7 +3170,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
- "webpki-roots 1.0.11",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -4992,7 +4992,7 @@ version = "0.10.81"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77823a27f0babb03091cb9ed9ef80af3b39dbc82f97e8fa530374b7dafd87a45"
 dependencies = [
- "bitflags 2.13.2",
+ "bitflags",
  "cfg-if",
  "foreign-types",
  "libc",
@@ -5928,7 +5928,6 @@ dependencies = [
 
 [[package]]
 name = "rand"
-<<<<<<< HEAD
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9ef1d0d795eb7d84685bca4f72f3649f064e6641543d3a8c415898726a57b41"
@@ -5939,10 +5938,7 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.10.3"
-=======
 version = "0.10.4"
->>>>>>> 3adead91f3c87e7415b58c9ed8e6ec05a5dda521
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f6fa277c67e6ea590466f04c3fe82cb509f0864fe470643e5570de9514a9b11"
 dependencies = [
@@ -6245,7 +6241,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-streams 0.4.2",
  "web-sys",
- "webpki-roots 1.0.11",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -6659,13 +6655,8 @@ dependencies = [
  "md5",
  "memchr",
  "quick-xml 0.42.0",
-<<<<<<< HEAD
- "rand 0.10.3",
- "reqwest 0.13.5",
-=======
  "rand 0.10.4",
- "reqwest",
->>>>>>> 3adead91f3c87e7415b58c9ed8e6ec05a5dda521
+ "reqwest 0.13.5",
  "tokio",
 ]
 
@@ -7041,7 +7032,7 @@ checksum = "a22144e767da4ddd8416dbf383700542ffd8a5dc493dfecedfe1fe3ad03c98ae"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -7599,11 +7590,7 @@ dependencies = [
 
 [[package]]
 name = "stalwart"
-<<<<<<< HEAD
-version = "0.4.0-beta.1"
-=======
-version = "1.1.1"
->>>>>>> 3adead91f3c87e7415b58c9ed8e6ec05a5dda521
+version = "0.5.0-dev"
 dependencies = [
  "common",
  "coordinator",
@@ -7943,7 +7930,7 @@ dependencies = [
  "form_urlencoded",
  "futures",
  "groupware",
- "http 1.0.3",
+ "http 1.1.1",
  "http_proto",
  "hyper",
  "hyper-util",
@@ -8638,13 +8625,8 @@ dependencies = [
  "dyn-clone",
  "futures",
  "pin-project",
-<<<<<<< HEAD
- "rand 0.10.3",
- "reqwest 0.13.5",
-=======
  "rand 0.10.4",
- "reqwest",
->>>>>>> 3adead91f3c87e7415b58c9ed8e6ec05a5dda521
+ "reqwest 0.13.5",
  "serde",
  "serde_json",
  "time",
@@ -8912,7 +8894,7 @@ dependencies = [
  "encodify",
  "hkdf 0.13.0",
  "hmac 0.13.0",
- "rand 0.10.3",
+ "rand 0.10.4",
  "rkyv",
  "sha2 0.11.1",
  "subtle",

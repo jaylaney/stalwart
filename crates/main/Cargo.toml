@@ -7,11 +7,7 @@ homepage = "https://stalw.art"
 keywords = ["imap", "jmap", "smtp", "email", "mail", "webdav", "server"]
 categories = ["email"]
 license = "AGPL-3.0-only OR LicenseRef-SEL"
-<<<<<<< HEAD
-version = "0.4.0-beta.1"
-=======
-version = "1.1.1"
->>>>>>> 3adead91f3c87e7415b58c9ed8e6ec05a5dda521
+version = "0.5.0-dev"
 edition = "2024"
 
 [[bin]]

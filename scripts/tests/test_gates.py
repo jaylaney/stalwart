@@ -752,8 +752,8 @@ class WorkflowTests(unittest.TestCase):
 
     def test_a_dropped_feature_fails(self):
         problems = self.edited(
-            "run: cargo test -p http@1.0.3 --lib --bins --features test_mode,enterprise",
-            "run: cargo test -p http@1.0.3 --lib --bins --features test_mode")
+            "run: cargo test -p http@1.1.1 --lib --bins --features test_mode,enterprise",
+            "run: cargo test -p http@1.1.1 --lib --bins --features test_mode")
         self.assertReports(problems, "'HTTP Unit Tests'", "command is")
         problems = self.edited("run: cargo test -p smtp --lib --bins --features test_mode",
                                "run: cargo test -p smtp --lib --bins")
