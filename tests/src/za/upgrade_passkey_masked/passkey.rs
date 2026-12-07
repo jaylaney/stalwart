@@ -242,8 +242,9 @@ pub(super) async fn protected_registration_refused(test: &TestServer) {
 }
 
 pub(super) async fn registration_options_current_secret_is_not_traced(test: &TestServer) {
-    const WRONG_SECRET: &str = "upgrade-passkey-wrong-secret-fixture";
-    const MIXED_ECHO: &str = "upgrade-passkey-mixed-echo-control";
+    // Project owner decision, 2026-12-07: ordinary accounts keep upstream's
+    // request-body tracing; only a key account's JMAP bodies stay untraced.
+    const ORDINARY_SECRET: &str = "upgrade-passkey-ordinary-secret-control";
     const PLAIN_ECHO: &str = "upgrade-passkey-plain-echo-control";
     let admin = test.account("admin@example.com");
     let owner = admin
@@ -255,33 +256,55 @@ pub(super) async fn registration_options_current_secret_is_not_traced(test: &Tes
             user_permissions(),
         )
         .await;
+    let key = admin
+        .create_key_user_account(
+            "upgrade-passkey-trace-key@example.com",
+            STRONG,
+            "Passkey registration key trace fixture",
+            &[],
+            user_permissions(),
+        )
+        .await;
 
-    let traced = Traced::start(&[EventType::Http(HttpEvent::RequestBody)]);
-    let mixed = owner
+    let traced = Traced::start(&[
+        EventType::Http(HttpEvent::RequestBody),
+        EventType::Http(HttpEvent::ResponseBody),
+    ]);
+    // The key account sends its own current password.
+    let refused = key
         .jmap_method_calls(json!([
             ["x:Passkey/registrationOptions", {
-                "accountId": owner.id(), "currentSecret": WRONG_SECRET,
-            }, "fixture-options"],
-            ["Core/echo", {"fixture": MIXED_ECHO}, "fixture-mixed-echo"],
+                "accountId": key.id(), "currentSecret": STRONG,
+            }, "fixture-key-options"],
         ]))
         .await;
-    let control = owner
-        .jmap_method_call("Core/echo", json!({"fixture": PLAIN_ECHO}))
+    let ordinary = owner
+        .jmap_method_calls(json!([
+            ["x:Passkey/registrationOptions", {
+                "accountId": owner.id(), "currentSecret": ORDINARY_SECRET,
+            }, "fixture-options"],
+            ["Core/echo", {"fixture": PLAIN_ECHO}, "fixture-plain-echo"],
+        ]))
         .await;
     let events = traced.finish().await;
-    assert_eq!(mixed.call_id_at(0), "fixture-options");
-    assert_eq!(mixed.error_type_at(0), Some("forbidden"));
-    assert_eq!(mixed.name_at(1), "Core/echo");
-    assert_eq!(mixed.call_id_at(1), "fixture-mixed-echo");
-    assert_eq!(mixed.response_at(1)["fixture"], MIXED_ECHO);
-    assert_eq!(control.method_response()["fixture"], PLAIN_ECHO);
-    assert!(events.iter().any(|event| event.text.contains(PLAIN_ECHO)));
+    assert_eq!(refused.call_id_at(0), "fixture-key-options");
+    assert_eq!(refused.error_type_at(0), Some("forbidden"));
+    assert_eq!(ordinary.call_id_at(0), "fixture-options");
+    assert_eq!(ordinary.error_type_at(0), Some("forbidden"));
+    assert_eq!(ordinary.response_at(1)["fixture"], PLAIN_ECHO);
     assert!(
         events
             .iter()
-            .all(|event| !event.text.contains(WRONG_SECRET)),
-        "registration currentSecret appeared in the HTTP request-body trace"
+            .any(|event| event.typ == EventType::Http(HttpEvent::RequestBody)
+                && event.text.contains(ORDINARY_SECRET)
+                && event.text.contains(PLAIN_ECHO)),
+        "an ordinary account's JMAP request body is traced as upstream traces it"
     );
+    assert!(
+        events.iter().all(|event| !event.text.contains(STRONG)),
+        "a key account's password appeared in an HTTP body trace"
+    );
+    admin.destroy_account(key).await;
     admin.destroy_account(owner).await;
 }
 
@@ -296,7 +319,7 @@ async fn registration_options(caller: &Account, owner: &Account) -> JmapResponse
         .await
 }
 
-async fn register(owner: &Account) -> (SoftwareAuthenticator, Id, String) {
+pub(super) async fn register(owner: &Account) -> (SoftwareAuthenticator, Id, String) {
     let (challenge, user_handle) = owner_registration_parameters(owner).await;
     let authenticator = SoftwareAuthenticator::new().unwrap();
     let registration = authenticator
@@ -509,7 +532,7 @@ pub(super) async fn post_form(path: &str, form: &[(&str, &str)]) -> Value {
         .expect("OAuth form response JSON")
 }
 
-async fn grants(test: &TestServer, owner: &Account) -> Vec<Id> {
+pub(super) async fn grants(test: &TestServer, owner: &Account) -> Vec<Id> {
     test.server
         .registry()
         .query::<Vec<Id>>(

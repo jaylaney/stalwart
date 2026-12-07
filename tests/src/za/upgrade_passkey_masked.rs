@@ -15,8 +15,8 @@ use crate::{
 use nlp::language::Language;
 use registry::{
     schema::{
-        prelude::{Object, ObjectType},
-        structs::MaskedEmail,
+        prelude::{Object, ObjectInner, ObjectType},
+        structs::{Account as RegistryAccount, MaskedEmail, UserAccount},
     },
     types::{datetime::UTCDateTime, id::ObjectId},
 };
@@ -43,14 +43,17 @@ pub(super) async fn upgrade_passkey_and_masked_setup(test: &TestServer) {
     passkey::registration_options_current_secret_is_not_traced(test).await;
     passkey::protected_registration_refused(test).await;
     passkey_state::existing_passkey_record_policy(test).await;
+    passkey_state::login_recheck_refuses_account_protected_mid_login(test).await;
     transactions::masked_writer_and_setup_commit_orders(test).await;
     transactions::setup_account_revision_commit_orders(test).await;
     transactions::passkey_registration_and_setup_commit_orders(test).await;
     transactions::stale_account_read_preserves_winning_issuance(test).await;
+    transactions::withdrawn_issuance_answers_blocker(test).await;
     transactions::markerless_pending_with_password_is_withdrawn(test).await;
     transactions::withdrawal_reports_retry_after_account_churn(test).await;
     masked::impersonated_writes_use_stored_owner(test).await;
     masked::ordinary_masked_delivery_and_scheduling(test).await;
+    masked::protected_owner_masked_address_is_withheld(test).await;
 }
 
 async fn masked_addresses_block_setup(test: &TestServer) {
@@ -193,6 +196,37 @@ async fn delete_masked_fixture(test: &TestServer, id: Id) {
             .await
             .unwrap(),
         RegistryWriteResult::Success(id),
+    );
+}
+
+/// Instrumented fixture setup: edits the stored Account row directly, without
+/// the registry's JMAP validation or policy. Used only to plant state the
+/// public paths refuse to create.
+async fn edit_account_fixture(
+    test: &TestServer,
+    owner: &Account,
+    edit: impl FnOnce(&mut UserAccount),
+) {
+    let registry = test.server.registry();
+    let old = registry
+        .get(ObjectId::new(ObjectType::Account, owner.id()))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut object = old.clone();
+    let ObjectInner::Account(account) = &mut object.inner else {
+        unreachable!()
+    };
+    let RegistryAccount::User(account) = account.as_mut() else {
+        unreachable!()
+    };
+    edit(account);
+    assert_eq!(
+        registry
+            .write(RegistryWrite::update(owner.id(), &object, &old))
+            .await
+            .unwrap(),
+        RegistryWriteResult::Success(owner.id())
     );
 }
 

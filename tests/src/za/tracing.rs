@@ -529,8 +529,8 @@ async fn login_wrong_password(user: &str) -> reqwest::Response {
         .unwrap()
 }
 
-/// POST a truncated `Core/echo` call carrying `canary` to `/jmap`.
-/// The error retains the request failure type without echoing the input.
+/// POST a truncated `Core/echo` call carrying `canary` to `/jmap`. The
+/// parser rejects it, and its error echoes the body it could not parse.
 async fn jmap_malformed(user: &str, secret: &str, canary: &str) {
     let response = http_client()
         .post(format!("{SERVER_URL}/jmap"))
@@ -543,7 +543,6 @@ async fn jmap_malformed(user: &str, secret: &str, canary: &str) {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert!(!response.text().await.unwrap().contains(canary));
 }
 
 /// Upload a `text/plain` blob carrying `canary` to `account_id`.
@@ -831,8 +830,8 @@ pub async fn test(test: &mut TestServer) {
 
     // The test server configures no tracer, so the two Trace-level events
     // are not emitted at all until something declares interest in them.
-    // Capture both the class of a failed parse and method errors that can
-    // quote the arguments of ordinary calls.
+    // `jmap.not-request` carries the body the JMAP parser rejected, and
+    // `jmap.invalid-arguments` a method call's rejected arguments.
     // The negative assertions below are bounded by these event types: an
     // address traced through an unsubscribed event type is not caught.
     let mut traced = vec![
@@ -874,10 +873,11 @@ pub async fn test(test: &mut TestServer) {
     // `x:AccountPassword/set`), so neither side of its exchange is traced.
     jmap_echo("key1@example.com", STRONG, KEY_JMAP_CANARY).await;
     jmap_echo(plain.name(), plain.secret(), PLAIN_JMAP_CANARY).await;
-    // Malformed request bodies can contain credentials and are not traced.
+    // A malformed or truncated body is echoed by the parser's error.
     jmap_malformed("key1@example.com", STRONG, KEY_BAD_CANARY).await;
     jmap_malformed(plain.name(), plain.secret(), PLAIN_BAD_CANARY).await;
-    // WebSocket errors keep the existing client replies and use safe trace details.
+    // The same over a WebSocket: the error frame and the trace both carry
+    // the parser's error.
     let key_ws_reply = ws_malformed("key1@example.com", STRONG, KEY_WS_CANARY).await;
     let plain_ws_reply = ws_malformed(plain.name(), plain.secret(), PLAIN_WS_CANARY).await;
     // A well-formed request whose method arguments do not parse: the
@@ -1122,7 +1122,6 @@ pub async fn test(test: &mut TestServer) {
             .join("\n")
     };
     let invalid_arguments = traced_as(EventType::Jmap(JmapEvent::InvalidArguments));
-    let invalid_request = traced_as(EventType::Jmap(JmapEvent::NotRequest));
     let unknown_method = traced_as(EventType::Jmap(JmapEvent::UnknownMethod));
     let result_reference = traced_as(EventType::Jmap(JmapEvent::InvalidResultReference));
     // Positive control: the subscriber works and plain traffic is traced.
@@ -1134,19 +1133,17 @@ pub async fn test(test: &mut TestServer) {
         all.contains(PLAIN_JMAP_CANARY),
         "no plain-account JMAP trace captured: {all}"
     );
-    assert!(invalid_request.contains("invalid JMAP request"));
     assert!(
-        !all.contains(PLAIN_BAD_CANARY),
-        "ordinary malformed JMAP body reached a trace"
+        all.contains(PLAIN_BAD_CANARY),
+        "no plain-account malformed JMAP trace captured: {all}"
     );
     assert!(
         all.contains(PLAIN_UPLOAD_CANARY),
         "no plain-account upload trace captured: {all}"
     );
-    assert!(invalid_request.contains("Failed to parse WebSocket message"));
     assert!(
-        !all.contains(PLAIN_WS_CANARY),
-        "ordinary malformed WebSocket input reached a trace"
+        all.contains(PLAIN_WS_CANARY),
+        "no plain-account malformed WebSocket trace captured: {all}"
     );
     assert!(
         plain_ws_reply.contains(PLAIN_WS_CANARY),

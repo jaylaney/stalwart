@@ -412,7 +412,7 @@ impl CacheInvalidationBuilder {
         current: &List<Credential>,
         new: &List<Credential>,
     ) {
-        if (password_secret(current) != password_secret(new) || passkey_removed(current, new))
+        if (password_secret(current) != password_secret(new) || is_passkey_removed(current, new))
             && !self.revoke_oauth_grants.contains(&account_id)
         {
             self.revoke_oauth_grants.push(account_id);
@@ -465,7 +465,7 @@ impl Server {
             if let Err(err) = self.revoke_oauth_grants(account_id, &mut changes).await {
                 trc::error!(
                     err.account_id(account_id)
-                        .details("Failed to revoke OAuth grants after a credential change")
+                        .details("Failed to revoke OAuth grants after a password change")
                         .caused_by(trc::location!())
                 );
             }
@@ -897,22 +897,17 @@ fn password_secret(credentials: &List<Credential>) -> Option<&str> {
     })
 }
 
-fn passkey_removed(current: &List<Credential>, new: &List<Credential>) -> bool {
-    current
+fn passkey_ids(credentials: &List<Credential>) -> impl Iterator<Item = Id> + '_ {
+    credentials
         .iter()
         .filter_map(|credential| match credential {
-            Credential::Passkey(passkey) => Some(passkey),
+            Credential::Passkey(passkey) => Some(passkey.credential_id),
             _ => None,
         })
-        .any(|previous| {
-            !new.iter().any(|credential| {
-                matches!(credential, Credential::Passkey(passkey)
-                if passkey.credential_id == previous.credential_id
-                    && passkey.key_id == previous.key_id
-                    && passkey.public_key == previous.public_key
-                    && passkey.algorithm == previous.algorithm)
-            })
-        })
+}
+
+fn is_passkey_removed(current: &List<Credential>, new: &List<Credential>) -> bool {
+    passkey_ids(current).any(|id| !passkey_ids(new).any(|new_id| new_id == id))
 }
 
 #[cfg(all(test, stalwart_tests))]

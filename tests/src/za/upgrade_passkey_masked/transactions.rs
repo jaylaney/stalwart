@@ -6,7 +6,7 @@
 
 use super::{
     CREDENTIALS_CONFLICT, MASKED_CONFLICT, assert_conflict, delete_masked_fixture,
-    insert_masked_fixture,
+    edit_account_fixture, insert_masked_fixture,
     passkey::{destroy, public_only_registration, submit_registration},
     setup_token_response,
 };
@@ -22,7 +22,7 @@ use common::za::test_hooks::{
 use registry::{
     schema::{
         prelude::{ObjectInner, ObjectType},
-        structs::Account as RegistryAccount,
+        structs::{Account as RegistryAccount, Credential, PasswordCredential},
     },
     types::id::ObjectId,
 };
@@ -365,6 +365,82 @@ pub(super) async fn stale_account_read_preserves_winning_issuance(test: &TestSer
         account.revision
     );
     assert_conflict(response, "conflict");
+    admin.destroy_account(owner).await;
+}
+
+/// Issuer A has written its pending record and is parked before its marker
+/// write. Issuer B withdraws that record because a password appeared, and A
+/// then answers the same blocker; a pure rotation still answers "conflict".
+pub(super) async fn withdrawn_issuance_answers_blocker(test: &TestServer) {
+    let admin = test.account("admin@example.com");
+    let owner = passwordless(
+        admin,
+        "upgrade-passkey-withdrawn-issuance-owner@example.com",
+    )
+    .await;
+    let id = owner.id().document_id();
+    let first = HookParked::start(id, set_setup_token_marker_pause, {
+        let (admin, owner) = (admin.clone(), owner.clone());
+        async move { setup_token_response(&admin, &owner).await }
+    })
+    .await;
+    assert_eq!(
+        test.server
+            .za_vault_record(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .record
+            .state,
+        VaultState::PendingSetup
+    );
+    // Instrumented fixture setup: a password credential appears on the
+    // Account while A's markerless record is pending.
+    edit_account_fixture(test, &owner, |account| {
+        let credential_id = Id::new(account.next_credential_id());
+        account
+            .credentials
+            .push(Credential::Password(PasswordCredential {
+                credential_id,
+                secret: "$fixture$not-a-password-hash".to_owned(),
+                ..Default::default()
+            }));
+    })
+    .await;
+    assert_conflict(
+        setup_token_response(admin, &owner).await,
+        CREDENTIALS_CONFLICT,
+    );
+    assert!(test.server.za_vault_record(id).await.unwrap().is_none());
+    assert_conflict(first.finish().await, CREDENTIALS_CONFLICT);
+    assert!(test.server.za_vault_record(id).await.unwrap().is_none());
+    let row = account_row(test, &owner).await;
+    assert!(row.password_credential().unwrap().secret != ZA_MARKER);
+    assert_eq!(row.credentials.len(), 1);
+    admin.destroy_account(owner).await;
+
+    let owner = passwordless(admin, "upgrade-passkey-rotated-issuance-owner@example.com").await;
+    let id = owner.id().document_id();
+    let first = HookParked::start(id, set_setup_token_marker_pause, {
+        let (admin, owner) = (admin.clone(), owner.clone());
+        async move { setup_token_response(&admin, &owner).await }
+    })
+    .await;
+    assert_eq!(setup_token_response(admin, &owner).await.status, 200);
+    let winner = test.server.za_vault_record(id).await.unwrap().unwrap();
+    assert_conflict(first.finish().await, "conflict");
+    assert_eq!(
+        test.server.za_vault_record(id).await.unwrap().unwrap().cas,
+        winner.cas
+    );
+    assert!(
+        account_row(test, &owner)
+            .await
+            .password_credential()
+            .unwrap()
+            .secret
+            == ZA_MARKER
+    );
     admin.destroy_account(owner).await;
 }
 

@@ -860,7 +860,9 @@ async fn za_setup_token(server: &Server, request: SetupTokenRequest) -> trc::Res
         #[cfg(feature = "test_mode")]
         common::za::setup_token_marker_pause_point(account_id).await;
         let Some(pending) = za_read_own_issuance(server, account_id, &record).await? else {
-            return Ok(conflict("conflict"));
+            // Another issuer replaced or withdrew this record. Answer the
+            // blocker that withdrawal applied, or "conflict" for a rotation.
+            return za_setup_token_conflict(server, account_id, "conflict").await;
         };
 
         let mut account = reg.account.clone();
@@ -1100,6 +1102,8 @@ async fn za_assert_no_data(server: &Server, account_id: u32) -> trc::Result<Opti
     if server.za_has_calendar_search_terms(account_id).await? {
         return Ok(Some(conflict("account already holds calendar data")));
     }
+    // Passkeys and masked addresses. These registry reads are not fresh reads
+    // on FoundationDB, the class of ruling R62's A4 limit; same recorded limit.
     if za_registry_account(server, account_id)
         .await?
         .is_some_and(|reg| reg.account.passkeys().next().is_some())

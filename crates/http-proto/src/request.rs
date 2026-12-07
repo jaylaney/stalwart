@@ -28,40 +28,13 @@ pub async fn fetch_body(
     max_size: usize,
     session_id: u64,
 ) -> Option<Vec<u8>> {
-    fetch_body_inner(req, max_size, session_id, true)
-        .await
-        .map(|(bytes, _)| bytes)
+    fetch_body_inner(req, max_size, session_id, true).await
 }
 
 /// Like `fetch_body`, but never emits `HttpEvent::RequestBody`: for bodies
 /// that carry passwords, tokens or recovery keys.
 pub async fn fetch_body_untraced(req: &mut HttpRequest, max_size: usize) -> Option<Vec<u8>> {
-    fetch_body_deferred_trace(req, max_size)
-        .await
-        .map(|(bytes, _)| bytes)
-}
-
-/// Read a body before deciding whether to trace it. The second value is
-/// false if a body frame could not be read and the bytes may be incomplete.
-pub async fn fetch_body_deferred_trace(
-    req: &mut HttpRequest,
-    max_size: usize,
-) -> Option<(Vec<u8>, bool)> {
     fetch_body_inner(req, max_size, 0, false).await
-}
-
-pub fn trace_request_body(req: &HttpRequest, session_id: u64, bytes: &[u8]) {
-    trc::event!(
-        Http(trc::HttpEvent::RequestBody),
-        SpanId = session_id,
-        Headers = req
-            .headers()
-            .iter()
-            .map(|(k, v)| traced_header(k, v))
-            .collect::<Vec<_>>(),
-        Contents = CompactString::from(std::str::from_utf8(bytes).unwrap_or("[binary data]")),
-        Size = bytes.len(),
-    );
 }
 
 /// A request header as recorded in `HttpEvent::RequestBody`. Credential
@@ -123,7 +96,7 @@ async fn fetch_body_inner(
     max_size: usize,
     session_id: u64,
     trace: bool,
-) -> Option<(Vec<u8>, bool)> {
+) -> Option<Vec<u8>> {
     let declared = req
         .body()
         .size_hint()
@@ -131,12 +104,7 @@ async fn fetch_body_inner(
         .and_then(|len| usize::try_from(len).ok())
         .filter(|&len| max_size == 0 || len <= max_size);
     let mut bytes = Vec::new();
-    let mut complete = true;
-    while let Some(frame) = req.frame().await {
-        let Ok(frame) = frame else {
-            complete = false;
-            break;
-        };
+    while let Some(Ok(frame)) = req.frame().await {
         if let Some(data) = frame.data_ref() {
             let len = bytes.len() + data.len();
             if len <= max_size || max_size == 0 {
@@ -183,10 +151,23 @@ async fn fetch_body_inner(
         }
     }
 
-    if trace {
-        trace_request_body(req, session_id, &bytes);
+    if !trace {
+        return bytes.into();
     }
-    Some((bytes, complete))
+
+    trc::event!(
+        Http(trc::HttpEvent::RequestBody),
+        SpanId = session_id,
+        Headers = req
+            .headers()
+            .iter()
+            .map(|(k, v)| traced_header(k, v))
+            .collect::<Vec<_>>(),
+        Contents = CompactString::from(std::str::from_utf8(&bytes).unwrap_or("[binary data]")),
+        Size = bytes.len(),
+    );
+
+    bytes.into()
 }
 
 #[cfg(test)]

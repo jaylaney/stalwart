@@ -11,21 +11,27 @@ use crate::{
         jmap::JmapResponse,
         server::TestServer,
         smtp::SmtpConnection,
-        smtp_sink::SinkMessage,
+        smtp_sink::{SinkMessage, sink},
         webdav::DummyWebDavClient,
-        za::{inbox_ids, new_inbox_items, trigger_drain, wait_for_delivery, wait_for_queue},
+        za::{
+            inbox_ids, new_inbox_items, trigger_drain, wait_for_delivery, wait_for_queue,
+            za_setup_token,
+        },
     },
     za::{
         STRONG,
         drain::DrainOn,
-        fanout::NO_REPLY,
+        fanout::{NO_REPLY, attendee_statuses},
         imip::{self, event, is_request_for, itip_mail},
         mail::{self, metadata_rows},
         uid_lease::put,
         user_permissions,
     },
 };
-use common::{network::RcptResolution, za::imip::ZaMailClass};
+use common::{
+    network::{RcptResolution, masked::MaskedAddress},
+    za::imip::ZaMailClass,
+};
 use hyper::StatusCode;
 use registry::{
     schema::{
@@ -319,6 +325,104 @@ pub(super) async fn ordinary_masked_delivery_and_scheduling(test: &TestServer) {
     }
     admin.destroy_account(recipient).await;
     admin.destroy_account(organizer).await;
+}
+
+/// `za_masked_mail_class`'s protected-owner branch: an enabled, unexpired
+/// masked record on a domain its owner holds is withheld once the owner is
+/// pending or enrolled, and an iMIP fan-out to it records 5.1 and mails
+/// nothing. The records are inserted directly as fixture setup, since
+/// creation is refused for protected owners.
+pub(super) async fn protected_owner_masked_address_is_withheld(test: &TestServer) {
+    let admin = test.account("admin@example.com");
+    let pending = admin
+        .create_passwordless_user_account(
+            "upgrade-masked-protected-pending@example.com",
+            STRONG,
+            "Masked protected pending owner",
+            &[],
+            user_permissions(),
+        )
+        .await;
+    // Ordinary control on the same owner and an identical record.
+    let control = insert_masked_fixture(test, &pending, true, None).await;
+    assert_eq!(
+        test.server
+            .za_mail_class(&masked_address(control))
+            .await
+            .unwrap(),
+        ZaMailClass::Account(pending.id().document_id())
+    );
+    delete_masked_fixture(test, control).await;
+    za_setup_token(admin, pending.name()).await;
+    let enrolled = admin
+        .create_key_user_account(
+            "upgrade-masked-protected-enrolled@example.com",
+            STRONG,
+            "Masked protected enrolled owner",
+            &[],
+            user_permissions(),
+        )
+        .await;
+    let organizer = admin
+        .create_key_user_account(
+            "upgrade-masked-protected-organizer@example.com",
+            STRONG,
+            "Masked protected organizer",
+            &[],
+            user_permissions(),
+        )
+        .await;
+    let calendar = DummyWebDavClient::new(
+        organizer.id().document_id(),
+        organizer.name(),
+        STRONG,
+        organizer.name(),
+    );
+    for (case, owner) in [("pending", &pending), ("enrolled", &enrolled)] {
+        let owner_id = owner.id().document_id();
+        assert!(test.server.za_is_protected_account(owner_id).await.unwrap());
+        let masked_id = insert_masked_fixture(test, owner, true, None).await;
+        let email = masked_address(masked_id);
+        assert_eq!(
+            test.server.za_mail_class(&email).await.unwrap(),
+            ZaMailClass::Withheld
+        );
+
+        sink().clear();
+        let before = mail::message_ids(test, owner_id).await;
+        let uid = format!("upgrade-masked-protected-{case}");
+        let href = format!(
+            "/dav/cal/{}/default/{uid}.ics",
+            organizer.name().replace('@', "%40")
+        );
+        assert_eq!(
+            put(
+                organizer.name(),
+                STRONG,
+                href.clone(),
+                event(&uid, organizer.name(), &[&email], 0, ""),
+            )
+            .await,
+            201
+        );
+        wait_for_queue(test).await;
+        assert_eq!(attendee_statuses(&calendar, &href, &email).await, ["5.1"]);
+        assert!(sink().messages().is_empty(), "nothing is mailed");
+        assert_eq!(mail::message_ids(test, owner_id).await, before);
+
+        calendar
+            .request_with_headers("DELETE", &href, [NO_REPLY], "")
+            .await
+            .with_status(StatusCode::NO_CONTENT);
+        delete_masked_fixture(test, masked_id).await;
+    }
+    admin.destroy_account(organizer).await;
+    admin.destroy_account(enrolled).await;
+    admin.destroy_account(pending).await;
+}
+
+fn masked_address(id: Id) -> String {
+    MaskedAddress::generate(id.id(), None, "upgrade", "example.com")
 }
 
 async fn assert_one_request(test: &TestServer, owner: u32, before: &[u32], uid: &str) {

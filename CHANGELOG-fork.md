@@ -12,6 +12,18 @@ Apps using revoked grants will ask you to sign in again. If grant cleanup encoun
 error, the server logs it and can still report that the passkey was removed. Any grants left in
 the store can remain usable.
 
+Ordinary accounts keep upstream's request-body tracing. With body tracing enabled, an ordinary
+account's password sent to `x:Passkey/registrationOptions` appears in `HttpEvent::RequestBody`,
+as `x:AccountPassword/set` already does. Key accounts' JMAP bodies stay untraced. (Project owner
+decision, 2026-12-07.)
+
+Operator note: if `setup-token` stops after writing its pending record (a crash, or its
+`setup-token cleanup incomplete, retry` answer), an account that also holds a password can keep a
+pending record without a marker. Until it is withdrawn, the account is treated as a zero-access
+account for passkey sign-in and registration, masked-address changes and invitations to its masked
+addresses. Run `setup-token` for the account again: it answers `account already has credentials`
+and withdraws the stale record.
+
 ## 0.4.0-beta.1 — 2026-11-21
 
 Immutable tag: `fork-v0.4.0-beta.1`; GitHub prerelease title `release-0.4.0-beta-1`. A limited

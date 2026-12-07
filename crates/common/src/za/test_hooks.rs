@@ -147,6 +147,9 @@
 //!   validated and before its revision-checked Account write.
 //! - `MASKED_REGISTRY_COMMIT_PAUSE`: immediately before a masked registry
 //!   mutation's fenced write, keyed by the target owner.
+//! - `PASSKEY_LOGIN_PAUSE`: in OAuth passkey sign-in after the passkey was
+//!   authenticated and before the login handler's own protected-account
+//!   check, keyed by the account (`http::auth::oauth::auth`).
 //! - `FORCE_SQL_STORE`: `setup-token` answers as on PostgreSQL or MySQL
 //!   (mail spec 6.1).
 //! - `INDEX_WRITE_PAUSE`: in the index worker after a pass's documents are
@@ -342,6 +345,7 @@ static SETUP_TOKEN_WITHDRAW_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 static SETUP_TOKEN_MARKER_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 static PASSKEY_REGISTRATION_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 static MASKED_REGISTRY_COMMIT_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+static PASSKEY_LOGIN_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 
 pub static INDEX_WRITE_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 
@@ -556,6 +560,10 @@ pub fn set_masked_registry_commit_pause(pause: Option<Arc<Pause>>) {
     set_slot(&MASKED_REGISTRY_COMMIT_PAUSE, pause);
 }
 
+pub fn set_passkey_login_pause(pause: Option<Arc<Pause>>) {
+    set_slot(&PASSKEY_LOGIN_PAUSE, pause);
+}
+
 pub fn set_index_write_pause(pause: Option<Arc<Pause>>) {
     set_slot(&INDEX_WRITE_PAUSE, pause);
 }
@@ -747,6 +755,10 @@ pub async fn passkey_registration_pause_point(account_id: u32) {
 
 pub async fn masked_registry_commit_pause_point(owner_id: u32) {
     wait(take_for(&MASKED_REGISTRY_COMMIT_PAUSE, owner_id)).await;
+}
+
+pub async fn passkey_login_pause_point(account_id: u32) {
+    wait(take_for(&PASSKEY_LOGIN_PAUSE, account_id)).await;
 }
 
 pub async fn index_write_pause_point(account_id: u32) {

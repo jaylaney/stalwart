@@ -31,8 +31,9 @@ use common::{
             supported_scopes,
         },
         passkey::{
-            PASSKEY_TIMEOUT_MS, PasskeyCeremony, PasskeyRp, assertion::PasskeyAssertion,
-            server::PasskeySignIn,
+            PASSKEY_TIMEOUT_MS, PasskeyCeremony, PasskeyRp,
+            assertion::PasskeyAssertion,
+            server::{PASSKEY_PROTECTED_REASON, PasskeySignIn},
         },
     },
 };
@@ -724,10 +725,19 @@ async fn authenticate_login(
                 .await
             {
                 Ok(PasskeySignIn::Authenticated(access_token)) => {
-                    if server
-                        .za_is_protected_account(access_token.account_id())
-                        .await?
-                    {
+                    let account_id = access_token.account_id();
+                    #[cfg(feature = "test_mode")]
+                    common::za::passkey_login_pause_point(account_id).await;
+                    // The passkey verifier refuses protected accounts itself;
+                    // this recheck covers an account that became protected
+                    // after that check and before the login completes.
+                    if server.za_is_protected_account(account_id).await? {
+                        trc::event!(
+                            Auth(trc::AuthEvent::Failed),
+                            AccountId = account_id,
+                            SpanId = session.session_id,
+                            Reason = PASSKEY_PROTECTED_REASON,
+                        );
                         return Ok(Err(LoginResponse::Failure));
                     }
                     (access_token, None)

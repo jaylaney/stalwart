@@ -13,6 +13,11 @@ use registry::schema::{enums::Permission, structs};
 use std::net::IpAddr;
 use store::dispatch::lookup::KeyValue;
 
+/// The fixed reason traced when a recognized passkey signs in to an account
+/// that is pending or enrolled as a zero-access account.
+pub const PASSKEY_PROTECTED_REASON: &str =
+    "Passkey sign-in is unavailable for zero-access accounts";
+
 pub enum PasskeySignIn {
     Authenticated(AccessToken),
     UnknownCredential,
@@ -103,14 +108,6 @@ impl Server {
                 .reason("Passkey challenge expired or already used"));
         }
 
-        if self.za_is_protected_account(account_id).await? {
-            return Err(trc::AuthEvent::Failed
-                .into_err()
-                .ctx(trc::Key::AccountId, account_id)
-                .ctx(trc::Key::SpanId, session_id)
-                .reason("Passkey sign-in is unavailable for zero-access accounts"));
-        }
-
         let Some(account) = self
             .za_read_account(account_id)
             .await?
@@ -160,6 +157,18 @@ impl Server {
                 .ctx(trc::Key::AccountId, account_id)
                 .ctx(trc::Key::Id, credential_id)
                 .ctx(trc::Key::SpanId, session_id));
+        }
+
+        // Zero-access policy: only a recognized credential whose signature
+        // verified reaches this refusal, so an unrecognized one answers as it
+        // does for an ordinary account. The challenge is already consumed.
+        if self.za_is_protected_account(account_id).await? {
+            return Err(trc::AuthEvent::Failed
+                .into_err()
+                .ctx(trc::Key::AccountId, account_id)
+                .ctx(trc::Key::Id, credential_id)
+                .ctx(trc::Key::SpanId, session_id)
+                .reason(PASSKEY_PROTECTED_REASON));
         }
 
         trc::event!(
