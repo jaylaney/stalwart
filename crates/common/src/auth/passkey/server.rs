@@ -76,7 +76,7 @@ impl Server {
                     Ok(PasskeySignIn::UnknownCredential)
                 }
             }
-            Err(err) => Err(self.reject_authentication(err, remote_ip, None).await),
+            Err(err) => Err(self.authentication_failure(err, remote_ip, None).await),
         }
     }
 

@@ -695,77 +695,13 @@ async fn authenticate_login(
     credentials: LoginCredentials,
     issuer: &str,
 ) -> trc::Result<Result<LoginAccount, LoginResponse>> {
-<<<<<<< HEAD
-    match server
-        .authenticate_with_keys(&AuthRequest {
-            credentials: Credentials::Basic {
-                username,
-                secret,
-                mfa_token,
-            },
-            session_id: session.session_id,
-            remote_ip: session.remote_ip,
-        })
-        .await
-    {
-        Ok((authenticated, za_keys)) => {
-            let access_token = authenticated.access_token;
-            // Mail ruling R36: no code for an impersonated login of a key
-            // account (the authorization-code and device logins both pass here).
-            if server
-                .za_oauth_grant_refused(&access_token, session.session_id)
-                .await?
-            {
-                return Ok(Err(LoginResponse::Failure));
-            }
-            let account_id = access_token.account_id();
-            if access_token.is_secondary_credential() {
-                trc::event!(
-                    Security(trc::SecurityEvent::Unauthorized),
-                    AccountId = account_id,
-                    SpanId = session.session_id,
-                    Id = access_token.credential_id(),
-                    Reason = "App passwords and API keys cannot be used for OAuth sign-in.",
-                );
-                return Ok(Err(LoginResponse::Failure));
-            }
-            if access_token.is_main_credential_expired()
-                && !client.granted_scopes(scopes).allows_expired_credential()
-            {
-                trc::event!(
-                    Auth(trc::AuthEvent::CredentialExpired),
-                    AccountId = account_id,
-                    SpanId = session.session_id,
-                    Reason = "Main credential expired, refusing sign-in to third-party client.",
-                );
-                return Ok(Err(LoginResponse::Expired));
-            }
-
-            Ok(Ok(LoginAccount {
-                account_id,
-                // SPDX-SnippetBegin
-                // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
-                // SPDX-License-Identifier: LicenseRef-SEL
-                #[cfg(feature = "enterprise")]
-                tenant_id: access_token.tenant_id(),
-                // SPDX-SnippetEnd
-                credential_version: access_token.credential_version(),
-                za_keys,
-            }))
-        }
-        Err(err) => {
-            let response = match *err.as_ref() {
-                trc::EventType::Auth(trc::AuthEvent::MfaRequired) => LoginResponse::MfaRequired,
-                trc::EventType::Auth(_) | trc::EventType::Security(_) => LoginResponse::Failure,
-                _ => return Err(err),
-=======
-    let access_token = match credentials {
+    let (access_token, za_keys) = match credentials {
         LoginCredentials::Password {
             account_name,
             account_secret,
             mfa_token,
         } => match server
-            .authenticate(&AuthRequest {
+            .authenticate_with_keys(&AuthRequest {
                 credentials: Credentials::Basic {
                     username: account_name,
                     secret: account_secret,
@@ -776,19 +712,18 @@ async fn authenticate_login(
             })
             .await
         {
-            Ok(authenticated) => authenticated.access_token,
+            Ok((authenticated, za_keys)) => (authenticated.access_token, za_keys),
             Err(err) => return login_failure(err, session),
         },
         LoginCredentials::Passkey(assertion) => {
             let Some(rp) = PasskeyRp::from_issuer(issuer) else {
                 return Ok(Err(LoginResponse::Failure));
->>>>>>> 3adead91f3c87e7415b58c9ed8e6ec05a5dda521
             };
             match server
                 .authenticate_passkey(&assertion, &rp, session.remote_ip, session.session_id)
                 .await
             {
-                Ok(PasskeySignIn::Authenticated(access_token)) => access_token,
+                Ok(PasskeySignIn::Authenticated(access_token)) => (access_token, None),
                 Ok(PasskeySignIn::UnknownCredential) => {
                     return Ok(Err(LoginResponse::PasskeyUnknown));
                 }
@@ -797,6 +732,14 @@ async fn authenticate_login(
         }
     };
 
+    // Mail ruling R36: neither browser nor device approval can issue a code
+    // for an impersonated login to a key account.
+    if server
+        .za_oauth_grant_refused(&access_token, session.session_id)
+        .await?
+    {
+        return Ok(Err(LoginResponse::Failure));
+    }
     let account_id = access_token.account_id();
     if access_token.is_secondary_credential() {
         trc::event!(
@@ -829,6 +772,7 @@ async fn authenticate_login(
         tenant_id: access_token.tenant_id(),
         // SPDX-SnippetEnd
         credential_version: access_token.credential_version(),
+        za_keys,
     }))
 }
 
@@ -1168,7 +1112,128 @@ impl ConsentHandler for Server {
         .await
     }
 
-<<<<<<< HEAD
+    async fn approve_device(
+        &self,
+        session: &HttpSessionData,
+        issuer: &str,
+        credentials: LoginCredentials,
+        code: &str,
+        consent: Option<bool>,
+    ) -> trc::Result<LoginResponse> {
+        let Some(consent) = consent.filter(|_| is_user_code(code)) else {
+            return Ok(LoginResponse::Failure);
+        };
+        let Some(stored) = self
+            .in_memory_store()
+            .key_get::<Archive<ArchiveBytes>>(KeyValue::<()>::build_key(KV_OAUTH, code.as_bytes()))
+            .await?
+        else {
+            return Ok(LoginResponse::Failure);
+        };
+        let oauth = stored
+            .unarchive::<OAuthCode>()
+            .caused_by(trc::location!())?;
+        if oauth.status != OAuthStatus::Pending {
+            return Ok(LoginResponse::Failure);
+        }
+
+        let denied = || {
+            (
+                OAuthStatus::Denied,
+                u32::MAX,
+                0,
+                self.core.oauth.oauth_expiry_user_code,
+                LoginResponse::Denied,
+            )
+        };
+        let (status, account_id, credential_version, expiry, response) = if consent {
+            match self
+                .resolve_oauth_client(
+                    oauth.client_id.as_str(),
+                    &ResolveContext {
+                        mode: ResolveMode::Token,
+                        origin: None,
+                        remote_ip: session.remote_ip,
+                    },
+                )
+                .await?
+            {
+                Ok(client) => match authenticate_login(
+                    self,
+                    session,
+                    &client,
+                    OAuthScopes::parse(oauth.scope.as_ref().map_or("", |scope| scope.as_str())),
+                    credentials,
+                    issuer,
+                )
+                .await?
+                {
+                    // SPDX-SnippetBegin
+                    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                    // SPDX-License-Identifier: LicenseRef-SEL
+                    #[cfg(feature = "enterprise")]
+                    Ok(login) if !client.allows_tenant(login.tenant_id) => denied(),
+                    // SPDX-SnippetEnd
+                    Ok(login) => {
+                        // D9: a device grant never receives the password step's keys.
+                        drop(login.za_keys);
+                        (
+                            OAuthStatus::Authorized,
+                            login.account_id,
+                            login.credential_version,
+                            self.core.oauth.oauth_expiry_auth_code,
+                            LoginResponse::Verified,
+                        )
+                    }
+                    Err(LoginResponse::Expired) => {
+                        let (status, account_id, credential_version, expiry, _) = denied();
+                        (
+                            status,
+                            account_id,
+                            credential_version,
+                            expiry,
+                            LoginResponse::Expired,
+                        )
+                    }
+                    Err(response) => return Ok(response),
+                },
+                Err(_) => denied(),
+            }
+        } else {
+            denied()
+        };
+
+        let value = Archiver::new(OAuthCode {
+            status,
+            account_id,
+            credential_version,
+            client_id: oauth.client_id.to_string(),
+            nonce: oauth.nonce.as_ref().map(|nonce| nonce.to_string()),
+            params: String::new(),
+            code_challenge: PkceCodeChallenge::None,
+            scope: oauth.scope.as_ref().map(|scope| scope.to_string()),
+        })
+        .untrusted()
+        .serialize()
+        .caused_by(trc::location!())?;
+
+        if !self
+            .in_memory_store()
+            .key_delete(KeyValue::<()>::build_key(KV_OAUTH, code.as_bytes()))
+            .await?
+        {
+            return Ok(LoginResponse::Failure);
+        }
+        self.in_memory_store()
+            .key_set(
+                KeyValue::with_prefix(KV_OAUTH, oauth.params.as_bytes(), value).expires(expiry),
+            )
+            .await?;
+
+        Ok(response)
+    }
+}
+
 /// A consent token and an authorization code both store their hand-off first
 /// and keep the upstream entry's key at its original length.
 async fn issue_login_entry(
@@ -1208,195 +1273,6 @@ async fn issue_login_entry(
     }
     stored?;
     Ok(response)
-}
-
-async fn approve_device(
-    server: &Server,
-    session: &HttpSessionData,
-    account_name: String,
-    account_secret: String,
-    mfa_token: Option<String>,
-    code: &str,
-    consent: Option<bool>,
-) -> trc::Result<LoginResponse> {
-    let Some(consent) = consent.filter(|_| is_user_code(code)) else {
-        return Ok(LoginResponse::Failure);
-    };
-    let Some(stored) = server
-        .in_memory_store()
-        .key_get::<Archive<ArchiveBytes>>(KeyValue::<()>::build_key(KV_OAUTH, code.as_bytes()))
-        .await?
-    else {
-        return Ok(LoginResponse::Failure);
-    };
-    let oauth = stored
-        .unarchive::<OAuthCode>()
-        .caused_by(trc::location!())?;
-    if oauth.status != OAuthStatus::Pending {
-        return Ok(LoginResponse::Failure);
-    }
-=======
-    async fn approve_device(
-        &self,
-        session: &HttpSessionData,
-        issuer: &str,
-        credentials: LoginCredentials,
-        code: &str,
-        consent: Option<bool>,
-    ) -> trc::Result<LoginResponse> {
-        let Some(consent) = consent.filter(|_| is_user_code(code)) else {
-            return Ok(LoginResponse::Failure);
-        };
-        let Some(stored) = self
-            .in_memory_store()
-            .key_get::<Archive<ArchiveBytes>>(KeyValue::<()>::build_key(KV_OAUTH, code.as_bytes()))
-            .await?
-        else {
-            return Ok(LoginResponse::Failure);
-        };
-        let oauth = stored
-            .unarchive::<OAuthCode>()
-            .caused_by(trc::location!())?;
-        if oauth.status != OAuthStatus::Pending {
-            return Ok(LoginResponse::Failure);
-        }
->>>>>>> 3adead91f3c87e7415b58c9ed8e6ec05a5dda521
-
-        let denied = || {
-            (
-                OAuthStatus::Denied,
-                u32::MAX,
-                0,
-                self.core.oauth.oauth_expiry_user_code,
-                LoginResponse::Denied,
-            )
-        };
-        let (status, account_id, credential_version, expiry, response) = if consent {
-            match self
-                .resolve_oauth_client(
-                    oauth.client_id.as_str(),
-                    &ResolveContext {
-                        mode: ResolveMode::Token,
-                        origin: None,
-                        remote_ip: session.remote_ip,
-                    },
-                )
-                .await?
-            {
-                Ok(client) => match authenticate_login(
-                    self,
-                    session,
-                    &client,
-                    OAuthScopes::parse(oauth.scope.as_ref().map_or("", |scope| scope.as_str())),
-                    credentials,
-                    issuer,
-                )
-                .await?
-                {
-                    // SPDX-SnippetBegin
-                    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
-                    // SPDX-License-Identifier: LicenseRef-SEL
-                    #[cfg(feature = "enterprise")]
-                    Ok(login) if !client.allows_tenant(login.tenant_id) => denied(),
-                    // SPDX-SnippetEnd
-                    Ok(login) => (
-                        OAuthStatus::Authorized,
-                        login.account_id,
-                        login.credential_version,
-                        self.core.oauth.oauth_expiry_auth_code,
-                        LoginResponse::Verified,
-                    ),
-                    Err(LoginResponse::Expired) => {
-                        let (status, account_id, credential_version, expiry, _) = denied();
-                        (
-                            status,
-                            account_id,
-                            credential_version,
-                            expiry,
-                            LoginResponse::Expired,
-                        )
-                    }
-                    Err(response) => return Ok(response),
-                },
-                Err(_) => denied(),
-            }
-        } else {
-            denied()
-        };
-
-        let value = Archiver::new(OAuthCode {
-            status,
-            account_id,
-            credential_version,
-            client_id: oauth.client_id.to_string(),
-            nonce: oauth.nonce.as_ref().map(|nonce| nonce.to_string()),
-            params: String::new(),
-            code_challenge: PkceCodeChallenge::None,
-            scope: oauth.scope.as_ref().map(|scope| scope.to_string()),
-        })
-        .untrusted()
-        .serialize()
-        .caused_by(trc::location!())?;
-
-        if !self
-            .in_memory_store()
-            .key_delete(KeyValue::<()>::build_key(KV_OAUTH, code.as_bytes()))
-            .await?
-        {
-<<<<<<< HEAD
-            Ok(client) => match authenticate_login(
-                server,
-                session,
-                &client,
-                OAuthScopes::parse(oauth.scope.as_ref().map_or("", |scope| scope.as_str())),
-                account_name,
-                account_secret,
-                mfa_token,
-            )
-            .await?
-            {
-                // SPDX-SnippetBegin
-                // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
-                // SPDX-License-Identifier: LicenseRef-SEL
-                #[cfg(feature = "enterprise")]
-                Ok(login) if !client.allows_tenant(login.tenant_id) => denied(),
-                // SPDX-SnippetEnd
-                Ok(login) => {
-                    // D9: a device grant never receives the password step's keys.
-                    drop(login.za_keys);
-                    (
-                        OAuthStatus::Authorized,
-                        login.account_id,
-                        login.credential_version,
-                        server.core.oauth.oauth_expiry_auth_code,
-                        LoginResponse::Verified,
-                    )
-                }
-                Err(LoginResponse::Expired) => {
-                    let (status, account_id, credential_version, expiry, _) = denied();
-                    (
-                        status,
-                        account_id,
-                        credential_version,
-                        expiry,
-                        LoginResponse::Expired,
-                    )
-                }
-                Err(response) => return Ok(response),
-            },
-            Err(_) => denied(),
-=======
-            return Ok(LoginResponse::Failure);
->>>>>>> 3adead91f3c87e7415b58c9ed8e6ec05a5dda521
-        }
-        self.in_memory_store()
-            .key_set(
-                KeyValue::with_prefix(KV_OAUTH, oauth.params.as_bytes(), value).expires(expiry),
-            )
-            .await?;
-
-        Ok(response)
-    }
 }
 
 fn query_digest(query: &str) -> blake3::Hash {

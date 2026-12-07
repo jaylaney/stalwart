@@ -101,7 +101,6 @@ impl Server {
                     expires_in: authenticated.expires_in,
                 })
         }) {
-<<<<<<< HEAD
             Ok(authenticated) => {
                 // Zero-access fork: the common result is keyless (C2).
                 let keys = authenticated.access_token.session_keys().cloned();
@@ -116,33 +115,17 @@ impl Server {
             Err(err) => Err(self
                 .authentication_failure(err, req.remote_ip, req.username())
                 .await),
-=======
-            Ok(authenticated) => Ok(authenticated),
-            Err(err) => Err(self
-                .reject_authentication(err, req.remote_ip, req.username())
-                .await),
         }
-    }
-
-    pub(crate) async fn reject_authentication(
-        &self,
-        err: trc::Error,
-        remote_ip: IpAddr,
-        username: Option<&str>,
-    ) -> trc::Error {
-        self.delay_failed_authentication().await;
-        self.auth_failure(err, remote_ip, username).await
     }
 
     pub(crate) async fn delay_failed_authentication(&self) {
         // Random delay to mitigate user enumeration attacks
-        #[cfg(not(stalwart_tests))]
+        #[cfg(not(any(stalwart_tests, feature = "test_mode")))]
         {
             use store::rand::{self, RngExt};
 
             let delay = rand::rng().random_range(50..500);
             tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
->>>>>>> 3adead91f3c87e7415b58c9ed8e6ec05a5dda521
         }
     }
 
@@ -155,15 +138,7 @@ impl Server {
         remote_ip: IpAddr,
         username: Option<&str>,
     ) -> trc::Error {
-        // Random delay to mitigate user enumeration attacks
-        #[cfg(not(any(stalwart_tests, feature = "test_mode")))]
-        {
-            use store::rand::{self, RngExt};
-
-            let delay = rand::rng().random_range(50..500);
-            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-        }
-
+        self.delay_failed_authentication().await;
         self.auth_failure(err, remote_ip, username).await
     }
 
