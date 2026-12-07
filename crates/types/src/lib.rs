@@ -138,3 +138,6 @@ impl Default for TimeRange {
 #[rustfmt::skip]
 #[path = "../../../../stalwart-tests/unit/types/src/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod za_encoding_tests;

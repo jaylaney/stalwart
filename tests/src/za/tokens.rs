@@ -1759,6 +1759,18 @@ async fn device_grant(client: &ZaOAuthClient) -> OAuthResponse {
         .json()
         .await
         .unwrap_or_else(|_| panic!("device authorization response is invalid"));
+    let poll = [
+        ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ("device_code", codes.device_code.as_str()),
+        ("client_id", client.client_id.as_str()),
+    ];
+    // A valid device code that is not yet approved.
+    let (status, pending) = token_form(&poll).await;
+    assert_eq!(status, 400);
+    assert!(
+        pending["error"].as_str() == Some("authorization_pending"),
+        "the pending device code did not answer authorization_pending"
+    );
     let approval: Value = http
         .post(format!("{SERVER_URL}/api/auth"))
         .json(&json!({
@@ -1777,11 +1789,7 @@ async fn device_grant(client: &ZaOAuthClient) -> OAuthResponse {
     assert!(approval == json!({ "type": "verified" }));
     let response = http
         .post(format!("{SERVER_URL}/auth/token"))
-        .form(&[
-            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-            ("device_code", codes.device_code.as_str()),
-            ("client_id", client.client_id.as_str()),
-        ])
+        .form(&poll)
         .send()
         .await
         .unwrap_or_else(|_| panic!("device code exchange failed"))
@@ -1962,9 +1970,29 @@ async fn malformed_code_lookups_miss_the_handoff(test: &TestServer, app: &ZaOAut
         ("client_id", app.client_id.as_str()),
         ("device_code", alias.as_str()),
     ];
+    // A well-formed code the server never issued: the lookup runs and misses,
+    // since the planted entry sits at the alias.
+    let missing_code = [
+        ("grant_type", "authorization_code"),
+        ("client_id", app.client_id.as_str()),
+        ("redirect_uri", app.redirect_uri.as_str()),
+        ("code", ALIAS_CODE),
+        ("code_verifier", PKCE_VERIFIER),
+    ];
+    let missing_device_code = [
+        ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ("client_id", app.client_id.as_str()),
+        ("device_code", ALIAS_CODE),
+    ];
+    // v1.2.3: upstream's `is_issued_code` refuses a malformed device code
+    // with `invalid_grant` before any lookup (the released fork's
+    // `is_server_code` answered `expired_token`); a well-formed code that is
+    // not stored is `expired_token`.
     for (form, expected) in [
         (&authorization_code[..], "invalid_grant"),
-        (&device_code[..], "expired_token"),
+        (&device_code[..], "invalid_grant"),
+        (&missing_code[..], "invalid_grant"),
+        (&missing_device_code[..], "expired_token"),
     ] {
         let traced = Traced::start(EventType::variants());
         let (status, body) = token_form(form).await;

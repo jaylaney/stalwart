@@ -295,3 +295,38 @@ fn a_principal_manifest_fill_uses_its_accounts_email_change_id() {
         Ok(ManifestValue::Index(manifest))
     );
 }
+
+/// The manifest bytes of the released fork (fork-v0.4.0-beta.1, `adb417777`),
+/// a full manifest and its destroying marker, decode to the same values at
+/// HEAD, and HEAD encodes the values to the same bytes (the 1.2.3 upgrade's
+/// persisted-encoding check).
+#[test]
+fn released_manifest_bytes_decode() {
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+    fn unhex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect()
+    }
+    let key = ZaSearchKey::new([7; 32]);
+    let index = ManifestValue::Index(manifest());
+    let destroying = ManifestValue::Destroying(manifest().inventory());
+    for (value, released) in [
+        (&index, RELEASED_INDEX),
+        (&destroying, RELEASED_DESTROYING),
+        (&ManifestValue::Index(Manifest::default()), RELEASED_EMPTY),
+    ] {
+        assert_eq!(hex(&value.encode(&key)), released, "{value:?}");
+        assert_eq!(
+            ManifestValue::decode(&unhex(released), &key).as_ref(),
+            Ok(value)
+        );
+    }
+}
+
+const RELEASED_INDEX: &str = "01010300000003000000960000000000000095000000000000000b000000001e0000000000000003010101010101010101010101010101010b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b61ea0000020202020202020202020202020202020c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c62ea0000030303030303030303030303030303030d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d63ea0000012a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c11000000b0710b00000000008f000000000000000c0000000101010b00000001130000001f000000017a000000000000000d00000001510000000226797c9ccf413bff1a93ef05cd3e0b7f68863c48a92e642e019dd21e3f0ebad9";
+const RELEASED_DESTROYING: &str = "010203010101010101010101010101010101010b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b61ea0000020202020202020202020202020202020c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c62ea0000030303030303030303030303030303030d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d63ea0000012a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c11000000b0710b0000000000";
+const RELEASED_EMPTY: &str = "01010000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000100000000001c8e9ab259b64da261b880e34c0be8ae6ed81bdd6ede795b6e1324ab4f909ca8";
