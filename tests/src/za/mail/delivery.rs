@@ -628,6 +628,7 @@ async fn restore_is_refused(test: &TestServer, key_id: u32) {
         created_at: UTCDateTime::now(),
         archived_until: UTCDateTime::from_timestamp((now() + 3600) as i64),
         account_id: Id::from(key_id),
+        name: None,
         status: TaskStatus::now(),
     }));
     test.server.store().write_batch(&mut batch).await.unwrap();

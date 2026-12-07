@@ -54,6 +54,7 @@ env:
     dns-update/test_provider
     email/test_mode email/enterprise
     groupware/test_mode
+    imap/enterprise
     jmap/test_mode jmap/enterprise
     managesieve/enterprise
     services/test_mode services/enterprise

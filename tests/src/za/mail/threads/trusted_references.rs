@@ -490,7 +490,7 @@ async fn case_consumer_occurrences(test: &TestServer, key: &Account, old: Id, cu
     for source_account in [account_id, account_id + 1] {
         let mut registry = Response::new(
             0,
-            AHashMap::from_iter([("client".to_string(), old.into())]),
+            Some(AHashMap::from_iter([("client".to_string(), old.into())])),
             0,
         );
         let mut created = SetResponse::<Email>::from_request(&Default::default(), 0).unwrap();

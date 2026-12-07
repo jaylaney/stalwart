@@ -69,11 +69,7 @@ fn eval_value_references() {
     )
     .unwrap();
 
-    let mut response = Response::new(
-        1234,
-        request.created_ids,
-        request.method_calls.len(),
-    );
+    let mut response = Response::new(1234, request.created_ids, request.method_calls.len());
 
     assert_eq!(request.method_calls.len(), 4);
 
@@ -216,11 +212,7 @@ fn eval_property_references() {
     )
     .unwrap();
 
-    let mut response = Response::new(
-        1234,
-        request.created_ids,
-        request.method_calls.len(),
-    );
+    let mut response = Response::new(1234, request.created_ids, request.method_calls.len());
 
     assert_eq!(request.method_calls.len(), 3);
 
@@ -410,11 +402,7 @@ fn eval_create_references() {
     )
     .unwrap();
 
-    let response = Response::new(
-        1234,
-        request.created_ids,
-        request.method_calls.len(),
-    );
+    let response = Response::new(1234, request.created_ids, request.method_calls.len());
 
     for (test_num, mut call) in request.method_calls.into_iter().enumerate() {
         match response.resolve_references(&mut call.method) {
@@ -555,11 +543,7 @@ fn eval_create_references() {
     )
     .unwrap();
 
-    let mut response = Response::new(
-        1234,
-        request.created_ids,
-        request.method_calls.len(),
-    );
+    let mut response = Response::new(1234, request.created_ids, request.method_calls.len());
 
     let mut invocations = request.method_calls.into_iter();
     let mut call = invocations.next().unwrap();
@@ -867,7 +851,11 @@ fn trusted_email_references_are_per_occurrence_and_follow_binding_replacement() 
     use crate::object::email::Email;
     use crate::object::mailbox::Mailbox;
     let id = Id::from_parts(3, 42);
-    let mut response = Response::new(0, Some(AHashMap::from_iter([("client".into(), id.into())])), 0);
+    let mut response = Response::new(
+        0,
+        Some(AHashMap::from_iter([("client".into(), id.into())])),
+        0,
+    );
     let mut created = SetResponse::<Email>::from_request(&Default::default(), 0).unwrap();
     created.account_id = Some(Id::new(7));
     created.created("server".into(), id);
@@ -922,7 +910,11 @@ fn submission_trust_follows_create_name_and_does_not_cover_equal_literals() {
     use crate::method::set::SetResponse;
     use crate::object::email::Email;
     let id = Id::from_parts(3, 42);
-    let mut response = Response::new(0, Some(AHashMap::from_iter([("client".into(), id.into())])), 0);
+    let mut response = Response::new(
+        0,
+        Some(AHashMap::from_iter([("client".into(), id.into())])),
+        0,
+    );
     let mut created = SetResponse::<Email>::from_request(&Default::default(), 0).unwrap();
     created.account_id = Some(Id::new(7));
     created.created("server".into(), id);

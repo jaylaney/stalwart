@@ -27,7 +27,7 @@ coordinator = { path = "../crates/coordinator", features = ["enterprise"] }
 crypto = { path = "../crates/crypto" }
 jmap = { path = "../crates/jmap", features = ["test_mode", "enterprise"] }
 jmap_proto = { path = "../crates/jmap-proto" }
-imap = { path = "../crates/imap" }
+imap = { path = "../crates/imap", features = ["enterprise"] }
 imap_proto = { path = "../crates/imap-proto" }
 types = { path = "../crates/types" }
 dav = { path = "../crates/dav", features = ["test_mode"] }

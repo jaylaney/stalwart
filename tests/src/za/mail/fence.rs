@@ -1638,6 +1638,7 @@ async fn stress_the_fence(test: &TestServer, admin: &Account) -> Account {
                     received_at: None,
                     source: IngestSource::Smtp {
                         deliver_to: FENCE7,
+                        original_to: None,
                         envelope_from: SENDER,
                         sender_authentication: SenderAuthentication::DmarcPass,
                         is_spam: false,

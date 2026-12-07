@@ -2264,6 +2264,7 @@ async fn ingest_junk(
             received_at: None,
             source: IngestSource::Smtp {
                 deliver_to: to,
+                original_to: None,
                 envelope_from,
                 sender_authentication: SenderAuthentication::DmarcPass,
                 is_spam: true,

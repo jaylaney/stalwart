@@ -14,7 +14,7 @@ use crate::{
     },
 };
 use common::ipc::RegistryChange;
-use common::{KV_RATE_LIMIT_AUTH, network::ip_to_bytes};
+use common::{KV_RATE_LIMIT_AUTH, network::ip_rate_key};
 use imap_proto::ResponseType;
 use jmap_client::{
     client::{Client, Credentials},
@@ -97,7 +97,7 @@ pub async fn test(test: &mut TestServer) {
         .in_memory_store()
         .rate_reset(
             KV_RATE_LIMIT_AUTH,
-            &ip_to_bytes(&Ipv4Addr::LOCALHOST.into()),
+            &ip_rate_key(&Ipv4Addr::LOCALHOST.into()),
             &rate,
         )
         .await

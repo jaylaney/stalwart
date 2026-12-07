@@ -618,6 +618,7 @@ async fn deliver(
             received_at: None,
             source: IngestSource::Smtp {
                 deliver_to: account.name(),
+                original_to: None,
                 envelope_from: "bench@remote.test",
                 sender_authentication: SenderAuthentication::DmarcPass,
                 is_spam: false,

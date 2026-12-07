@@ -1630,6 +1630,7 @@ pub async fn thread_merge(test: &TestServer) {
                         received_at: None,
                         source: IngestSource::Smtp {
                             deliver_to: "test@domain.org",
+                            original_to: None,
                             envelope_from: "sender@domain.org",
                             sender_authentication: SenderAuthentication::DmarcPass,
                             is_spam: false,
