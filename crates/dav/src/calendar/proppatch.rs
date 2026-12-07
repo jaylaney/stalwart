@@ -35,11 +35,8 @@ use dav_proto::{
 use groupware::{
     cache::GroupwareCache,
     calendar::{
-<<<<<<< HEAD
-        Calendar, CalendarEvent, CalendarEventContent, SupportedComponent, Timezone,
-=======
-        Calendar, CalendarEvent, MAX_SORT_ORDER, SupportedComponent, Timezone,
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+        Calendar, CalendarEvent, CalendarEventContent, MAX_SORT_ORDER, SupportedComponent,
+        Timezone,
         alerts::{CalendarAlarmsReschedule, CalendarSettings},
         color::CssColor,
         privacy::EventViewer,

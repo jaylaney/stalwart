@@ -271,13 +271,13 @@ async fn process_items(
     let consumed = consumed.items(items);
     let (processed, remaining) = items.split_at_checked(consumed).unwrap_or((items, &[]));
 
-<<<<<<< HEAD
     // Mail ruling R54's test: the pass's documents are built, not yet
     // written, and its queue entries are still stored.
     #[cfg(feature = "test_mode")]
     if !documents.is_empty() && !matches!(partition.index, SearchIndex::Tracing) {
         common::za::test_hooks::index_write_pause_point(partition.partition).await;
-=======
+    }
+
     #[cfg(stalwart_tests)]
     {
         let barrier = INDEX_FLUSH_BARRIER.lock().ok().and_then(|mut slot| {
@@ -290,7 +290,6 @@ async fn process_items(
             barrier.wait().await;
             barrier.wait().await;
         }
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
     }
 
     // Update the search index

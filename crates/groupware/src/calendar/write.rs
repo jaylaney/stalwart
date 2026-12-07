@@ -489,6 +489,7 @@ impl EventWriter<'_> {
                     .data
                     .event_range_end()
                     .max(event.inner.event_range_end()),
+                false,
             )
         };
         if itip_status.is_send() {
@@ -591,6 +592,12 @@ impl EventWriter<'_> {
 
         let mut batch = BatchBuilder::new();
         batch.with_account_id(account_id);
+        // Zero-access fork (upgrade rulings 70 and 173): an ordinary
+        // writer's batch commits only while the account holds no vault
+        // record, in every commit chunk. A key account's writes are diverted
+        // to `calendar::pipeline` before this writer, so this batch never
+        // commits for one.
+        server.za_provisioning_fence_per_chunk(&mut batch, account_id);
         server.limit_disk_quota(&mut batch, &account);
         let notify_event_flags = new_event.flags | event.inner.flags.to_native();
         if let Some(old_ical) = old_ical.filter(|_| {
@@ -673,6 +680,8 @@ impl EventWriter<'_> {
                 .queue(&mut batch)
                 .caused_by(trc::location!())?;
         }
+        #[cfg(feature = "test_mode")]
+        common::za::test_hooks::update_commit_pause_point(account_id).await;
         let change_id = server
             .commit_batch(batch)
             .await
@@ -856,6 +865,7 @@ impl EventWriter<'_> {
                 access_token,
                 account_info,
                 content.data.event_range_end(),
+                false,
             )
         };
         if itip_status.is_send() {
@@ -917,6 +927,12 @@ impl EventWriter<'_> {
 
         let mut batch = BatchBuilder::new();
         batch.with_account_id(account_id);
+        // Zero-access fork (upgrade rulings 70 and 173): an ordinary
+        // writer's batch commits only while the account holds no vault
+        // record, in every commit chunk. A key account's writes are diverted
+        // to `calendar::pipeline` before this writer, so this batch never
+        // commits for one.
+        server.za_provisioning_fence_per_chunk(&mut batch, account_id);
         server.limit_disk_quota(&mut batch, &account);
         let slot = batch.reserve_document_id(account_id, Collection::CalendarEvent);
         let notify_calendar_ids = event.calendar_ids().collect::<Vec<_>>();
@@ -1098,6 +1114,9 @@ impl EventWriter<'_> {
             return Err(EventWriteError::ScheduleTagMismatch);
         }
         let mut batch = BatchBuilder::new();
+        // Zero-access fork (upgrade ruling 173): see `update_locked`.
+        self.server
+            .za_provisioning_fence_per_chunk(&mut batch, self.account_id);
         self.destroy_into(
             deletion,
             delete_path,
@@ -1215,6 +1234,14 @@ impl Replacement {
 }
 
 impl EventDeletion {
+    /// Zero-access fork: a key account's DELETE is checked here by upstream's
+    /// `prepare_delete`, then committed by `calendar::pipeline::delete` from
+    /// the stored archives this returns (the event, and the content when it
+    /// was read).
+    pub fn za_into_parts(self) -> (Archive<ArchiveBytes>, Option<Archive<ArchiveBytes>>) {
+        (self.event, self.content)
+    }
+
     pub fn event(&self) -> trc::Result<Archive<&ArchivedCalendarEvent>> {
         self.event.to_unarchived::<CalendarEvent>()
     }

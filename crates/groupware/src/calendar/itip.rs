@@ -725,29 +725,15 @@ impl ItipIngest for Server {
             }
         } else {
             // Verify that auto-adding invitations is allowed
-<<<<<<< HEAD
-            if !itip_auto_add_allowed(
-                self,
-                account_id,
-                matches!(changed_by, ChangedBy::PrincipalId(_)),
-                sender,
-            )
-            .await?
-=======
             if auto_add == ItipAutoAdd::Policy
                 && booking.is_none()
-                && !self.core.groupware.itip_auto_add
-                && !matches!(changed_by, ChangedBy::PrincipalId(_))
-                && !self
-                    .document_exists(
-                        account_id,
-                        Collection::ContactCard,
-                        ContactField::Email,
-                        sender.as_bytes(),
-                    )
-                    .await
-                    .caused_by(trc::location!())?
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+                && !itip_auto_add_allowed(
+                    self,
+                    account_id,
+                    matches!(changed_by, ChangedBy::PrincipalId(_)),
+                    sender,
+                )
+                .await?
             {
                 return Err(ItipIngestError::Message(ItipError::AutoAddDisabled));
             } else if !is_request {

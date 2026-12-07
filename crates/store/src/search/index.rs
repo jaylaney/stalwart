@@ -409,13 +409,11 @@ pub(crate) fn stored_document(stored: &[(u32, Vec<u8>)], document_id: u32) -> Op
 #[path = "../../../../../stalwart-tests/unit/store/src/search/index/test_support.rs"]
 mod test_support;
 
-<<<<<<< HEAD
-#[cfg(test)]
-#[path = "index_za_tests.rs"]
-mod za_tests;
-=======
 #[cfg(all(test, stalwart_tests, feature = "rocks"))]
 #[rustfmt::skip]
 #[path = "../../../../../stalwart-tests/unit/store/src/search/index/tests.rs"]
 mod tests;
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+
+#[cfg(test)]
+#[path = "index_za_tests.rs"]
+mod za_tests;

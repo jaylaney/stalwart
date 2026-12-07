@@ -108,24 +108,6 @@ impl CalendarCopyMoveRequestHandler for Server {
         let from_resource = from_resources
             .by_path(from_resource_name)
             .ok_or(DavError::Code(StatusCode::NOT_FOUND))?;
-<<<<<<< HEAD
-        #[cfg(not(any(feature = "dev_mode", feature = "test_mode")))]
-        if is_move
-            && from_resource.is_container()
-            && self
-                .core
-                .groupware
-                .default_calendar_name
-                .as_ref()
-                .is_some_and(|name| name == from_resource_name)
-        {
-            return Err(DavError::Condition(crate::DavErrorCondition::new(
-                StatusCode::FORBIDDEN,
-                dav_proto::schema::response::CalCondition::DefaultCalendarNeeded,
-            )));
-        }
-=======
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 
         // Validate ACL
         let is_from_owner = access_token.is_member(from_account_id);
@@ -1447,7 +1429,17 @@ async fn copy_container(
     new_name: &str,
     remove_source: bool,
 ) -> crate::Result<HttpResponse> {
-<<<<<<< HEAD
+    // Zero-access fork: the fork gates test-only code on `test_mode`
+    // (`stalwart_tests` is never set here).
+    #[cfg(not(any(feature = "dev_mode", feature = "test_mode")))]
+    if remove_source && server.default_calendar_id(from_account_id).await? == Some(from_document_id)
+    {
+        return Err(DavError::Condition(crate::DavErrorCondition::new(
+            StatusCode::FORBIDDEN,
+            dav_proto::schema::response::CalCondition::DefaultCalendarNeeded,
+        )));
+    }
+
     if let Some(keys) = super::za_writer_keys(server, access_token, from_account_id).await? {
         return za_copy_container(
             server,
@@ -1467,17 +1459,7 @@ async fn copy_container(
         )
         .await;
     }
-=======
-    #[cfg(not(any(feature = "dev_mode", stalwart_tests)))]
-    if remove_source && server.default_calendar_id(from_account_id).await? == Some(from_document_id)
-    {
-        return Err(DavError::Condition(crate::DavErrorCondition::new(
-            StatusCode::FORBIDDEN,
-            dav_proto::schema::response::CalCondition::DefaultCalendarNeeded,
-        )));
-    }
 
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
     // Fetch calendar
     let calendar_ = server
         .store()

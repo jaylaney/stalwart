@@ -35,13 +35,10 @@ pub mod sequence_floor;
 pub mod sharing;
 pub mod storage;
 pub mod user;
-<<<<<<< HEAD
-pub mod za_alerts;
-pub mod za_text;
-=======
 pub mod working_hours;
 pub mod write;
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+pub mod za_alerts;
+pub mod za_text;
 
 use crate::metadata::tracked_kinds;
 use calcard::icalendar::{

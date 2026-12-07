@@ -16,6 +16,7 @@ pub mod query;
 pub mod scheduling;
 pub mod update;
 pub mod view;
+pub mod za_put;
 
 use crate::{
     DavError, DavErrorCondition,
@@ -30,32 +31,23 @@ use dav_proto::schema::{
     property::{CalDavProperty, CalendarData, DavProperty, WebDavProperty},
     response::CalCondition,
 };
-<<<<<<< HEAD
 use groupware::{
     calendar::{
-        Alarm, ArchivedCalendarEvent, ArchivedCalendarEventContent, Calendar, CalendarEvent,
-        CalendarEventContent, EVENT_HAS_ALARMS, SupportedComponent,
+        Alarm, ArchivedCalendarEvent, ArchivedCalendarEventContent, CalendarEvent,
+        CalendarEventContent, EVENT_HAS_ALARMS, EVENT_HIDE_ATTENDEES, SupportedComponent,
         alarm::ExpandAlarm,
         alerts::{DefaultAlertsResolver, DefaultAlertsView, ICalendarDefaultAlerts},
-        compare::{ComparisonScope, RecurrenceComponents},
+        attendee_view::{AttendeeViewResolver, AttendeeViewTarget},
+        compare::RecurrenceComponents,
         pipeline::{admission, context, error::ZaPipelineError},
-        privacy::{EventPrivacy, EventViewer, ICalendarPrivacy, PrivacyDenied},
+        privacy::{EventPrivacy, EventViewer},
         user::{ICalendarUserData, UserDataError, UserDataView},
-=======
-use groupware::calendar::{
-    Alarm, ArchivedCalendarEvent, ArchivedCalendarEventContent, CalendarEventContent,
-    EVENT_HAS_ALARMS, EVENT_HIDE_ATTENDEES, SupportedComponent,
-    alarm::ExpandAlarm,
-    alerts::{DefaultAlertsResolver, DefaultAlertsView, ICalendarDefaultAlerts},
-    attendee_view::{AttendeeViewResolver, AttendeeViewTarget},
-    compare::RecurrenceComponents,
-    privacy::{EventPrivacy, EventViewer},
-    user::{ICalendarUserData, UserDataError, UserDataView},
-    write::{
-        EventWriteError, SchedulingPrecondition, SupportedComponents, assert_privacy_access,
-        assert_unique_uid,
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+        write::{
+            EventWriteError, SchedulingPrecondition, SupportedComponents, assert_privacy_access,
+            assert_unique_uid,
+        },
     },
+    scheduling::ItipError,
 };
 use hyper::StatusCode;
 use store::{
@@ -466,6 +458,32 @@ impl From<EventWriteError> for DavError {
             ),
             EventWriteError::Store(err) => DavError::Internal(err),
         }
+    }
+}
+
+/// Zero-access fork: the CalDAV precondition of a scheduling error, as
+/// upstream classifies it for its writer (`SchedulingPrecondition::of`, 1.2's
+/// successor of 1.1's `ItipPrecondition`), so a key account's write answers
+/// as an ordinary one does.
+pub(crate) trait ItipPrecondition {
+    fn failed_precondition(&self) -> Option<CalCondition>;
+}
+
+impl ItipPrecondition for ItipError {
+    fn failed_precondition(&self) -> Option<CalCondition> {
+        SchedulingPrecondition::of(self).map(|precondition| match precondition {
+            SchedulingPrecondition::SameOrganizerInAllComponents => {
+                CalCondition::SameOrganizerInAllComponents
+            }
+            SchedulingPrecondition::ValidOrganizer => CalCondition::ValidOrganizer,
+            SchedulingPrecondition::AllowedAttendeeObjectChange => {
+                CalCondition::AllowedAttendeeObjectChange
+            }
+            SchedulingPrecondition::ValidSchedulingMessage => CalCondition::ValidSchedulingMessage,
+            SchedulingPrecondition::MaxAttendeesPerInstance => {
+                CalCondition::MaxAttendeesPerInstance
+            }
+        })
     }
 }
 

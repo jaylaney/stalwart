@@ -183,154 +183,6 @@ impl JmapCalendarEventCopy for Server {
         metadata_writer
             .preload(self, from_account_id, preload)
             .await?;
-<<<<<<< HEAD
-        let uid_index = UidIndex::new(
-            &cache,
-            creates.iter().filter_map(|(_, source_id, create, _)| {
-                match create.as_object_and_get(&Key::Property(JSCalendarProperty::Uid)) {
-                    Some(Value::Str(uid)) => Some(uid.cached_uid()),
-                    _ => source_id.as_ref().ok().and_then(|source_id| {
-                        from_cache
-                            .resources
-                            .find(source_id.document_id(), false)
-                            .and_then(|resource| resource.uid())
-                            .map(Cow::Borrowed)
-                    }),
-                }
-            }),
-        );
-
-        // Obtain quota
-        let account = self.account(account_id).await.caused_by(trc::location!())?;
-        let quota = self.object_quota_usage(&account, StorageQuota::MaxCalendarEvents, || {
-            cache.resources.count(false)
-        });
-
-        // Prepare batch
-        let mut batch = BatchBuilder::new();
-        // Upgrade ruling 181: JMAP calendars serve ordinary accounts only.
-        self.za_provisioning_fence_per_chunk(&mut batch, account_id);
-        let mut context = EventSetContext {
-            cache: &cache,
-            access_token,
-            account_id,
-            account_info: &account_info,
-            send_scheduling_messages: false,
-            can_add_calendars: can_add_calendars.as_ref(),
-            identities: &identities,
-            uid_index,
-            will_destroy: Vec::new(),
-            default_alerts: DefaultAlertsResolver::with_resources(account_id, cache.clone()),
-            notification_quota: NotificationQuota::default(),
-            disk_quota: self
-                .disk_quota_budget(&account)
-                .await
-                .caused_by(trc::location!())?,
-            metadata: metadata_writer,
-        };
-
-        'create: for (create_id, source_id, create, patches) in creates {
-            if !quota.has_room(created_slots.len()) {
-                response.not_created.append(create_id, too_many_events());
-                continue;
-            }
-            let source_id = match source_id {
-                Ok(source_id) => source_id,
-                Err(err) => {
-                    response.not_created.append(create_id, err);
-                    continue;
-                }
-            };
-            let patches = match patches {
-                Ok(patches) => patches,
-                Err(err) => {
-                    response.not_created.append(create_id, err);
-                    continue;
-                }
-            };
-
-            let from_calendar_event_id = source_id.document_id();
-            if !is_readable_source(from_calendar_event_id) {
-                response.not_created.append(
-                    create_id,
-                    SetError::not_found().with_description(format!(
-                        "Item {} not found in account {}.",
-                        source_id, response.from_account_id
-                    )),
-                );
-                continue;
-            }
-            if source_id.is_synthetic() {
-                response.not_created.append(
-                    create_id,
-                    SetError::invalid_properties()
-                        .with_property(JSCalendarProperty::Id)
-                        .with_description(format!(
-                            "Item {source_id} is a synthetic id and cannot be copied."
-                        )),
-                );
-                continue;
-            }
-
-            let source_resource = from_cache.resources.find(from_calendar_event_id, false);
-            let Some((flags, source_resource)) = source_resource
-                .as_ref()
-                .and_then(|resource| resource.event_flags().map(|flags| (flags, resource)))
-            else {
-                response.not_created.append(
-                    create_id,
-                    SetError::not_found().with_description(format!(
-                        "Item {} not found in account {}.",
-                        source_id, response.from_account_id
-                    )),
-                );
-                continue;
-            };
-            if let Err(err) = assert_privacy_access(
-                EventPrivacy::from_flags(flags),
-                EventViewer::new(is_from_owner),
-            ) {
-                response.not_created.append(create_id, err);
-                continue;
-            }
-            let Some(content) = self
-                .store()
-                .get_value::<Archive<ArchiveBytes>>(ValueKey::property(
-                    from_account_id,
-                    Collection::CalendarEvent,
-                    from_calendar_event_id,
-                    CalendarEventField::Content,
-                ))
-                .await?
-            else {
-                response.not_created.append(
-                    create_id,
-                    SetError::not_found().with_description(format!(
-                        "Item {} not found in account {}.",
-                        source_id, response.from_account_id
-                    )),
-                );
-                continue;
-            };
-
-            let content = content
-                .unarchive::<CalendarEventContent>()
-                .caused_by(trc::location!())?;
-            let preferences = content.preferences(from_personal_id);
-            let use_default_alerts =
-                preferences.is_some_and(|preferences| preferences.use_default_alerts());
-            let mut event = if is_from_owner {
-                rkyv_deserialize::<_, ICalendar>(&content.data.event)
-            } else {
-                preferences
-                    .map(rkyv_deserialize::<_, EventPreferences>)
-                    .transpose()
-                    .and_then(|preferences| {
-                        rkyv_deserialize::<_, CalendarEventData>(&content.data).map(|mut data| {
-                            data.apply_user_data(preferences.as_ref(), UserDataView::Full);
-                            data.event
-                        })
-=======
         let locks = self
             .acquire_create_locks(
                 creates
@@ -354,7 +206,6 @@ impl JmapCalendarEventCopy for Server {
                                     })
                             }),
                         }
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
                     })
                     .collect(),
             )
@@ -395,6 +246,8 @@ impl JmapCalendarEventCopy for Server {
 
             // Prepare batch
             let mut batch = BatchBuilder::new();
+            // Upgrade ruling 181: JMAP calendars serve ordinary accounts only.
+            self.za_provisioning_fence_per_chunk(&mut batch, account_id);
             let mut context = EventSetContext {
                 cache: &cache,
                 access_token,

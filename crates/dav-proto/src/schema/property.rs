@@ -113,10 +113,7 @@ pub enum CalDavProperty {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    all(test, stalwart_tests),
-    derive(serde::Serialize, serde::Deserialize)
-)]
+#[cfg_attr(test, derive(serde::Serialize, serde::Deserialize))]
 pub enum AvailabilityNamespace {
     CalDav,
     CalendarServer,

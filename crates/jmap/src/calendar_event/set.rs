@@ -1120,16 +1120,12 @@ impl CalendarEventSet for Server {
                     self,
                     access_token,
                     &account_info,
-<<<<<<< HEAD
-                    new_content.data.event_range_end(),
-                    // A key account leaves this handler at its head (release 6 spec 5.4): the owner here is plain and upstream's Send applies.
-                    false,
-=======
                     new_content
                         .data
                         .event_range_end()
                         .max(calendar_event.inner.event_range_end()),
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+                    // A key account leaves this handler at its head (release 6 spec 5.4): the owner here is plain and upstream's Send applies.
+                    false,
                 )
             } else {
                 ItipSendStatus::NotRequested

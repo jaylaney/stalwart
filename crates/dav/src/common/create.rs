@@ -6,15 +6,10 @@
 
 use crate::DavError;
 use common::{
-<<<<<<< HEAD
-    KV_LOCK_DAV, Server,
-    auth::AccessToken,
-    za::lease::{ZaUidLease, ZaUidLeaseGuard},
-=======
     Server,
     auth::AccessToken,
     storage::create_lock::{CREATE_LOCK_ATTEMPTS, CreateLock},
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+    za::lease::{ZaUidLease, ZaUidLeaseGuard},
 };
 use dav_proto::{Condition, RequestHeaders};
 use groupware::cache::GroupwareCache;
@@ -22,6 +17,10 @@ use hyper::StatusCode;
 use store::write::{AssignedIds, BatchBuilder};
 use trc::AddContext;
 use types::collection::SyncCollection;
+
+/// A protected event's DAV path lease lasts as long as upstream's create
+/// lock (`common::storage::create_lock`, whose expiry is private there).
+const ZA_DAV_PATH_LEASE_SECS: u64 = 10;
 
 pub(crate) trait CreateLockHandler: Sync + Send {
     fn lock_create(
@@ -114,15 +113,14 @@ pub(crate) async fn lock_keyed_event_create(
     let store = server.store();
     for attempt in 0..CREATE_LOCK_ATTEMPTS {
         if attempt > 0 {
-            let backoff = rand::rng().random_range(CREATE_LOCK_RETRY_MS);
-            tokio::time::sleep(Duration::from_millis(backoff)).await;
+            server.create_lock_backoff().await;
         }
         if let Some(lease) = ZaUidLease::try_acquire_dav_path(
             store,
             account_id,
             calendar_id,
             name,
-            CREATE_LOCK_EXPIRY_SECS,
+            ZA_DAV_PATH_LEASE_SECS,
         )
         .await?
         {

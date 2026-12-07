@@ -465,8 +465,8 @@ impl CalendarEventNotificationHandler for Server {
                     }),
                 None => None,
             };
-<<<<<<< HEAD
-            if let Some(account_id) = account_id {
+            if let Some((account, default)) = target {
+                let account_id = account.account_id();
                 // Spec 9: a key account's free-busy is not offered; answer
                 // as for an unknown or unpermitted calendar user.
                 if crate::common::za::is_key_account(self, account_id).await? {
@@ -478,10 +478,6 @@ impl CalendarEventNotificationHandler for Server {
                     });
                     continue;
                 }
-=======
-            if let Some((account, default)) = target {
-                let account_id = account.account_id();
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
                 let resources = self
                     .fetch_groupware_resources(
                         access_token.account_id(),
