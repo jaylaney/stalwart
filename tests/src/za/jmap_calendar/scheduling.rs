@@ -1072,13 +1072,10 @@ async fn mail_guard_on_failed_create(s: &Scheduling<'_>) {
     assert_eq!(za_uid_leases(test).await, 0);
 }
 
-/// Final review FC1-1. This case pins what the code does today; it is not a
-/// requirement. Ruling D1: a JMAP write is the CalDAV write of the converted
-/// tree, and CalDAV's create has no attendee fallback (put to the owner as a
-/// line for spec 3.3). A key account that creates, with the flag, an event an
-/// outside address organizes, in which it has already accepted, sends the
-/// organizer no REPLY, and a later change of its own participation status
-/// with the flag mails nothing either.
+/// Release 6 spec 3.3 and final review FC1-1. When a key account creates its
+/// own copy of an outside organizer's event with scheduling requested, the
+/// organizer receives no REPLY. Later edits of that unscheduled copy,
+/// including a change in the attendee's participation status, send no mail.
 async fn attendee_create_sends_no_reply(s: &Scheduling<'_>) {
     const UID: &str = "jmapcal-sched-attendee";
     let (test, pair) = (s.test, s.pair);
