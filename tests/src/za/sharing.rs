@@ -1469,15 +1469,17 @@ async fn conversion_contract_tests(test: &mut TestServer) {
         update_calendar(test, owner_id, id, &current.stored, original_plain).await;
         // At 1.0 the calendar's dead properties are its shared metadata
         // container (ruling 29: conversion and rollback rewrap it with the
-        // ring), written here by the owner's PROPPATCH, sealed.
+        // ring), written here by the owner's PROPPATCH, sealed. v1.2.3 made
+        // the Apple colour and order live preferences, so the container is
+        // written with custom dead properties.
         client
             .request(
                 "PROPPATCH",
                 &format!("{home}{slug}/"),
                 concat!(
-                    "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:I=\"http://apple.com/ns/ical/\">",
-                    "<D:set><D:prop><I:calendar-color>#ABCDEF77</I:calendar-color>",
-                    "<I:calendar-order>71</I:calendar-order></D:prop></D:set></D:propertyupdate>"
+                    "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:X=\"urn:x-conversion-dead\">",
+                    "<D:set><D:prop><X:conversion-colour>#ABCDEF77</X:conversion-colour>",
+                    "<X:conversion-order>71</X:conversion-order></D:prop></D:set></D:propertyupdate>"
                 ),
             )
             .await
