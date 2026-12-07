@@ -143,12 +143,12 @@ const _: () = {
 /// (`common::za::lease::sweep_expired_uid_leases`) scans that range and is
 /// the only cleanup of lease keys.
 ///
-/// The byte is 200, far above upstream's sequential `KV_*` prefixes
-/// (`common::KV_*`, which v1.2.4 extends to 28) and `SystemKind`
-/// (`write::key::SystemKind`, the other first bytes of `Subspace::System`).
-/// `common::za::lease` asserts both at compile time. Fork releases up to
-/// 0.4.0 used 27.
-pub const ZA_UID_LEASE_PREFIX: u8 = 200;
+///
+/// The byte is 27 and shares `Subspace::System` only with upstream's
+/// `SystemKind` keys (`write::key::SystemKind`), which `common::za::lease`
+/// checks at compile time. The in-memory store's `KV_*` prefixes are a
+/// separate key space and never meet it.
+pub const ZA_UID_LEASE_PREFIX: u8 = 27;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]

@@ -162,62 +162,24 @@ pub async fn sweep_expired_uid_leases(store: &Store) -> trc::Result<usize> {
 /// The subspace that holds every lease (ruling 24).
 pub const LEASE_SUBSPACE: Subspace = Subspace::System;
 
-/// Every first byte upstream assigns: the in-memory store's `KV_*` prefixes
-/// and the `SystemKind` keys that share `Subspace::System` with the leases.
-/// A merge that adds a `KV_*` constant or a `SystemKind` variant adds it here.
-const UPSTREAM_KEY_PREFIXES: &[u8] = &[
-    crate::KV_ACME,
-    crate::KV_OAUTH,
-    crate::KV_RATE_LIMIT_RCPT,
-    crate::KV_RATE_LIMIT_SCAN,
-    crate::KV_RATE_LIMIT_LOITER,
-    crate::KV_RATE_LIMIT_AUTH,
-    crate::KV_RATE_LIMIT_SMTP,
-    crate::KV_RATE_LIMIT_CONTACT,
-    crate::KV_RATE_LIMIT_HTTP_AUTHENTICATED,
-    crate::KV_RATE_LIMIT_HTTP_ANONYMOUS,
-    crate::KV_RATE_LIMIT_IMAP,
-    crate::KV_QUOTA_BLOB,
-    crate::KV_RATE_LIMIT_AVAILABILITY,
-    crate::KV_GREYLIST,
-    crate::KV_LOCK_QUEUE_MESSAGE,
-    crate::KV_LOCK_TASK,
-    crate::KV_LOCK_DAV,
-    crate::KV_LOCK_SEARCH_INDEX,
-    crate::KV_OAUTH_CIMD,
-    crate::KV_RATE_LIMIT_CIMD,
-    crate::KV_KEY_LOOKUP,
-    crate::KV_LOCK_RESOURCE_BOOKING,
-    crate::KV_LOCK_CREATE,
-    // `KV_EXCHANGE_SESSION`, `KV_LOCK_EXCHANGE_SESSION`, `KV_EXCHANGE_SUBMIT`
-    // and `KV_LOCK_EXCHANGE_SUBMIT` (23-26) exist only with `exchange`.
-    23,
-    24,
-    25,
-    26,
+/// The other first bytes of `Subspace::System`: upstream's `SystemKind`
+/// keys. The in-memory store's `KV_*` prefixes are a separate key space and
+/// cannot collide with a lease. A merge that adds a `SystemKind` variant
+/// adds its byte here.
+const SYSTEM_KEY_PREFIXES: &[u8] = &[
     store::write::key::SystemKind::SchemaVersion as u8,
     store::write::key::SystemKind::NodeId as u8,
-    // `SystemKind::BlobMirrorRepair` exists only with `enterprise`.
+    // `SystemKind::BlobMirrorRepair` (0x02) exists only with `enterprise`.
     2,
 ];
 
 const _: () = {
     let mut i = 0;
-    while i < UPSTREAM_KEY_PREFIXES.len() {
-        assert!(UPSTREAM_KEY_PREFIXES[i] < ZA_UID_LEASE_PREFIX);
+    while i < SYSTEM_KEY_PREFIXES.len() {
+        assert!(SYSTEM_KEY_PREFIXES[i] != ZA_UID_LEASE_PREFIX);
         i += 1;
     }
-    // Room for upstream's sequential ranges to grow.
-    assert!(ZA_UID_LEASE_PREFIX >= 200);
 };
-
-#[cfg(feature = "exchange")]
-const _: () = assert!(
-    crate::KV_EXCHANGE_SESSION < ZA_UID_LEASE_PREFIX
-        && crate::KV_LOCK_EXCHANGE_SESSION < ZA_UID_LEASE_PREFIX
-        && crate::KV_EXCHANGE_SUBMIT < ZA_UID_LEASE_PREFIX
-        && crate::KV_LOCK_EXCHANGE_SUBMIT < ZA_UID_LEASE_PREFIX
-);
 
 fn lease_class(key: Vec<u8>) -> ValueClass {
     ValueClass::Any(AnyClass {
