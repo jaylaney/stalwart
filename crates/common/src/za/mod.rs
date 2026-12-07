@@ -20,6 +20,9 @@ pub mod metadata;
 pub mod search;
 pub mod tokens;
 
+#[cfg(test)]
+mod encoding_tests;
+
 #[cfg(feature = "test_mode")]
 pub mod test_hooks;
 
