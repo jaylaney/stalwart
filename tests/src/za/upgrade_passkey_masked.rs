@@ -12,6 +12,7 @@ use crate::{
     },
     za::STRONG,
 };
+use common::network::masked::MaskedAddress;
 use nlp::language::Language;
 use registry::{
     schema::{
@@ -161,10 +162,14 @@ async fn insert_masked_fixture(
     enable: bool,
     expires_at: Option<UTCDateTime>,
 ) -> Id {
+    // v1.2.3's `MaskedAddress::is_deliverable` matches the presented local
+    // part against the stored address, so the record carries the address
+    // upstream's creation would generate for its id (`masked_address`).
+    let id = test.server.registry().assign_id();
     let object = Object::from(MaskedEmail {
         enable,
         account_id: owner.id(),
-        email: "upgrade-masked-fixture@example.com".into(),
+        email: MaskedAddress::generate(id, None, "upgrade", "example.com"),
         created_at: UTCDateTime::now(),
         expires_at,
         ..Default::default()
@@ -172,16 +177,14 @@ async fn insert_masked_fixture(
     let outcome = test
         .server
         .registry()
-        .write(RegistryWrite::Insert {
-            object: &object,
-            id: None,
-        })
+        .write(RegistryWrite::insert_with_id(Id::new(id), &object))
         .await
         .unwrap();
-    let RegistryWriteResult::Success(id) = outcome else {
+    let RegistryWriteResult::Success(inserted) = outcome else {
         panic!("masked fixture insert failed: {outcome:?}");
     };
-    id
+    assert_eq!(inserted, Id::new(id));
+    inserted
 }
 
 async fn delete_masked_fixture(test: &TestServer, id: Id) {
