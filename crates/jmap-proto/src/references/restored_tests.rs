@@ -71,7 +71,7 @@ fn eval_value_references() {
 
     let mut response = Response::new(
         1234,
-        request.created_ids.unwrap_or_default(),
+        request.created_ids,
         request.method_calls.len(),
     );
 
@@ -218,7 +218,7 @@ fn eval_property_references() {
 
     let mut response = Response::new(
         1234,
-        request.created_ids.unwrap_or_default(),
+        request.created_ids,
         request.method_calls.len(),
     );
 
@@ -412,7 +412,7 @@ fn eval_create_references() {
 
     let response = Response::new(
         1234,
-        request.created_ids.unwrap_or_default(),
+        request.created_ids,
         request.method_calls.len(),
     );
 
@@ -557,7 +557,7 @@ fn eval_create_references() {
 
     let mut response = Response::new(
         1234,
-        request.created_ids.unwrap_or_default(),
+        request.created_ids,
         request.method_calls.len(),
     );
 
@@ -647,7 +647,7 @@ fn eval_create_references() {
 fn eval_nested_element_ref() {
     let mut created_ids = AHashMap::new();
     created_ids.insert("server-1".to_string(), Id::new(42).into());
-    let response = Response::new(0, created_ids, 0);
+    let response = Response::new(0, Some(created_ids), 0);
 
     let mut value: Value<'_, MailboxProperty, MailboxValue> = Value::Object(Map::from(vec![
         (
@@ -684,7 +684,7 @@ fn eval_array_element_ref() {
     let mut created_ids = AHashMap::new();
     created_ids.insert("a".to_string(), Id::new(1).into());
     created_ids.insert("b".to_string(), Id::new(2).into());
-    let response = Response::new(0, created_ids, 0);
+    let response = Response::new(0, Some(created_ids), 0);
 
     let mut value: Value<'_, MailboxProperty, MailboxValue> = Value::Object(Map::from(vec![(
         Key::Property(MailboxProperty::ParentId),
@@ -714,7 +714,7 @@ fn eval_array_element_ref() {
 fn eval_nested_array_of_objects_with_element_ref() {
     let mut created_ids = AHashMap::new();
     created_ids.insert("a".to_string(), Id::new(7).into());
-    let response = Response::new(0, created_ids, 0);
+    let response = Response::new(0, Some(created_ids), 0);
 
     let mut value: Value<'_, MailboxProperty, MailboxValue> = Value::Object(Map::from(vec![(
         Key::Property(MailboxProperty::ParentId),
@@ -744,7 +744,7 @@ fn eval_nested_array_of_objects_with_element_ref() {
 
 #[test]
 fn eval_graph_collects_nested_ref() {
-    let response = Response::new(0, AHashMap::new(), 0);
+    let response = Response::new(0, Some(AHashMap::new()), 0);
     let mut graph_map: AHashMap<String, Vec<String>> = AHashMap::new();
     let child_id = "outer".to_string();
 
@@ -771,7 +771,7 @@ fn eval_graph_collects_nested_ref() {
 
 #[test]
 fn eval_unresolved_nested_ref_errors_without_graph() {
-    let response = Response::new(0, AHashMap::new(), 0);
+    let response = Response::new(0, Some(AHashMap::new()), 0);
 
     let mut value: Value<'_, MailboxProperty, MailboxValue> = Value::Object(Map::from(vec![(
         Key::Property(MailboxProperty::ParentId),
@@ -795,7 +795,7 @@ fn eval_unresolved_nested_ref_errors_without_graph() {
 fn eval_depth_limit_blocks_walk_into_inner_object() {
     let mut created_ids = AHashMap::new();
     created_ids.insert("inner".to_string(), Id::new(99).into());
-    let response = Response::new(0, created_ids, 0);
+    let response = Response::new(0, Some(created_ids), 0);
 
     let mut value: Value<'_, MailboxProperty, MailboxValue> = Value::Object(Map::from(vec![(
         Key::Property(MailboxProperty::ParentId),
@@ -835,7 +835,7 @@ fn eval_depth_limit_blocks_walk_into_inner_object() {
 fn eval_depth_limit_substitutes_element_at_max_depth() {
     let mut created_ids = AHashMap::new();
     created_ids.insert("inner".to_string(), Id::new(99).into());
-    let response = Response::new(0, created_ids, 0);
+    let response = Response::new(0, Some(created_ids), 0);
 
     let mut value: Value<'_, MailboxProperty, MailboxValue> = Value::Object(Map::from(vec![(
         Key::Property(MailboxProperty::ParentId),
@@ -867,7 +867,7 @@ fn trusted_email_references_are_per_occurrence_and_follow_binding_replacement() 
     use crate::object::email::Email;
     use crate::object::mailbox::Mailbox;
     let id = Id::from_parts(3, 42);
-    let mut response = Response::new(0, AHashMap::from_iter([("client".into(), id.into())]), 0);
+    let mut response = Response::new(0, Some(AHashMap::from_iter([("client".into(), id.into())])), 0);
     let mut created = SetResponse::<Email>::from_request(&Default::default(), 0).unwrap();
     created.account_id = Some(Id::new(7));
     created.created("server".into(), id);
@@ -922,7 +922,7 @@ fn submission_trust_follows_create_name_and_does_not_cover_equal_literals() {
     use crate::method::set::SetResponse;
     use crate::object::email::Email;
     let id = Id::from_parts(3, 42);
-    let mut response = Response::new(0, AHashMap::from_iter([("client".into(), id.into())]), 0);
+    let mut response = Response::new(0, Some(AHashMap::from_iter([("client".into(), id.into())])), 0);
     let mut created = SetResponse::<Email>::from_request(&Default::default(), 0).unwrap();
     created.account_id = Some(Id::new(7));
     created.created("server".into(), id);
@@ -955,7 +955,7 @@ fn submission_trust_follows_create_name_and_does_not_cover_equal_literals() {
 fn duplicate_submission_properties_do_not_share_reference_trust() {
     use crate::{method::set::SetResponse, object::email::Email};
     let id = Id::from_parts(3, 42);
-    let mut response = Response::new(0, AHashMap::new(), 0);
+    let mut response = Response::new(0, Some(AHashMap::new()), 0);
     let mut created = SetResponse::<Email>::from_request(&Default::default(), 0).unwrap();
     created.account_id = Some(Id::new(7));
     created.created("server".into(), id);
