@@ -350,13 +350,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "16e2cdb6d5ed835199484bb92bb8b3edd526effe995c61732580439c1a67e2e9"
 dependencies = [
  "base64 0.22.1",
- "http 1.5.0",
+ "http 1.6.0",
  "log",
  "rustls",
  "serde",
  "serde_json",
  "url",
- "webpki-roots 1.0.12",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -388,9 +388,22 @@ version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
 dependencies = [
- "aws-lc-sys",
+ "aws-lc-sys 0.47.0",
  "untrusted 0.7.1",
  "zeroize",
+]
+
+[[package]]
+name = "aws-lc-sys"
+version = "0.46.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1622d8446a2d4b2ce0c7eefc73dd43a99779028d5ee5c2dd8073a658ba8a2bc"
+dependencies = [
+ "cc",
+ "cmake",
+ "dunce",
+ "fs_extra",
+ "pkg-config",
 ]
 
 [[package]]
@@ -424,7 +437,7 @@ dependencies = [
  "axum-core",
  "bytes",
  "futures-util",
- "http 1.5.0",
+ "http 1.6.0",
  "http-body",
  "http-body-util",
  "itoa",
@@ -448,7 +461,7 @@ checksum = "08c78f31d7b1291f7ee735c1c6780ccde7785daae9a9206026862dab7d8792d1"
 dependencies = [
  "bytes",
  "futures-core",
- "http 1.5.0",
+ "http 1.6.0",
  "http-body",
  "http-body-util",
  "mime",
@@ -746,7 +759,7 @@ dependencies = [
  "futures-util",
  "hex",
  "home",
- "http 1.5.0",
+ "http 1.6.0",
  "http-body-util",
  "hyper",
  "hyper-named-pipe",
@@ -1029,12 +1042,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
+ "js-sys",
  "num-traits",
  "serde",
-<<<<<<< HEAD
  "wasm-bindgen",
-=======
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
  "windows-link 0.2.1",
 ]
 
@@ -1156,7 +1167,7 @@ dependencies = [
  "jsonwebtoken",
  "libc",
  "lz4_flex 0.14.2",
- "mail-auth",
+ "mail-auth 0.17.0",
  "mail-builder",
  "mail-parser",
  "md5",
@@ -1555,8 +1566,6 @@ dependencies = [
 ]
 
 [[package]]
-<<<<<<< HEAD
-=======
 name = "crypto-primes"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1578,7 +1587,6 @@ dependencies = [
 ]
 
 [[package]]
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 name = "csv"
 version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2056,7 +2064,6 @@ dependencies = [
 ]
 
 [[package]]
-<<<<<<< HEAD
 name = "docker_credential"
 version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2065,7 +2072,9 @@ dependencies = [
  "base64 0.22.1",
  "serde",
  "serde_json",
-=======
+]
+
+[[package]]
 name = "dtoa"
 version = "1.0.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2078,7 +2087,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cd1511a7b6a56299bd043a9c167a6d2bfb37bf84a6dfceaba651168adfb43c87"
 dependencies = [
  "dtoa",
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 ]
 
 [[package]]
@@ -2244,7 +2252,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2421,20 +2429,10 @@ dependencies = [
 ]
 
 [[package]]
-<<<<<<< HEAD
-name = "ferroid"
-version = "2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee93edf3c501f0035bbeffeccfed0b79e14c311f12195ec0e661e114a0f60da4"
-dependencies = [
- "portable-atomic",
- "rand 0.10.4",
- "web-time",
-=======
 name = "fdb"
 version = "1.2.3"
 dependencies = [
- "aws-lc-sys",
+ "aws-lc-sys 0.47.0",
  "bytes",
  "crossbeam-utils",
  "fastrand",
@@ -2482,7 +2480,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+]
+
+[[package]]
+name = "ferroid"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee93edf3c501f0035bbeffeccfed0b79e14c311f12195ec0e661e114a0f60da4"
+dependencies = [
+ "portable-atomic",
+ "rand 0.10.4",
+ "web-time",
 ]
 
 [[package]]
@@ -3177,15 +3185,9 @@ version = "0.40.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "456a1a377e608e555d22ddab27ac0114bc7a7b4199078108e34c2aeae6c9b130"
 dependencies = [
-<<<<<<< HEAD
- "cfg-if",
- "libc",
- "windows-link 0.2.1",
-=======
  "log",
  "markup5ever",
  "memchr",
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 ]
 
 [[package]]
@@ -3211,7 +3213,7 @@ dependencies = [
  "jmap",
  "jmap-tools",
  "jmap_proto",
- "mail-auth",
+ "mail-auth 0.17.0",
  "mail-builder",
  "mail-parser",
  "mime",
@@ -3362,7 +3364,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
- "webpki-roots 1.0.12",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -4115,7 +4117,7 @@ dependencies = [
  "jiff 1.1.0",
  "jmap-tools",
  "jmap_proto",
- "mail-auth",
+ "mail-auth 0.17.0",
  "mail-builder",
  "mail-parser",
  "memchr",
@@ -4630,12 +4632,35 @@ dependencies = [
 
 [[package]]
 name = "mail-auth"
+version = "0.15.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3a38e106bc724fb87601fce70bef65c12498b19cdb320994330eae1080d035f"
+dependencies = [
+ "aws-lc-rs",
+ "aws-lc-sys 0.46.0",
+ "encodify",
+ "getrandom 0.2.17",
+ "getrandom 0.4.3",
+ "hashify",
+ "hickory-resolver",
+ "idna",
+ "mail-parser",
+ "memchr",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "simdutf8",
+ "similar 3.2.1",
+]
+
+[[package]]
+name = "mail-auth"
 version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e81b3552c4f06dd96b339baed35bb85898b995dc908b4fd9125dee45f9ac8055"
 dependencies = [
  "aws-lc-rs",
- "aws-lc-sys",
+ "aws-lc-sys 0.47.0",
  "encodify",
  "getrandom 0.2.17",
  "getrandom 0.4.3",
@@ -5473,7 +5498,6 @@ dependencies = [
  "redox_syscall 0.9.5",
  "smallvec",
  "windows-link 0.2.1",
-<<<<<<< HEAD
 ]
 
 [[package]]
@@ -5499,8 +5523,6 @@ dependencies = [
  "regex-syntax",
  "structmeta",
  "syn 2.0.119",
-=======
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 ]
 
 [[package]]
@@ -5829,15 +5851,6 @@ dependencies = [
 ]
 
 [[package]]
-<<<<<<< HEAD
-name = "poly1305"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c"
-dependencies = [
- "cpufeatures 0.3.1",
- "universal-hash",
-=======
 name = "png"
 version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5848,7 +5861,16 @@ dependencies = [
  "fdeflate",
  "flate2",
  "miniz_oxide 0.8.9",
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+]
+
+[[package]]
+name = "poly1305"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c"
+dependencies = [
+ "cpufeatures 0.3.1",
+ "universal-hash",
 ]
 
 [[package]]
@@ -6279,7 +6301,7 @@ dependencies = [
  "once_cell",
  "socket2 0.6.5",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6599,7 +6621,7 @@ dependencies = [
  "hashify",
  "jmap-tools",
  "lz4_flex 0.14.2",
- "mail-auth",
+ "mail-auth 0.17.0",
  "serde",
  "smtp-report",
  "tokio",
@@ -6627,7 +6649,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-util",
- "http 1.5.0",
+ "http 1.6.0",
  "http-body",
  "http-body-util",
  "hyper",
@@ -6655,7 +6677,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-streams 0.4.2",
  "web-sys",
- "webpki-roots 1.0.12",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -6909,7 +6931,7 @@ dependencies = [
  "futures-util",
  "hex",
  "hmac 0.12.1",
- "http 1.5.0",
+ "http 1.6.0",
  "log",
  "maybe-async",
  "md5",
@@ -6978,7 +7000,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7046,7 +7068,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7308,7 +7330,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b55fb86dfd3a2f5f76ea78310a88f96c4ea21a3031f8d212443d56123fd0521"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7793,7 +7815,7 @@ dependencies = [
  "email",
  "encodify",
  "hashify",
- "mail-auth",
+ "mail-auth 0.17.0",
  "mail-builder",
  "mail-parser",
  "memchr",
@@ -7836,7 +7858,7 @@ version = "1.2.3"
 dependencies = [
  "flate2",
  "hashify",
- "mail-auth",
+ "mail-auth 0.17.0",
  "mail-builder",
  "mail-parser",
  "memchr",
@@ -7920,7 +7942,7 @@ dependencies = [
  "idna",
  "image",
  "infer",
- "mail-auth",
+ "mail-auth 0.17.0",
  "mail-parser",
  "memchr",
  "nlp",
@@ -8049,11 +8071,7 @@ dependencies = [
 
 [[package]]
 name = "stalwart"
-<<<<<<< HEAD
 version = "0.5.0-dev"
-=======
-version = "1.2.3"
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 dependencies = [
  "common",
  "coordinator",
@@ -8347,10 +8365,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8386,7 +8404,7 @@ dependencies = [
  "etcetera",
  "ferroid",
  "futures",
- "http 1.5.0",
+ "http 1.6.0",
  "itertools 0.14.0",
  "log",
  "memchr",
@@ -8427,7 +8445,7 @@ dependencies = [
  "form_urlencoded",
  "futures",
  "groupware",
- "http 1.1.1",
+ "http 1.2.3",
  "http_proto",
  "hyper",
  "hyper-util",
@@ -8437,7 +8455,7 @@ dependencies = [
  "jmap-client",
  "jmap-tools",
  "jmap_proto",
- "mail-auth",
+ "mail-auth 0.15.1",
  "mail-builder",
  "mail-parser",
  "managesieve",
@@ -8456,7 +8474,7 @@ dependencies = [
  "serde_json",
  "serial_test",
  "services",
- "sha2 0.11.1",
+ "sha2 0.11.3",
  "sieve-rs",
  "smtp",
  "smtp-proto",
@@ -8780,7 +8798,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "h2",
- "http 1.5.0",
+ "http 1.6.0",
  "http-body",
  "http-body-util",
  "hyper",
@@ -8967,7 +8985,7 @@ dependencies = [
  "event_macro",
  "hashify",
  "itoa",
- "mail-auth",
+ "mail-auth 0.17.0",
  "mail-parser",
  "parking_lot 0.13.0",
  "reqwest 0.13.5",
@@ -8998,7 +9016,7 @@ checksum = "6c01152af293afb9c7c2a57e4b559c5620b421f6d133261c60dd2d0cdb38e6b8"
 dependencies = [
  "bytes",
  "data-encoding",
- "http 1.5.0",
+ "http 1.6.0",
  "httparse",
  "log",
  "rand 0.9.5",
@@ -9313,7 +9331,7 @@ dependencies = [
  "idna",
  "jiff 1.1.0",
  "libc",
- "mail-auth",
+ "mail-auth 0.17.0",
  "memchr",
  "nohash-hasher",
  "psl",
@@ -9388,7 +9406,7 @@ dependencies = [
  "hmac 0.13.0",
  "rand 0.10.4",
  "rkyv",
- "sha2 0.11.1",
+ "sha2 0.11.3",
  "subtle",
  "tokio",
  "x25519-dalek",
@@ -9658,7 +9676,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9711,7 +9729,6 @@ dependencies = [
  "windows-implement",
  "windows-interface",
  "windows-link 0.2.1",
-<<<<<<< HEAD
  "windows-result 0.4.1",
  "windows-strings 0.5.1",
 ]
@@ -9725,10 +9742,6 @@ dependencies = [
  "windows-core 0.61.2",
  "windows-link 0.1.3",
  "windows-threading",
-=======
- "windows-result",
- "windows-strings",
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 ]
 
 [[package]]
@@ -9766,7 +9779,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
-<<<<<<< HEAD
+name = "windows-link"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
 name = "windows-numerics"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9775,12 +9793,6 @@ dependencies = [
  "windows-core 0.61.2",
  "windows-link 0.1.3",
 ]
-=======
-name = "windows-link"
-version = "0.101.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 
 [[package]]
 name = "windows-registry"
@@ -9789,7 +9801,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "02752bf7fbdcce7f2a27a742f798510f3e5ad88dbe84871e5168e2120c3d5720"
 dependencies = [
  "windows-link 0.2.1",
-<<<<<<< HEAD
  "windows-result 0.4.1",
  "windows-strings 0.5.1",
 ]
@@ -9801,10 +9812,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "56f42bd332cc6c8eac5af113fc0c1fd6a8fd2aa08a0119358686e5160d0586c6"
 dependencies = [
  "windows-link 0.1.3",
-=======
- "windows-result",
- "windows-strings",
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 ]
 
 [[package]]
@@ -9814,7 +9821,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7781fa89eaf60850ac3d2da7af8e5242a5ea78d1a11c49bf2910bb5a73853eb5"
 dependencies = [
  "windows-link 0.2.1",
-<<<<<<< HEAD
 ]
 
 [[package]]
@@ -9824,8 +9830,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "56e6c93f3a0c3b36176cb1327a4958a0353d5d166c2a35cb268ace15e91d3b57"
 dependencies = [
  "windows-link 0.1.3",
-=======
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 ]
 
 [[package]]
@@ -9853,8 +9857,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link 0.2.1",
-<<<<<<< HEAD
-=======
 ]
 
 [[package]]
@@ -9864,7 +9866,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
 dependencies = [
  "windows-link 0.101.0",
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 ]
 
 [[package]]

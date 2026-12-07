@@ -22,12 +22,8 @@ types = { path = "../types" }
 directory = { path =  "../directory" }
 services = { path =  "../services" }
 registry = { path =  "../registry" }
-<<<<<<< HEAD
 vault = { path = "../vault" }
-mail-parser = { version = "1.0", features = ["full_encoding"] } 
-=======
 mail-parser = { version = "1.0.4", features = ["full_encoding"] } 
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 mail-builder = { version = "2.0" }
 mail-auth = { version = "0.17.0", features = ["generate", "arc"] }
 tokio = { version = "1.54", features = ["rt", "time"] }
@@ -52,11 +48,8 @@ flate2 = "1.1"
 jmap-tools = { path = "../jmap-tools" }
 
 [features]
-<<<<<<< HEAD
 test_mode = []
-=======
 exchange = ["dep:exchange", "common/exchange"]
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 dev_mode = []
 enterprise = ["dep:scim", "scim/enterprise", "store/enterprise", "common/enterprise", "utils/enterprise", "trc/enterprise", "email/enterprise", "smtp/enterprise", "jmap/enterprise", "dav/enterprise", "exchange?/enterprise", "groupware/enterprise", "http_proto/enterprise", "jmap_proto/enterprise", "directory/enterprise", "services/enterprise", "registry/enterprise"]
 

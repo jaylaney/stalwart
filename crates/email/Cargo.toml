@@ -28,24 +28,17 @@ rkyv.workspace = true
 compact_str = "0.10.0"
 tinyvec = { version = "1.13.3", features = ["alloc"] }
 bytecount = "0.6"
-<<<<<<< HEAD
 zeroize = "1.9"
-=======
 encodify = "1.0"
 percent-encoding = "2.3.2"
 blake3 = "1.8"
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 
 [features]
 test_mode = []
 enterprise = ["utils/enterprise", "store/enterprise", "trc/enterprise", "jmap_proto/enterprise", "common/enterprise", "groupware/enterprise", "registry/enterprise"]
 
 [dev-dependencies]
-<<<<<<< HEAD
 common = { path = "../common", features = ["test_mode"] }
-encodify = "1.0"
-=======
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 tokio = { version = "1.54", features = ["full"] }
 serde_json = "1.0"
 

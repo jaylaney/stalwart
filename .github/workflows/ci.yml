@@ -372,24 +372,12 @@ jobs:
           path: artifacts
 
   macos:
-<<<<<<< HEAD
-    # Disabled in this fork: these builds enable the enterprise feature (see issue #25).
+    # Disabled in this fork: the dispatched CI macOS builds enable the enterprise feature (see issue #25).
     if: ${{ false }}
-    name: Build / ${{matrix.target}}
-    runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-          - target: x86_64-apple-darwin
-=======
     name: Dispatch macOS build
-    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
       actions: write
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
     steps:
       - name: Dispatch CI macOS
         env:

@@ -87,11 +87,8 @@ redis = ["dep:redis", "dep:deadpool", "deadpool/rt_tokio_1", "dep:futures"]
 keep = ["dep:keep-client", "dep:keep-proto"]
 
 enterprise = ["utils/enterprise", "trc/enterprise", "registry/enterprise"]
-<<<<<<< HEAD
 test_mode = []
-=======
 exchange = []
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 
 [lints]
 workspace = true

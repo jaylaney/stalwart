@@ -231,7 +231,7 @@ jobs:
         # UNIT_TEST_FEATURES). `-p http` is ambiguous in this workspace. The
         # gates' configuration test.yml__unit-tests__http-unit-tests is this
         # step; its name and command are the selection move's.
-        run: cargo test -p http@1.1.1 --lib --bins --features test_mode,enterprise
+        run: cargo test -p http@1.2.3 --lib --bins --features test_mode,enterprise
 
   upstream-suites:
     name: Upstream Suites

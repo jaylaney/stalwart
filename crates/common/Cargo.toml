@@ -107,12 +107,8 @@ keep = ["store/keep"]
 
 [dev-dependencies]
 tokio = { version = "1.54", features = ["full"] }
-<<<<<<< HEAD
-regex = "1.13.1"
-totp-rs = { version = "6.0.0", features = ["otpauth"] }
-=======
 regex = "1.13.2"
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+totp-rs = { version = "6.0.0", features = ["otpauth"] }
 
 [lints]
 workspace = true
