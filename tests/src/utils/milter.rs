@@ -109,15 +109,19 @@ async fn accept_milter(
                     let cmd = Command::deserialize(bytes.as_ref());
 
                     let response = match cmd {
-                        Command::Abort | Command::Macro { .. } => continue,
+                        Command::Macro { .. } => continue,
+                        Command::Abort | Command::QuitNewConnection => {
+                            action = None;
+                            modifications = None;
+                            continue;
+                        }
                         Command::Body { .. }
                         | Command::Data
                         | Command::Connect { .. }
                         | Command::Header { .. }
                         | Command::Helo { .. }
                         | Command::Rcpt { .. }
-                        | Command::QuitNewConnection
-                        | Command::EndOfHeader => Response::Action(Action::Accept),
+                        | Command::EndOfHeader => Response::Action(Action::Continue),
                         Command::OptionNegotiation(_) => Response::OptionNegotiation(Options {
                             version: 6,
                             actions: 0,
@@ -164,7 +168,7 @@ async fn accept_milter(
                                 }
                             }
                             .into();
-                            Response::Action(Action::Accept)
+                            Response::Action(Action::Continue)
                         }
                         Command::Quit => break 'outer,
                         Command::EndOfBody => {
