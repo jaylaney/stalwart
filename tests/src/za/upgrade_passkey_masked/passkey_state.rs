@@ -488,7 +488,21 @@ pub(super) async fn login_recheck_refuses_account_protected_mid_login(test: &Tes
         "an account protected mid-login must return only failure"
     );
     assert_challenge_present(test, challenge, false).await;
-    assert_protected_trace(traced, id).await;
+    // The verifier ran while the account was ordinary, so its success is
+    // traced; the post-token recheck's refusal must follow it.
+    let events = traced.finish().await;
+    let success = events.iter().position(|event| {
+        event.typ == EventType::Auth(AuthEvent::Success) && event.account_id == Some(id as u64)
+    });
+    let refusal = events.iter().position(|event| {
+        event.typ == EventType::Auth(AuthEvent::Failed)
+            && event.account_id == Some(id as u64)
+            && event.reason == PASSKEY_PROTECTED_REASON
+    });
+    assert!(
+        matches!((success, refusal), (Some(s), Some(r)) if s < r),
+        "the verifier's success must be followed by the recheck's refusal: {events:#?}"
+    );
     assert!(grants(test, &owner).await.is_empty());
     assert!(raw_token_record(test, id).await.is_none());
 
