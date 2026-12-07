@@ -20,7 +20,8 @@ pub async fn test(test: &TestServer) {
             "dav",
             concat!(
                 "1, 2, 3, access-control, extended-mkcol, calendar-access, ",
-                "calendar-auto-schedule, calendar-no-timezone, addressbook"
+                "calendar-auto-schedule, calendar-no-timezone, calendar-availability, ",
+                "inbox-availability, addressbook"
             ),
         )
         .with_header(
