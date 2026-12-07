@@ -49,8 +49,8 @@ trc = { path = "../crates/trc", features = ["enterprise"] }
 managesieve = { path = "../crates/managesieve", features = ["enterprise"] }
 smtp-proto = { path = "../crates/smtp-proto" }
 smtp-report = { path = "../crates/smtp-report" }
-mail-auth = { version = "0.15.1", features = ["test"] }
-mail-parser = { version = "1.0", features = ["full_encoding"] }
+mail-auth = { version = "0.17.0", features = ["test"] }
+mail-parser = { version = "1.0.4", features = ["full_encoding"] }
 mail-builder = "2.0"
 sieve-rs = { path = "../crates/sieve" }
 utils = { path = "../crates/utils", features = ["test_mode"] }

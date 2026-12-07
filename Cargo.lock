@@ -388,22 +388,9 @@ version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
 dependencies = [
- "aws-lc-sys 0.47.0",
+ "aws-lc-sys",
  "untrusted 0.7.1",
  "zeroize",
-]
-
-[[package]]
-name = "aws-lc-sys"
-version = "0.46.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1622d8446a2d4b2ce0c7eefc73dd43a99779028d5ee5c2dd8073a658ba8a2bc"
-dependencies = [
- "cc",
- "cmake",
- "dunce",
- "fs_extra",
- "pkg-config",
 ]
 
 [[package]]
@@ -1167,7 +1154,7 @@ dependencies = [
  "jsonwebtoken",
  "libc",
  "lz4_flex 0.14.2",
- "mail-auth 0.17.0",
+ "mail-auth",
  "mail-builder",
  "mail-parser",
  "md5",
@@ -2432,7 +2419,7 @@ dependencies = [
 name = "fdb"
 version = "1.2.3"
 dependencies = [
- "aws-lc-sys 0.47.0",
+ "aws-lc-sys",
  "bytes",
  "crossbeam-utils",
  "fastrand",
@@ -3213,7 +3200,7 @@ dependencies = [
  "jmap",
  "jmap-tools",
  "jmap_proto",
- "mail-auth 0.17.0",
+ "mail-auth",
  "mail-builder",
  "mail-parser",
  "mime",
@@ -4117,7 +4104,7 @@ dependencies = [
  "jiff 1.1.0",
  "jmap-tools",
  "jmap_proto",
- "mail-auth 0.17.0",
+ "mail-auth",
  "mail-builder",
  "mail-parser",
  "memchr",
@@ -4632,35 +4619,12 @@ dependencies = [
 
 [[package]]
 name = "mail-auth"
-version = "0.15.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a3a38e106bc724fb87601fce70bef65c12498b19cdb320994330eae1080d035f"
-dependencies = [
- "aws-lc-rs",
- "aws-lc-sys 0.46.0",
- "encodify",
- "getrandom 0.2.17",
- "getrandom 0.4.3",
- "hashify",
- "hickory-resolver",
- "idna",
- "mail-parser",
- "memchr",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "simdutf8",
- "similar 3.2.1",
-]
-
-[[package]]
-name = "mail-auth"
 version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e81b3552c4f06dd96b339baed35bb85898b995dc908b4fd9125dee45f9ac8055"
 dependencies = [
  "aws-lc-rs",
- "aws-lc-sys 0.47.0",
+ "aws-lc-sys",
  "encodify",
  "getrandom 0.2.17",
  "getrandom 0.4.3",
@@ -6621,7 +6585,7 @@ dependencies = [
  "hashify",
  "jmap-tools",
  "lz4_flex 0.14.2",
- "mail-auth 0.17.0",
+ "mail-auth",
  "serde",
  "smtp-report",
  "tokio",
@@ -7815,7 +7779,7 @@ dependencies = [
  "email",
  "encodify",
  "hashify",
- "mail-auth 0.17.0",
+ "mail-auth",
  "mail-builder",
  "mail-parser",
  "memchr",
@@ -7858,7 +7822,7 @@ version = "1.2.3"
 dependencies = [
  "flate2",
  "hashify",
- "mail-auth 0.17.0",
+ "mail-auth",
  "mail-builder",
  "mail-parser",
  "memchr",
@@ -7942,7 +7906,7 @@ dependencies = [
  "idna",
  "image",
  "infer",
- "mail-auth 0.17.0",
+ "mail-auth",
  "mail-parser",
  "memchr",
  "nlp",
@@ -8455,7 +8419,7 @@ dependencies = [
  "jmap-client",
  "jmap-tools",
  "jmap_proto",
- "mail-auth 0.15.1",
+ "mail-auth",
  "mail-builder",
  "mail-parser",
  "managesieve",
@@ -8985,7 +8949,7 @@ dependencies = [
  "event_macro",
  "hashify",
  "itoa",
- "mail-auth 0.17.0",
+ "mail-auth",
  "mail-parser",
  "parking_lot 0.13.0",
  "reqwest 0.13.5",
@@ -9331,7 +9295,7 @@ dependencies = [
  "idna",
  "jiff 1.1.0",
  "libc",
- "mail-auth 0.17.0",
+ "mail-auth",
  "memchr",
  "nohash-hasher",
  "psl",
