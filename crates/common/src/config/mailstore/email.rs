@@ -147,6 +147,7 @@ impl EmailConfig {
             (StorageQuota::MaxEmailSubmissions, email.max_submissions),
             (StorageQuota::MaxAppPasswords, auth.max_app_passwords),
             (StorageQuota::MaxApiKeys, auth.max_api_keys),
+            (StorageQuota::MaxPasskeys, auth.max_passkeys),
             (StorageQuota::MaxPublicKeys, email.max_public_keys),
             (StorageQuota::MaxPushSubscriptions, jmap.max_subscriptions),
             (StorageQuota::MaxCalendars, calendar.max_calendars),
@@ -171,14 +172,9 @@ impl EmailConfig {
                 max_objects.set(item, max as u32);
             }
         }
-        // SPDX-SnippetBegin
-        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
-        // SPDX-License-Identifier: LicenseRef-SEL
-        #[cfg(feature = "enterprise")]
         if let Some(max) = email.max_masked_addresses {
             max_objects.set(StorageQuota::MaxMaskedAddresses, max as u32);
         }
-        // SPDX-SnippetEnd
 
         // Parse default folders
         let mut default_folders = Vec::new();

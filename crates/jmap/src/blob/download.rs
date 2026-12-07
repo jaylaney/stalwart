@@ -21,6 +21,12 @@ use hyper::body::Bytes;
 use registry::schema::enums::Permission;
 use std::future::Future;
 use store::ValueKey;
+// SPDX-SnippetBegin
+// SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+// SPDX-License-Identifier: LicenseRef-SEL
+#[cfg(feature = "enterprise")]
+use smtp::queue::{Message, spool::SmtpSpool};
+// SPDX-SnippetEnd
 use trc::AddContext;
 use types::acl::Acl;
 use types::blob::{BlobClass, BlobId, BlobSection};
@@ -347,6 +353,10 @@ impl BlobDownload for Server {
             }
             BlobClass::Reserved { account_id, .. } => access_token.is_member(*account_id),
             BlobClass::Embedded { .. } => false,
+            BlobClass::Queued { queue_id } => {
+                access_token.has_permission(Permission::SysQueuedMessageGet)
+                    && is_queued_blob_visible(self, access_token, *queue_id).await?
+            }
         };
 
         Ok(if allowed {
@@ -359,6 +369,7 @@ impl BlobDownload for Server {
     }
 }
 
+<<<<<<< HEAD
 /// Spec 9: whether a blob of `collection` in `account_id` is a key account's
 /// calendar data, which no blob route serves.
 async fn za_calendar_data(server: &Server, collection: u8, account_id: u32) -> trc::Result<bool> {
@@ -525,6 +536,41 @@ fn decode_section(bytes: &[u8], section: &BlobSection) -> Option<Vec<u8>> {
         bytes.get(range).unwrap_or_default()
     };
     section.decode_fetched(fetched.to_vec())
+=======
+// SPDX-SnippetBegin
+// SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+// SPDX-License-Identifier: LicenseRef-SEL
+#[cfg(feature = "enterprise")]
+async fn is_queued_blob_visible(
+    server: &Server,
+    access_token: &AccessToken,
+    queue_id: u64,
+) -> trc::Result<bool> {
+    let Some(tenant_id) = access_token.tenant_id() else {
+        return Ok(true);
+    };
+    match server
+        .read_message_archive(queue_id)
+        .await
+        .caused_by(trc::location!())?
+    {
+        Some(archive) => Ok(archive
+            .unarchive::<Message>()
+            .caused_by(trc::location!())?
+            .has_tenant(tenant_id)),
+        None => Ok(false),
+    }
+}
+// SPDX-SnippetEnd
+
+#[cfg(not(feature = "enterprise"))]
+async fn is_queued_blob_visible(
+    _server: &Server,
+    _access_token: &AccessToken,
+    _queue_id: u64,
+) -> trc::Result<bool> {
+    Ok(true)
+>>>>>>> 3adead91f3c87e7415b58c9ed8e6ec05a5dda521
 }
 
 pub(crate) fn is_shared_item_readable(

@@ -250,7 +250,6 @@ pub enum BlobSwapStoreType {
     Default = 0,
     S3 = 1,
     Azure = 2,
-    FileSystem = 3,
     FoundationDb = 4,
     PostgreSql = 5,
     MySql = 6,
@@ -274,7 +273,7 @@ pub enum CacheSwapType {
     #[default]
     Disabled = 0,
     LocalFile = 1,
-    Redis = 2,
+    InMemory = 2,
     BlobStore = 3,
 }
 
@@ -361,6 +360,7 @@ pub enum CoordinatorType {
     Redis = 5,
     RedisCluster = 6,
     RedisSentinel = 7,
+    Keep = 8,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -379,6 +379,7 @@ pub enum CredentialType {
     Password = 0,
     AppPassword = 1,
     ApiKey = 2,
+    Passkey = 3,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -1011,6 +1012,18 @@ pub enum InMemoryStoreType {
     Redis = 2,
     RedisCluster = 3,
     RedisSentinel = 4,
+    Keep = 5,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[repr(u16)]
+pub enum InMemorySwapStoreType {
+    #[default]
+    Default = 0,
+    Redis = 1,
+    RedisCluster = 2,
+    RedisSentinel = 3,
+    Keep = 4,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -1069,6 +1082,23 @@ pub enum JwtSignatureAlgorithm {
     Hs256 = 8,
     Hs384 = 9,
     Hs512 = 10,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[repr(u16)]
+pub enum KeepStreamMode {
+    #[default]
+    Everywhere = 0,
+    Owner = 1,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[repr(u16)]
+pub enum KeepTlsType {
+    #[default]
+    Disabled = 0,
+    RawPublicKeys = 1,
+    Authority = 2,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -1457,6 +1487,7 @@ pub enum LookupStoreType {
     Redis = 4,
     RedisCluster = 5,
     RedisSentinel = 6,
+    Keep = 7,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -1750,6 +1781,15 @@ pub enum OvhEndpoint {
     KimsufiCa = 3,
     SoyoustartEu = 4,
     SoyoustartCa = 5,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[repr(u16)]
+pub enum PasskeyAlgorithm {
+    #[default]
+    Es256 = 0,
+    Ed25519 = 1,
+    Rs256 = 2,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -2225,20 +2265,11 @@ pub enum Permission {
     SysMailingListUpdate = 394,
     SysMailingListDestroy = 395,
     SysMailingListQuery = 396,
-    // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
-    // SPDX-License-Identifier: LicenseRef-SEL
-    #[cfg(feature = "enterprise")]
     SysMaskedEmailGet = 397,
-    #[cfg(feature = "enterprise")]
     SysMaskedEmailCreate = 398,
-    #[cfg(feature = "enterprise")]
     SysMaskedEmailUpdate = 399,
-    #[cfg(feature = "enterprise")]
     SysMaskedEmailDestroy = 400,
-    #[cfg(feature = "enterprise")]
     SysMaskedEmailQuery = 401,
-    // SPDX-SnippetEnd
     SysMemoryLookupKeyGet = 402,
     SysMemoryLookupKeyCreate = 403,
     SysMemoryLookupKeyUpdate = 404,
@@ -2354,6 +2385,11 @@ pub enum Permission {
     SysOAuthGrantQuery = 502,
     SysOidcProviderGet = 503,
     SysOidcProviderUpdate = 504,
+    SysPasskeyGet = 662,
+    SysPasskeyCreate = 663,
+    SysPasskeyUpdate = 664,
+    SysPasskeyDestroy = 665,
+    SysPasskeyQuery = 666,
     SysPublicKeyGet = 505,
     SysPublicKeyCreate = 506,
     SysPublicKeyUpdate = 507,
@@ -2667,16 +2703,6 @@ pub enum RedisProtocol {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[repr(u16)]
-pub enum RedisSwapStoreType {
-    #[default]
-    Default = 0,
-    Redis = 1,
-    RedisCluster = 2,
-    RedisSentinel = 3,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-#[repr(u16)]
 pub enum RolesType {
     #[default]
     Default = 0,
@@ -2985,7 +3011,7 @@ pub enum SpamClassifierModelType {
 pub enum SpamClassifyParameters {
     #[default]
     Bit7 = 0,
-    Bit8Mime8BitMIMEMessageContent = 1,
+    Bit8Mime = 1,
     BinaryMime = 2,
     SmtpUtf8 = 3,
 }
@@ -3111,16 +3137,12 @@ pub enum StorageQuota {
     MaxContactCards = 11,
     MaxFiles = 12,
     MaxFolders = 13,
-    // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
-    // SPDX-License-Identifier: LicenseRef-SEL
-    #[cfg(feature = "enterprise")]
     MaxMaskedAddresses = 14,
-    // SPDX-SnippetEnd
     MaxAppPasswords = 15,
     MaxApiKeys = 16,
     MaxPublicKeys = 17,
     MaxDiskQuota = 18,
+    MaxPasskeys = 19,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
