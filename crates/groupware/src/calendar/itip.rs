@@ -449,63 +449,10 @@ impl ItipIngest for Server {
         recipient: &str,
         itip_message: &str,
     ) -> Result<Option<ItipMessage<ICalendar>>, ItipIngestError> {
-<<<<<<< HEAD
         // Zero-access fork (iMIP spec 3.1 item 2): the parse with the
         // Exchange fill, then the snapshot with the method's sender rule.
         let itip = itip_parse_inbound(itip_message, recipient)?;
-        let itip_snapshots = itip_sender_snapshot(&itip, account_info.addresses(), sender)?;
-=======
-        // Parse and validate the iTIP message
-        let mut itip = ICalendar::parse(itip_message)
-            .map_err(|_| ItipIngestError::Message(ItipError::ICalendarParseError))
-            .and_then(|ical| {
-                if ical.components.len() > 1
-                    && ical.components[0].component_type == ICalendarComponentType::VCalendar
-                {
-                    Ok(ical)
-                } else {
-                    Err(ItipIngestError::Message(ItipError::ICalendarParseError))
-                }
-            })?;
-
-        // Microsoft Exchange does not include the organizer in REPLY, assume it is the recipient.
-        // This will be validated against the stored event anyway.
-        if itip.components[0]
-            .property(&ICalendarProperty::Method)
-            .and_then(|v| v.values.first())
-            .is_some_and(|v| {
-                matches!(
-                    v,
-                    ICalendarValue::Method(ICalendarMethod::Reply | ICalendarMethod::Request)
-                )
-            })
-        {
-            for comp in &mut itip.components {
-                if comp.component_type.is_scheduling_object() {
-                    let mut has_organizer = false;
-                    let mut has_attendee = false;
-
-                    for entry in &comp.entries {
-                        match entry.name {
-                            ICalendarProperty::Organizer => has_organizer = true,
-                            ICalendarProperty::Attendee => has_attendee = true,
-                            _ => {}
-                        }
-                    }
-
-                    if has_attendee && !has_organizer {
-                        comp.entries.push(ICalendarEntry {
-                            name: ICalendarProperty::Organizer,
-                            params: vec![],
-                            values: [ICalendarValue::Text(format!("mailto:{recipient}"))].into(),
-                        });
-                    }
-                }
-            }
-        }
-
-        let itip_snapshots = match itip_snapshot(&itip, account_info.addresses(), false) {
-            Ok(itip_snapshots) => itip_snapshots,
+        let itip_snapshots = match itip_sender_snapshot(&itip, account_info.addresses(), sender) {
             Err(ItipError::NotOrganizerNorAttendee) if origin == ItipOrigin::Submission => {
                 return Box::pin(self.itip_ingest_forward(
                     account_info,
@@ -516,27 +463,8 @@ impl ItipIngest for Server {
                 ))
                 .await;
             }
-            Err(err) => return Err(ItipIngestError::Message(err)),
+            result => result?,
         };
-        match itip_method(&itip)? {
-            ICalendarMethod::Reply | ICalendarMethod::Refresh | ICalendarMethod::Counter => {
-                if !itip_snapshots.sender_is_organizer_or_attendee(sender) {
-                    return Err(ItipIngestError::Message(
-                        ItipError::SenderIsNotOrganizerNorAttendee,
-                    ));
-                }
-            }
-            ICalendarMethod::Request
-            | ICalendarMethod::Add
-            | ICalendarMethod::Cancel
-            | ICalendarMethod::Publish
-            | ICalendarMethod::Declinecounter => {
-                if itip_snapshots.organizer.email.email != sender {
-                    return Err(ItipIngestError::Message(ItipError::SenderIsNotOrganizer));
-                }
-            }
-        }
->>>>>>> 3adead91f3c87e7415b58c9ed8e6ec05a5dda521
 
         // Obtain changedBy
         let changed_by = if let Some(id) = self.account_id_from_email(sender, true).await? {
@@ -636,130 +564,8 @@ impl ItipIngest for Server {
             let mut ical = itip.clone();
             itip_import_message(&mut ical)?;
 
-<<<<<<< HEAD
-            let account = self.account(account_id).await?;
-            // SPDX-SnippetBegin
-            // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
-            // SPDX-License-Identifier: LicenseRef-SEL
-            // Validate quota
-            #[cfg(feature = "enterprise")]
-            if self
-                .has_available_tenant_quota(&account, itip_message.len() as u64)
-                .await
-                .is_err()
-            {
-                return Err(ItipIngestError::Message(ItipError::QuotaExceeded));
-            }
-            // SPDX-SnippetEnd
-
-            // Obtain parent calendar
-            let Some(parent_id) = self
-                .get_or_create_default_calendar(account_info.account(), account_info.account())
-                .await
-                .caused_by(trc::location!())?
-            else {
-                return Err(ItipIngestError::Message(ItipError::NoDefaultCalendar));
-            };
-
-            // Build event
-            let now = now() as i64;
-            let event = CalendarEvent {
-                names: vec![DavName {
-                    name: format!("{}_{}.ics", now, rand::random::<u64>()),
-                    parent_id,
-                }],
-                schedule_tag: Some(1),
-                ..Default::default()
-            };
-            let current = ical.clone();
-            let event_content = CalendarEventContent {
-                data: CalendarEventData::new(
-                    ical,
-                    Tz::Floating,
-                    self.core.groupware.max_ical_instances,
-                ),
-                ..Default::default()
-            };
-            let next_email_alarms = self
-                .next_event_alarms(
-                    account_id,
-                    &EventAlarmUsers::new(account_id, &event_content)?
-                        .with_event_flags(event.flags),
-                    &event_content.data,
-                    &[parent_id],
-                    now,
-                    &mut DefaultAlertsResolver::default(),
-                )
-                .await
-                .caused_by(trc::location!())?;
-
-            let notification = CalendarEventNotification {
-                event_id: None,
-                changed_by,
-                calendar_ids: vec![parent_id],
-                flags: NotificationAudience::of_event(event.flags)
-                    .with_privacy(current.privacy().is_public())
-                    .flags(),
-                ..Default::default()
-            };
-            let notification_content = CalendarEventNotificationContent::Itip {
-                message: itip,
-                previous: None,
-                current: Some(current),
-            };
-
-            // Prepare write batch
-            let mut batch = BatchBuilder::new();
-            batch.with_account_id(account_id);
-            self.limit_disk_quota(&mut batch, &account);
-            self.limit_object_quota(&mut batch, &account, StorageQuota::MaxCalendarEvents);
-            // Mail spec 6.1: iMIP is reached only for an account read as
-            // ordinary; its writes take the ingest's provisioning fence, in
-            // every commit chunk (each write below ends in a commit point).
-            self.za_provisioning_fence(&mut batch, account_id);
-            let document_id = batch.reserve_document_id(account_id, Collection::CalendarEvent);
-            event
-                .insert(
-                    event_content,
-                    account_info.changed_by(),
-                    account_id,
-                    document_id,
-                    None,
-                    next_email_alarms,
-                    &mut batch,
-                )
-                .caused_by(trc::location!())?;
-            self.za_provisioning_fence(&mut batch, account_id);
-            if NotificationQuota::default()
-                .reserve(
-                    self,
-                    account_id,
-                    notification_content.stored_size(),
-                    &mut batch,
-                )
-                .await
-                .caused_by(trc::location!())?
-            {
-                self.za_provisioning_fence(&mut batch, account_id);
-                let itip_document_id =
-                    batch.reserve_document_id(account_id, Collection::CalendarEventNotification);
-                notification
-                    .insert(
-                        notification_content,
-                        account_info.changed_by(),
-                        account_id,
-                        itip_document_id,
-                        Some(document_id),
-                        &mut batch,
-                    )
-                    .caused_by(trc::location!())?;
-            }
-            self.za_provisioning_fence(&mut batch, account_id);
-            self.commit_batch(batch).await.caused_by(trc::location!())?;
-=======
             self.itip_create_event(account_info, ical, itip, changed_by, itip_message)
                 .await?;
->>>>>>> 3adead91f3c87e7415b58c9ed8e6ec05a5dda521
 
             Ok(None)
         }
@@ -899,6 +705,8 @@ impl ItipIngest for Server {
         batch.with_account_id(account_id);
         self.limit_disk_quota(&mut batch, &account);
         self.limit_object_quota(&mut batch, &account, StorageQuota::MaxCalendarEvents);
+        // Mail spec 6.1: every plaintext write chunk must still be ordinary.
+        self.za_provisioning_fence(&mut batch, account_id);
         let document_id = batch.reserve_document_id(account_id, Collection::CalendarEvent);
         event
             .insert(
@@ -911,6 +719,7 @@ impl ItipIngest for Server {
                 &mut batch,
             )
             .caused_by(trc::location!())?;
+        self.za_provisioning_fence(&mut batch, account_id);
         if NotificationQuota::default()
             .reserve(
                 self,
@@ -921,6 +730,7 @@ impl ItipIngest for Server {
             .await
             .caused_by(trc::location!())?
         {
+            self.za_provisioning_fence(&mut batch, account_id);
             let itip_document_id =
                 batch.reserve_document_id(account_id, Collection::CalendarEventNotification);
             notification
@@ -934,6 +744,7 @@ impl ItipIngest for Server {
                 )
                 .caused_by(trc::location!())?;
         }
+        self.za_provisioning_fence(&mut batch, account_id);
         self.commit_batch(batch).await.caused_by(trc::location!())?;
 
         Ok(())
