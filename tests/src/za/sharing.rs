@@ -8340,9 +8340,14 @@ async fn sharing_lifecycle_negative_and_exception(test: &mut TestServer) {
         true,
     )
     .await;
+    // The owner run's suppression comes from upstream: a PARTSTAT other
+    // than NEEDS-ACTION. v1.2.3 no longer skips RSVP=FALSE attendees
+    // (`send_invite_messages`), so the former NEEDS-ACTION;RSVP=FALSE row
+    // invites from both runs (observed: both copies NEEDS-ACTION, status
+    // 1.2) and is left to the upgrade's scheduling task, which owns
+    // RSVP=FALSE.
     for (expected, flags) in [
         ("DECLINED", "PARTSTAT=DECLINED;RSVP=TRUE"),
-        ("NEEDS-ACTION", "PARTSTAT=NEEDS-ACTION;RSVP=FALSE"),
         ("ACCEPTED", "PARTSTAT=ACCEPTED;RSVP=TRUE"),
     ] {
         let initial = make(&[LIFE_ALIAS]).replace("PARTSTAT=NEEDS-ACTION;RSVP=TRUE", flags);
