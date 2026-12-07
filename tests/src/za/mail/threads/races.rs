@@ -33,7 +33,7 @@ use std::{
     time::{Duration, Instant},
 };
 use store::{
-    query::log::Change,
+    query::log::{Change, Query},
     registry::bootstrap::Bootstrap,
     write::{BatchBuilder, PendingId, SetValue},
     za_search::manifest::{ManifestFill, ManifestWrite, manifest_hash},
@@ -60,7 +60,23 @@ pub(super) async fn test(test: &TestServer, key: &Account) {
 async fn case_empty_account_validates_group_counter(test: &TestServer, key: &Account) {
     let id = key.id().document_id();
     let initial = get(key, Value::Null).await;
-    assert_eq!(State::parse(initial.state()), Some(State::Initial));
+    assert_eq!(method(&initial, 0, "Email/get")["list"], json!([]));
+    // Cold-cache startup creates the default mailboxes and seeds the item
+    // cache from the resulting Email group state.
+    let bootstrap = test
+        .server
+        .store()
+        .changes(id, SyncCollection::Email.into(), Query::All)
+        .await
+        .unwrap();
+    let initial_item_state = bootstrap.to_change_id;
+    assert_ne!(initial_item_state, 0);
+    assert_eq!(bootstrap.container_change_id, Some(initial_item_state));
+    assert_eq!(bootstrap.item_change_id, None);
+    assert_eq!(
+        State::parse(initial.state()),
+        Some(State::new_exact(initial_item_state))
+    );
     let keys = za_unlock(test, id, key.secret()).await;
     let manifest = read_manifest(test, id).await.unwrap();
     // Emulate an authenticated epoch boundary using a real container-only
@@ -89,14 +105,31 @@ async fn case_empty_account_validates_group_counter(test: &TestServer, key: &Acc
     let Some(ManifestValue::Index(manifest)) = read_manifest(test, id).await else {
         panic!("the boundary must retain an index manifest");
     };
-    assert_ne!(epoch, 0);
+    assert!(epoch > initial_item_state);
     assert_eq!(manifest.epoch, epoch);
+    let boundary = test
+        .server
+        .store()
+        .changes(
+            id,
+            SyncCollection::Email.into(),
+            Query::Since(initial_item_state),
+        )
+        .await
+        .unwrap();
+    assert_eq!(boundary.to_change_id, epoch);
+    assert_eq!(boundary.container_change_id, Some(epoch));
+    assert_eq!(boundary.item_change_id, None);
+
     let cache = test.server.get_cached_messages(id).await.unwrap();
     assert_eq!(cache.last_change_id, epoch);
-    assert_eq!(cache.emails.change_id, 0);
+    assert_eq!(cache.emails.change_id, initial_item_state);
     let reply = get(key, Value::Null).await;
     assert_eq!(method(&reply, 0, "Email/get")["list"], json!([]));
-    assert_eq!(State::parse(reply.state()), Some(State::Initial));
+    assert_eq!(
+        State::parse(reply.state()),
+        Some(State::new_exact(initial_item_state))
+    );
 }
 
 fn assert_published(outcome: PassOutcome) {
