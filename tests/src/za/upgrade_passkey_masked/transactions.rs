@@ -6,7 +6,7 @@
 
 use super::{
     CREDENTIALS_CONFLICT, MASKED_CONFLICT, assert_conflict, delete_masked_fixture,
-    edit_account_fixture, insert_masked_fixture,
+    insert_masked_fixture,
     passkey::{destroy, public_only_registration, submit_registration},
     setup_token_response,
 };
@@ -22,7 +22,7 @@ use common::za::test_hooks::{
 use registry::{
     schema::{
         prelude::{ObjectInner, ObjectType},
-        structs::{Account as RegistryAccount, Credential, PasswordCredential},
+        structs::Account as RegistryAccount,
     },
     types::id::ObjectId,
 };
@@ -394,19 +394,16 @@ pub(super) async fn withdrawn_issuance_answers_blocker(test: &TestServer) {
             .state,
         VaultState::PendingSetup
     );
-    // Instrumented fixture setup: a password credential appears on the
-    // Account while A's markerless record is pending.
-    edit_account_fixture(test, &owner, |account| {
-        let credential_id = Id::new(account.next_credential_id());
-        account
-            .credentials
-            .push(Credential::Password(PasswordCredential {
-                credential_id,
-                secret: "$fixture$not-a-password-hash".to_owned(),
-                ..Default::default()
-            }));
-    })
-    .await;
+    // A password appears on the Account while A's markerless record is
+    // pending, through the admin's public registry update: the registry
+    // accepts a Password credential on a markerless pending account.
+    admin
+        .registry_update_object(
+            ObjectType::Account,
+            owner.id(),
+            json!({"credentials/100": {"@type": "Password", "secret": STRONG}}),
+        )
+        .await;
     assert_conflict(
         setup_token_response(admin, &owner).await,
         CREDENTIALS_CONFLICT,

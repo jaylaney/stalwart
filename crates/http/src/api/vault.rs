@@ -1102,8 +1102,9 @@ async fn za_assert_no_data(server: &Server, account_id: u32) -> trc::Result<Opti
     if server.za_has_calendar_search_terms(account_id).await? {
         return Ok(Some(conflict("account already holds calendar data")));
     }
-    // Passkeys and masked addresses. These registry reads are not fresh reads
-    // on FoundationDB, the class of ruling R62's A4 limit; same recorded limit.
+    // Passkeys and masked addresses. The passkey check reads the Account
+    // fresh; the masked-record query is not a fresh read on FoundationDB, the
+    // class of ruling R62's A4 limit, same recorded limit.
     if za_registry_account(server, account_id)
         .await?
         .is_some_and(|reg| reg.account.passkeys().next().is_some())

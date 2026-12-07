@@ -918,7 +918,7 @@ mod tests;
 #[cfg(test)]
 mod passkey_policy_tests {
     use super::*;
-    use registry::schema::structs::PasskeyCredential;
+    use registry::schema::{enums::PasskeyAlgorithm, structs::PasskeyCredential};
 
     #[test]
     fn passkey_removal_revokes_grants_for_the_account() {
@@ -955,6 +955,33 @@ mod passkey_policy_tests {
 
         changes.process_credentials_update(21, &old, &new);
 
+        assert!(changes.revoke_oauth_grants.is_empty());
+    }
+
+    /// Pins upstream v1.2.3's comparator: a removal is a credential ID that
+    /// is gone, so new key material under the same ID is not one.
+    #[test]
+    fn replacing_key_material_under_the_same_credential_id_is_not_a_removal() {
+        let mut old = List::default();
+        old.push(Credential::Passkey(PasskeyCredential {
+            credential_id: Id::from(1u32),
+            key_id: "old-key-id".into(),
+            public_key: "old-public-key".into(),
+            algorithm: PasskeyAlgorithm::Es256,
+            ..Default::default()
+        }));
+        let mut new = List::default();
+        new.push(Credential::Passkey(PasskeyCredential {
+            credential_id: Id::from(1u32),
+            key_id: "new-key-id".into(),
+            public_key: "new-public-key".into(),
+            algorithm: PasskeyAlgorithm::Ed25519,
+            ..Default::default()
+        }));
+
+        assert!(!is_passkey_removed(&old, &new));
+        let mut changes = CacheInvalidationBuilder::default();
+        changes.process_credentials_update(21, &old, &new);
         assert!(changes.revoke_oauth_grants.is_empty());
     }
 }

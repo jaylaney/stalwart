@@ -21,8 +21,8 @@ Operator note: if `setup-token` stops after writing its pending record (a crash,
 `setup-token cleanup incomplete, retry` answer), an account that also holds a password can keep a
 pending record without a marker. Until it is withdrawn, the account is treated as a zero-access
 account for passkey sign-in and registration, masked-address changes and invitations to its masked
-addresses. Run `setup-token` for the account again: it answers `account already has credentials`
-and withdraws the stale record.
+addresses. Run `setup-token` for the account again: it answers a 409 (usually `account already has
+credentials`, or an earlier data blocker) and withdraws the stale record.
 
 ## 0.4.0-beta.1 — 2026-11-21
 

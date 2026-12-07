@@ -241,7 +241,7 @@ pub(super) async fn protected_registration_refused(test: &TestServer) {
     }
 }
 
-pub(super) async fn registration_options_current_secret_is_not_traced(test: &TestServer) {
+pub(super) async fn registration_options_secret_tracing_by_account_kind(test: &TestServer) {
     // Project owner decision, 2026-12-07: ordinary accounts keep upstream's
     // request-body tracing; only a key account's JMAP bodies stay untraced.
     const ORDINARY_SECRET: &str = "upgrade-passkey-ordinary-secret-control";

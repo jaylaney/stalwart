@@ -13,7 +13,9 @@
 //! while the account was ordinary; their stored rows are captured and
 //! restored into the same account after provisioning by a direct registry
 //! write (`restore_row`), which is instrumented fixture setup: no public
-//! path can give a protected account a credential.
+//! path can give a protected account a passkey (a password can be added to
+//! a markerless pending account through the registry, so that case does not
+//! use a fixture).
 
 use super::{
     CREDENTIALS_CONFLICT, MASKED_CONFLICT, assert_conflict, delete_masked_fixture,
@@ -180,6 +182,19 @@ async fn markerless_pending_policy(test: &TestServer, admin: &Account) {
     let markerless = with_password(admin, "upgrade-passkey-policy-markerless@example.com").await;
     let recognized = enroll_while_ordinary(test, admin, &markerless).await;
     let id = markerless.id().document_id();
+    let client = za_oauth_client(
+        test,
+        admin,
+        "upgrade-passkey-markerless",
+        ZaClientKind::Registered,
+    )
+    .await;
+    // Positive control while the account is still ordinary: the same
+    // credential signs in and traces `Success`, so the subscription that
+    // finds none below is known to work.
+    restore_row(test, &markerless, &recognized).await;
+    assert_ordinary_sign_in_traces_success(test, &markerless, &recognized).await;
+    remove_passkey_rows(test, &markerless).await;
     // Fixture setup: the stopped issuance's record.
     let pending = VaultRecord::pending(vec![0; 32], now() as i64 + 600);
     test.server
@@ -197,6 +212,26 @@ async fn markerless_pending_policy(test: &TestServer, admin: &Account) {
     assert_policy(test, &markerless, true).await;
     assert_policy_follows_signature_verification(test, &markerless, &recognized).await;
 
+    // The real browser handler refuses the same correctly signed assertion.
+    let challenge = anonymous_challenge(test).await;
+    let assertion = signed(&recognized, challenge);
+    let traced = Traced::start(&AUTH_OUTCOMES);
+    let reply = api_auth_from(
+        json!({
+            "type": "authCodePasskey", "credential": assertion, "query": browser_query(&client), "consent": true,
+        }),
+        Some("192.0.2.55"),
+    )
+    .await;
+    assert!(
+        reply == json!({"type": "failure"}),
+        "a markerless pending account's browser sign-in must return only failure"
+    );
+    assert_challenge_present(test, challenge, false).await;
+    assert_protected_trace(traced, id).await;
+    assert!(grants(test, &markerless).await.is_empty());
+    assert!(raw_token_record(test, id).await.is_none());
+
     let masked_id = insert_masked_fixture(test, &markerless, false, None).await;
     assert_conflict(
         setup_token_response(admin, &markerless).await,
@@ -212,6 +247,44 @@ async fn markerless_pending_policy(test: &TestServer, admin: &Account) {
     delete_masked_fixture(test, masked_id).await;
     assert_eq!(setup_token_response(admin, &markerless).await.status, 200);
     admin.destroy_account(markerless).await;
+    za_drop_oauth_client(test, admin, client).await;
+}
+
+/// The direct verifier admits an ordinary account's recognized credential and
+/// traces `Success` for it.
+async fn assert_ordinary_sign_in_traces_success(
+    test: &TestServer,
+    owner: &Account,
+    recognized: &Recognized,
+) {
+    let rp = PasskeyRp::from_issuer(SERVER_URL).unwrap();
+    let challenge = issued_challenge(test).await;
+    let assertion = parsed(
+        recognized
+            .authenticator
+            .assert(
+                &challenge.encode(),
+                RP_ID,
+                SERVER_URL,
+                &recognized.user_handle,
+            )
+            .unwrap(),
+    );
+    let traced = Traced::start(&AUTH_OUTCOMES);
+    let result = test
+        .server
+        .authenticate_passkey(&assertion, &rp, "192.0.2.56".parse().unwrap(), 0)
+        .await;
+    assert!(matches!(result, Ok(PasskeySignIn::Authenticated(_))));
+    let events = traced.finish().await;
+    assert!(
+        events
+            .iter()
+            .any(|event| event.typ == EventType::Auth(AuthEvent::Success)
+                && event.account_id == Some(owner.id().document_id() as u64)),
+        "an ordinary sign-in must trace a success: {events:#?}"
+    );
+    assert_challenge_present(test, challenge, false).await;
 }
 
 async fn assert_policy_follows_signature_verification(
@@ -282,11 +355,13 @@ async fn assert_policy_follows_signature_verification(
             )
             .unwrap(),
     );
-    let Err(error) = test
+    let traced = Traced::start(&AUTH_OUTCOMES);
+    let result = test
         .server
         .authenticate_passkey(&assertion, &rp, ip, 0)
-        .await
-    else {
+        .await;
+    assert_no_success(&traced.finish().await, owner.id().document_id());
+    let Err(error) = result else {
         panic!("the markerless pending account must be refused by the passkey policy");
     };
     assert_eq!(
@@ -310,7 +385,7 @@ async fn assert_protocol_refusals(
 
     let challenge = anonymous_challenge(test).await;
     let assertion = signed(recognized, challenge);
-    let traced = Traced::start(&[EventType::Auth(AuthEvent::Failed)]);
+    let traced = Traced::start(&AUTH_OUTCOMES);
     let reply = api_auth_from(json!({
         "type": "authCodePasskey", "credential": assertion, "query": browser_query(client), "consent": true,
     }), Some("192.0.2.47")).await;
@@ -331,7 +406,7 @@ async fn assert_protocol_refusals(
     .await;
     let challenge = anonymous_challenge(test).await;
     let assertion = signed(recognized, challenge);
-    let traced = Traced::start(&[EventType::Auth(AuthEvent::Failed)]);
+    let traced = Traced::start(&AUTH_OUTCOMES);
     let reply = api_auth_from(json!({
         "type": "authDevicePasskey", "credential": assertion, "code": codes["user_code"], "consent": true,
     }), Some("192.0.2.48")).await;
@@ -396,7 +471,7 @@ pub(super) async fn login_recheck_refuses_account_protected_mid_login(test: &Tes
         "type": "authCodePasskey", "credential": assertion, "query": browser_query(&client), "consent": true,
     });
 
-    let traced = Traced::start(&[EventType::Auth(AuthEvent::Failed)]);
+    let traced = Traced::start(&AUTH_OUTCOMES);
     let parked = HookParked::start(id, set_passkey_login_pause, async move {
         api_auth_from(body, Some("192.0.2.52")).await
     })
@@ -427,8 +502,27 @@ pub(super) async fn login_recheck_refuses_account_protected_mid_login(test: &Tes
     admin.destroy_account(owner).await;
 }
 
+/// Both outcomes of a sign-in: a refusal traces `Failed`, a sign-in that got
+/// through traces `Success`.
+const AUTH_OUTCOMES: [EventType; 2] = [
+    EventType::Auth(AuthEvent::Failed),
+    EventType::Auth(AuthEvent::Success),
+];
+
+/// No `Success` event names the account.
+fn assert_no_success(events: &[crate::za::mail::TracedEvent], account_id: u32) {
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.typ == EventType::Auth(AuthEvent::Success)
+                && event.account_id == Some(account_id as u64)),
+        "a refused sign-in must not trace a success: {events:#?}"
+    );
+}
+
 async fn assert_protected_trace(traced: Traced, account_id: u32) {
     let events = traced.finish().await;
+    assert_no_success(&events, account_id);
     assert!(
         events
             .iter()

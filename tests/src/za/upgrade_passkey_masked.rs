@@ -40,7 +40,7 @@ pub(super) async fn upgrade_passkey_and_masked_setup(test: &TestServer) {
     masked::masked_catch_all_preserves_direct_address_precedence(test).await;
     masked_addresses_block_setup(test).await;
     passkey::ordinary_passkey_registration_and_revocation(test).await;
-    passkey::registration_options_current_secret_is_not_traced(test).await;
+    passkey::registration_options_secret_tracing_by_account_kind(test).await;
     passkey::protected_registration_refused(test).await;
     passkey_state::existing_passkey_record_policy(test).await;
     passkey_state::login_recheck_refuses_account_protected_mid_login(test).await;
@@ -201,7 +201,9 @@ async fn delete_masked_fixture(test: &TestServer, id: Id) {
 
 /// Instrumented fixture setup: edits the stored Account row directly, without
 /// the registry's JMAP validation or policy. Used only to plant state the
-/// public paths refuse to create.
+/// public paths refuse to create: a passkey row on an account (the public
+/// paths refuse an admin insertion and a registration on a protected
+/// account) and the removal of passkey rows.
 async fn edit_account_fixture(
     test: &TestServer,
     owner: &Account,
