@@ -191,8 +191,9 @@ impl BlobDownload for Server {
                 BlobClass::Reserved { account_id, .. } => {
                     za_download_upload(self, blob_id, access_token, account_id, size).await
                 }
-                // Answered above: no embedded blob of a message exists.
-                BlobClass::Embedded { .. } => Ok(None),
+                // Embedded IDs were handled above. An SMTP queue blob is
+                // read through its queue authorization and ordinary path.
+                BlobClass::Embedded { .. } | BlobClass::Queued { .. } => Ok(None),
             };
         }
         if let Some(section) = &blob_id.section {
@@ -369,7 +370,6 @@ impl BlobDownload for Server {
     }
 }
 
-<<<<<<< HEAD
 /// Spec 9: whether a blob of `collection` in `account_id` is a key account's
 /// calendar data, which no blob route serves.
 async fn za_calendar_data(server: &Server, collection: u8, account_id: u32) -> trc::Result<bool> {
@@ -536,7 +536,8 @@ fn decode_section(bytes: &[u8], section: &BlobSection) -> Option<Vec<u8>> {
         bytes.get(range).unwrap_or_default()
     };
     section.decode_fetched(fetched.to_vec())
-=======
+}
+
 // SPDX-SnippetBegin
 // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
 // SPDX-License-Identifier: LicenseRef-SEL
@@ -570,7 +571,6 @@ async fn is_queued_blob_visible(
     _queue_id: u64,
 ) -> trc::Result<bool> {
     Ok(true)
->>>>>>> 3adead91f3c87e7415b58c9ed8e6ec05a5dda521
 }
 
 pub(crate) fn is_shared_item_readable(

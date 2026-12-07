@@ -26,15 +26,11 @@ use common::{
     },
     storage::dav::{FILE_KIND_SYMLINK, MAX_FILE_NODE_DEPTH},
 };
-<<<<<<< HEAD
 use email::message::za::view::ZaMailView;
-use groupware::{DestroyArchive, file::FileNode};
-=======
 use groupware::{
     DestroyArchive,
     file::{FileNode, FileNodeRole},
 };
->>>>>>> 3adead91f3c87e7415b58c9ed8e6ec05a5dda521
 use jmap_proto::{
     error::set::SetError,
     object::file_node::{self, FileNodeProperty, FileNodeValue, OnExists},

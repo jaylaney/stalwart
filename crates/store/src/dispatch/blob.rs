@@ -116,18 +116,14 @@ impl BlobStore {
         }
     }
 
-<<<<<<< HEAD
-    fn shard_for(&self, _key: &[u8]) -> &BlobStore {
-=======
     #[cfg_attr(not(feature = "enterprise"), allow(unused_variables))]
     fn shard_for(&self, key: &[u8]) -> &BlobStore {
->>>>>>> 3adead91f3c87e7415b58c9ed8e6ec05a5dda521
         match self {
             // SPDX-SnippetBegin
             // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
             // SPDX-License-Identifier: LicenseRef-SEL
             #[cfg(feature = "enterprise")]
-            BlobStore::Sharded(store) => store.get_store(_key),
+            BlobStore::Sharded(store) => store.get_store(key),
             // SPDX-SnippetEnd
             store => store,
         }
