@@ -304,7 +304,7 @@ mod tests {
     use common::DavName;
     use groupware::calendar::CalendarEvent;
     use store::{
-        ValueKey,
+        Serialize, ValueKey,
         backend::ephemeral::EphemeralStore,
         write::{Archive, ArchiveBytes, Archiver},
     };
