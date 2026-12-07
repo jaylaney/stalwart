@@ -523,7 +523,7 @@ async fn read_stored(server: &Server, account_id: u32) -> trc::Result<(ManagedSc
         .sieve
         .untrusted_compiler
         .compile(&source)
-        .map_err(undecodable)
+        .map_err(|err| undecodable(za_compile_reason(&err)))
         .and_then(|sieve| ManagedScript::decode(&sieve).map_err(undecodable));
     Ok(classify(archive, decoded, Bytecode::Recompiled))
 }
@@ -546,9 +546,54 @@ fn classify(
     }
 }
 
+/// Zero-access fork (issue #21, an invariant 9 exception for every account):
+/// a compile error's message quotes the script's text, vacation text
+/// included, so the traced reason names its position only.
+fn za_compile_reason(err: &sieve::compiler::CompileError) -> String {
+    format!(
+        "compile error at line {}, column {}",
+        err.line_num(),
+        err.line_pos()
+    )
+}
+
 fn undecodable(err: impl Display) -> trc::Error {
     StoreEvent::UnexpectedError
         .into_err()
         .reason(err)
         .caused_by(trc::location!())
+}
+
+#[cfg(test)]
+mod za_tests {
+    use super::{undecodable, za_compile_reason};
+
+    /// Issue #21: the traced reason of a stored managed script that does not
+    /// compile names the position only, while the compiler's own message
+    /// quotes the text.
+    #[test]
+    fn vacation_compile_error_reason_is_fixed() {
+        let script =
+            b"require [\"vacation\"];\r\nvacation :subject \"s\" \"body\" \"vacation-canary\";\r\n";
+        let err = sieve::Compiler::new()
+            .compile(script)
+            .expect_err("the script compiles");
+        assert!(
+            err.to_string().contains("vacation-canary"),
+            "the compiler's message: {err}"
+        );
+        let traced = undecodable(za_compile_reason(&err));
+        let reason = traced.value_as_str(trc::Key::Reason).unwrap();
+        let (line, column) = reason
+            .strip_prefix("compile error at line ")
+            .and_then(|rest| rest.split_once(", column "))
+            .unwrap_or_else(|| panic!("the reason: {reason:?}"));
+        assert_eq!(line.parse::<usize>().ok(), Some(err.line_num()), "{reason}");
+        assert_eq!(
+            column.parse::<usize>().ok(),
+            Some(err.line_pos()),
+            "{reason}"
+        );
+        assert!(!reason.contains("vacation-canary"), "{reason}");
+    }
 }

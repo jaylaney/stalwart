@@ -116,7 +116,7 @@ pub async fn test(test: &mut TestServer) {
     key_rcpt_after_a_chunk_is_refused(test, &key, &plain).await;
     imap_session_is_redacted(&key, &plain).await;
     pop3_session_is_redacted(&key, &plain).await;
-    vacation_compile_error_reason_is_fixed(&plain).await;
+    vacation_compile_error_reason_is_fixed(test, &plain).await;
     autolearn_skips_key_transactions(test, &key).await;
     late_recipients_are_classified(test, &key).await;
 
@@ -917,15 +917,23 @@ fn is_position_reason(reason: &str) -> bool {
         .is_some_and(|(line, column)| line.parse::<u32>().is_ok() && column.parse::<u32>().is_ok())
 }
 
-/// Spec 10, issue #21: a vacation response whose script does not compile is
-/// traced with the error's position only, for every account. A text and an
-/// HTML body, each under the handler's 2048-byte limit, whose MIME-encoded
-/// body exceeds the untrusted compiler's string limit (4096 bytes by default)
-/// fail the handler's own compile; the unit test in
-/// `crates/jmap/src/vacation/set.rs` pins a compiler message that quotes the
-/// script.
-async fn vacation_compile_error_reason_is_fixed(plain: &Account) {
+/// Spec 10, issue #21: a managed (vacation) script that does not compile is
+/// traced with the error's position only, for every account.
+///
+/// At v1.2 `VacationResponse/set` builds the managed script through
+/// `managed_script_save` (`crates/email/src/sieve/rules/managed.rs`). A text
+/// and an HTML body, each under the handler's 2048-byte limit, whose
+/// MIME-encoded body exceeds the untrusted compiler's string limit (4096
+/// bytes by default) fail that compile; the failure is answered as a
+/// `notUpdated` error and is not traced. The traced compile reason is the
+/// stored script's: a managed script whose bytecode does not decode is
+/// recompiled from its source, and a source that does not compile is traced
+/// as the reason the script was replaced. The unit test of the same name in
+/// `managed.rs` pins a compiler message that quotes the script.
+async fn vacation_compile_error_reason_is_fixed(test: &TestServer, plain: &Account) {
     println!("vacation_compile_error_reason_is_fixed");
+
+    // The live compile: refused, nothing traced carries the text.
     let traced = Traced::start(traced_types());
     let reply = plain
         .jmap_method_call(
@@ -943,12 +951,82 @@ async fn vacation_compile_error_reason_is_fixed(plain: &Account) {
         .await;
     let events = traced.finish().await;
     assert!(
-        reply.is_error_at(0),
+        !reply.is_error_at(0),
+        "the vacation update failed as a method: {:?}",
+        reply.response_at(0)
+    );
+    assert_eq!(
+        reply.not_updated("singleton")["type"],
+        "invalidProperties",
         "the vacation script compiled: {:?}",
         reply.response_at(0)
     );
-    // The HTTP body traces echo an ordinary account's own request, as upstream
-    // traces them (release 1 withholds them for key accounts).
+    assert_no_vacation_text(&events);
+    for reason in values(
+        &events,
+        EventType::Store(StoreEvent::UnexpectedError),
+        Key::Reason,
+    ) {
+        assert!(is_position_reason(&reason), "the traced reason: {reason:?}");
+    }
+
+    // The stored script: a managed script whose bytecode does not decode and
+    // whose source does not compile, replaced by the next update.
+    let reply = plain
+        .jmap_method_call(
+            "VacationResponse/set",
+            json!({
+                "accountId": plain.id_string(),
+                "update": { "singleton": { "isEnabled": true, "subject": "away" } }
+            }),
+        )
+        .await;
+    reply.updated("singleton");
+    plant_undecodable_managed_script(test, plain.id().document_id()).await;
+    let traced = Traced::start(traced_types());
+    let reply = plain
+        .jmap_method_call(
+            "VacationResponse/set",
+            json!({
+                "accountId": plain.id_string(),
+                "update": { "singleton": { "isEnabled": false } }
+            }),
+        )
+        .await;
+    let events = traced.finish().await;
+    reply.updated("singleton");
+    assert_no_vacation_text(&events);
+    let reasons = values(
+        &events,
+        EventType::Store(StoreEvent::UnexpectedError),
+        Key::Reason,
+    );
+    assert!(!reasons.is_empty(), "no compile error traced");
+    for reason in reasons {
+        assert!(is_position_reason(&reason), "the traced reason: {reason:?}");
+    }
+
+    // The managed script and the inactive copy of the replaced one.
+    use jmap_client::{core::query::Comparator, sieve::query};
+    let client = plain.jmap_client().await;
+    client.sieve_script_deactivate().await.unwrap();
+    let ids = client
+        .sieve_script_query(
+            None::<query::Filter>,
+            None::<Vec<Comparator<query::Comparator>>>,
+        )
+        .await
+        .unwrap()
+        .take_ids();
+    for id in ids {
+        client.sieve_script_destroy(&id).await.unwrap();
+    }
+}
+
+/// No event other than the HTTP body traces, which echo an ordinary
+/// account's own request as upstream traces them (release 1 withholds them
+/// for key accounts), carries the vacation text.
+fn assert_no_vacation_text(events: &[TracedEvent]) {
     for event in events.iter().filter(|event| {
         !matches!(
             event.typ,
@@ -962,15 +1040,63 @@ async fn vacation_compile_error_reason_is_fixed(plain: &Account) {
             event.text
         );
     }
-    let reasons = values(
-        &events,
-        EventType::Store(StoreEvent::UnexpectedError),
-        Key::Reason,
+}
+
+/// Replaces the account's managed script's bytecode with bytes that do not
+/// decode and its source with a script that does not compile, whose
+/// compiler message quotes `VACATION_CANARY`. The write goes through
+/// upstream's object index, so the blob links stay consistent.
+async fn plant_undecodable_managed_script(test: &TestServer, account_id: u32) {
+    use ::email::sieve::{SieveScript, rules::MANAGED_SCRIPT_ID};
+    use common::storage::index::ObjectIndexBuilder;
+    use store::{
+        ValueKey,
+        write::{Archive, ArchiveBytes, BatchBuilder},
+    };
+    use types::{blob_hash::BlobHash, collection::Collection};
+
+    let source = format!(
+        "require [\"vacation\"];\r\nvacation :subject \"s\" \"body\" \"{VACATION_CANARY}\";\r\n"
     );
-    assert!(!reasons.is_empty(), "no compile error traced");
-    for reason in reasons {
-        assert!(is_position_reason(&reason), "the traced reason: {reason:?}");
-    }
+    let server = &test.server;
+    let archive = server
+        .store()
+        .get_value::<Archive<ArchiveBytes>>(ValueKey::archive(
+            account_id,
+            Collection::SieveScript,
+            MANAGED_SCRIPT_ID,
+        ))
+        .await
+        .unwrap()
+        .expect("the managed script");
+    let current = archive.to_unarchived::<SieveScript>().unwrap();
+    let mut changes = archive.deserialize::<SieveScript>().unwrap();
+    let (blob_hash, hold) = server
+        .hold_blob(
+            account_id,
+            BlobHash::generate(source.as_bytes()),
+            source.as_bytes(),
+            60,
+            &server.core.blob.email,
+        )
+        .await
+        .unwrap();
+    changes.blob_hash = blob_hash;
+    changes.size = source.len() as u32;
+    changes.script = b"undecodable".to_vec();
+    let mut batch = BatchBuilder::new();
+    batch
+        .with_account_id(account_id)
+        .with_collection(Collection::SieveScript)
+        .with_document(MANAGED_SCRIPT_ID)
+        .custom(
+            ObjectIndexBuilder::new()
+                .with_current(current)
+                .with_changes(changes),
+        )
+        .unwrap();
+    hold.release(&mut batch);
+    server.commit_batch(batch).await.unwrap();
 }
 
 /// Mail spec 6.1 step 4: a transaction to a spam trap and a key account
