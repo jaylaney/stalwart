@@ -781,7 +781,6 @@ async fn registry_object_set(
     Ok(set.into_response())
 }
 
-<<<<<<< HEAD
 fn masked_email_owner(object: &Object) -> Option<u32> {
     match &object.inner {
         ObjectInner::MaskedEmail(masked) => Some(masked.account_id.document_id()),
@@ -820,7 +819,8 @@ async fn save_registry_object(
         }
         result => result.map(Ok),
     }
-=======
+}
+
 async fn schedule_mx_republish(server: &Server) -> trc::Result<()> {
     let domains = server
         .registry()
@@ -856,7 +856,6 @@ async fn schedule_mx_republish(server: &Server) -> trc::Result<()> {
         server.commit_batch(batch).await?;
     }
     Ok(())
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 }
 
 #[allow(clippy::large_enum_variant)]

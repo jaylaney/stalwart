@@ -504,12 +504,9 @@ impl AccessToken {
             scope_idx,
             inner,
             token_scope: None,
-<<<<<<< HEAD
             session_keys: None,
             za_impersonated: false,
-=======
             revocation_epoch: RevocationEpoch::default(),
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
         }
     }
 
@@ -518,16 +515,7 @@ impl AccessToken {
     }
 
     pub fn new_maybe_invalid(inner: Arc<AccessTokenInner>) -> Self {
-<<<<<<< HEAD
         AccessToken::from_parts(0, inner)
-=======
-        AccessToken {
-            scope_idx: 0,
-            inner,
-            token_scope: None,
-            revocation_epoch: RevocationEpoch::default(),
-        }
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
     }
 
     pub fn new_scoped(
@@ -546,16 +534,7 @@ impl AccessToken {
                     .ctx(trc::Key::Id, credential_id)
                     .reason("Credential expired or removed.")
             })
-<<<<<<< HEAD
             .map(|scope_idx| AccessToken::from_parts(scope_idx, inner))
-=======
-            .map(|scope_idx| AccessToken {
-                scope_idx,
-                inner,
-                token_scope: None,
-                revocation_epoch: RevocationEpoch::default(),
-            })
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
             .and_then(|token| token.assert_is_valid(remote_ip))
     }
 
@@ -568,7 +547,6 @@ impl AccessToken {
         if let Some(credential_id) = credential_id.filter(|id| *id != u32::MAX) {
             Self::new_scoped(inner, credential_id, remote_ip)
         } else {
-<<<<<<< HEAD
             AccessToken::from_parts(0, inner)
                 .with_token_scope(token_scope)
                 .assert_is_valid(remote_ip)
@@ -617,15 +595,6 @@ impl AccessToken {
         self.session_keys
             .as_ref()
             .filter(|k| k.account_id == account_id)
-=======
-            AccessToken {
-                scope_idx: 0,
-                inner,
-                token_scope,
-                revocation_epoch: RevocationEpoch::default(),
-            }
-            .assert_is_valid(remote_ip)
-        }
     }
 
     pub fn renew_session(
@@ -640,7 +609,6 @@ impl AccessToken {
         Self::renew(inner, self.credential_id(), token_scope, remote_ip)?
             .assert_has_permission(Permission::Authenticate)
             .map(|token| token.with_revocation_epoch(self.revocation_epoch))
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
     }
 
     pub fn is_built_from(&self, inner: &Arc<AccessTokenInner>) -> bool {
@@ -917,12 +885,9 @@ impl AccessToken {
                     scope_idx: access_token.scope_idx,
                     inner: Arc::new(inner),
                     token_scope: access_token.token_scope,
-<<<<<<< HEAD
                     session_keys: access_token.session_keys.take(),
                     za_impersonated: access_token.za_impersonated,
-=======
                     revocation_epoch: access_token.revocation_epoch,
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
                 };
             }
 
@@ -1092,16 +1057,7 @@ impl AccessToken {
     }
 
     pub fn new_admin() -> AccessToken {
-<<<<<<< HEAD
         AccessToken::from_parts(0, Arc::new(AccessTokenInner::new_admin()))
-=======
-        AccessToken {
-            scope_idx: 0,
-            inner: Arc::new(AccessTokenInner::new_admin()),
-            token_scope: None,
-            revocation_epoch: RevocationEpoch::default(),
-        }
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
     }
 
     pub fn from_permissions(
@@ -1112,17 +1068,9 @@ impl AccessToken {
         for permission in set_permissions {
             permissions.set(permission as usize);
         }
-<<<<<<< HEAD
         AccessToken::from_parts(
             0,
             Arc::new(AccessTokenInner {
-=======
-        AccessToken {
-            scope_idx: 0,
-            token_scope: None,
-            revocation_epoch: RevocationEpoch::default(),
-            inner: Arc::new(AccessTokenInner {
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
                 account_id,
                 // SPDX-SnippetBegin
                 // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>

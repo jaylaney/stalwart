@@ -531,9 +531,6 @@ impl Server {
         }
     }
 
-<<<<<<< HEAD
-    pub(crate) async fn validate_address<'x>(
-=======
     // SPDX-SnippetBegin
     // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
@@ -570,8 +567,7 @@ impl Server {
     }
     // SPDX-SnippetEnd
 
-    async fn validate_address<'x>(
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+    pub(crate) async fn validate_address<'x>(
         &self,
         email: &'x str,
     ) -> trc::Result<(&'x str, Arc<DomainCache>)> {

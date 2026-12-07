@@ -290,11 +290,12 @@ impl TokenHandler for Server {
         ) else {
             return Ok(TokenResponse::error(ErrorType::InvalidRequest));
         };
+        // Release 6: a keyed code carries a 43-character secret suffix, split
+        // off before upstream's v1.2.2 shape check sees the code.
+        let (code, suffix) = split_code(code);
         if !is_issued_code(code) {
             return Ok(TokenResponse::error(ErrorType::InvalidGrant));
         }
-
-        let (code, suffix) = split_code(code);
         if !is_server_code(code) {
             return Ok(TokenResponse::error(ErrorType::InvalidGrant));
         }

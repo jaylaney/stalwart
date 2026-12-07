@@ -8,19 +8,13 @@ use super::{
     Call, Request, RequestMethod,
     method::{MethodFunction, MethodName, MethodObject},
 };
-<<<<<<< HEAD
 use crate::{
     request::{
         CopyRequestMethod, GetRequestMethod, ParseRequestMethod, QueryChangesRequestMethod,
-        QueryRequestMethod, SetRequestMethod, deserialize::DeserializeArguments,
+        QueryRequestMethod, SetRequestMethod, capability::RequestedCapabilities,
+        deserialize::DeserializeArguments,
     },
     types::state::State,
-=======
-use crate::request::{
-    CopyRequestMethod, GetRequestMethod, ParseRequestMethod, QueryChangesRequestMethod,
-    QueryRequestMethod, SetRequestMethod, capability::RequestedCapabilities,
-    deserialize::DeserializeArguments,
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 };
 use compact_str::{CompactString, ToCompactString};
 use registry::schema::prelude::ObjectType;

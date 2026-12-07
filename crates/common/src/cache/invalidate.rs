@@ -8,12 +8,8 @@ use crate::{
     Inner, Server,
     auth::{EmailAddressRef, EmailCache},
     gateway::resolver::KeyCacheKey,
-<<<<<<< HEAD
-    ipc::{BroadcastEvent, CacheInvalidation, PushNotification},
-    za::search::cache::EvictReason,
-=======
     ipc::{BroadcastEvent, CacheInvalidation, PushEvent, PushNotification},
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+    za::search::cache::EvictReason,
 };
 use ahash::AHashSet;
 use registry::{
@@ -691,6 +687,7 @@ impl Server {
         let mut http_auth_accounts = IdFilter::default();
         let mut revoked_grants: Vec<u64> = Vec::new();
         let mut revoked_key_accounts: Vec<u32> = Vec::new();
+        let mut za_auth_accounts = IdFilter::default();
         let mut domain_names = IdFilter::default();
         let mut email_accounts = IdFilter::default();
         let mut email_lists = IdFilter::default();
@@ -740,7 +737,9 @@ impl Server {
                     cache.accounts.remove(id);
                     // Zero-access fork: drop HTTP auth here too, or an entry
                     // cached between the AccessToken and Account arms survives.
-                    http_auth_accounts.insert(*id);
+                    // Kept apart from `http_auth_accounts`, which also drives
+                    // upstream's push access re-check.
+                    za_auth_accounts.insert(*id);
                     cache.za_keys.remove_account(*id);
                     cache
                         .za_search
@@ -813,6 +812,7 @@ impl Server {
 
         for filter in [
             &mut http_auth_accounts,
+            &mut za_auth_accounts,
             &mut domain_names,
             &mut email_accounts,
             &mut email_lists,
@@ -842,6 +842,12 @@ impl Server {
                         .http_auth
                         .retain(|v| !http_auth_accounts.contains(v.account_id));
                 }
+            }
+            // Zero-access fork: the Account arm's HTTP auth removal.
+            if !za_auth_accounts.is_empty() {
+                cache
+                    .http_auth
+                    .retain(|v| !za_auth_accounts.contains(v.account_id));
             }
         }
 

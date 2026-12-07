@@ -185,24 +185,24 @@ impl WebSocketHandler for Server {
                                             continue;
                                         }
                                         Err(err) => {
-<<<<<<< HEAD
                                             // Spec section 10, "Traces": the parser's error can
-                                            // echo the message, which a key account's must not.
-                                            let err = if err.matches(trc::EventType::Jmap(JmapEvent::NotRequest))
-                                                && za_jmap_untraced(self, access_token.account_id()).await
+                                            // echo the message, which a key account's must not
+                                            // (v1.2.x adds `NotJson` and `UnknownCapability`).
+                                            let error = match [
+                                                JmapEvent::NotRequest,
+                                                JmapEvent::NotJson,
+                                                JmapEvent::UnknownCapability,
+                                            ]
+                                            .into_iter()
+                                            .find(|event| err.error.matches(trc::EventType::Jmap(*event)))
                                             {
-                                                JmapEvent::NotRequest
-                                                    .into_err()
-                                                    .reason("invalid JMAP request")
-                                            } else {
-                                                err
+                                                Some(event) if za_jmap_untraced(self, access_token.account_id()).await => {
+                                                    event.into_err().reason("invalid JMAP request")
+                                                }
+                                                _ => err.error,
                                             };
-                                            let response = WebSocketRequestError::from(err.to_request_error()).to_json();
-                                            trc::error!(err.details("Failed to parse WebSocket message").span_id(session.session_id));
-=======
-                                            let response = WebSocketRequestError::from_error(err.error.to_request_error(), err.request_id).to_json();
-                                            trc::error!(err.error.details("Rejected WebSocket message").span_id(session.session_id));
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+                                            let response = WebSocketRequestError::from_error(error.to_request_error(), err.request_id).to_json();
+                                            trc::error!(error.details("Rejected WebSocket message").span_id(session.session_id));
                                             response
                                         },
                                     };

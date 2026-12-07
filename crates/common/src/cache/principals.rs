@@ -7,26 +7,20 @@
 use crate::{
     Server,
     auth::{
-<<<<<<< HEAD
-        ACCOUNT_IS_KEY_ACCOUNT, ACCOUNT_IS_USER, AccountCache, AccountInfo, AccountStorage,
-        ChangedBy, DOMAIN_FLAG_RELAY, DOMAIN_FLAG_SUB_ADDRESSING, DomainCache, EmailAddress,
-        EmailAddressRef, EmailCache, MailingListCache, PermissionsGroup, RECOVERY_ADMIN_ID,
-        RoleCache, permissions::BuildPermissions, vault::is_vault_unusable,
-=======
-        ACCOUNT_IS_EQUIPMENT, ACCOUNT_IS_ROOM, ACCOUNT_IS_USER, ACCOUNT_TYPE_MASK, AccountCache,
-        AccountInfo, AccountStorage, ChangedBy, DOMAIN_FLAG_DKIM2_STRICT, DOMAIN_FLAG_DNS_MANAGED,
-        DOMAIN_FLAG_RELAY, DOMAIN_FLAG_SUB_ADDRESSING, DOMAIN_FLAG_SUB_ADDRESSING_LOCAL_LOOKUP,
-        DomainCache, EmailAddress, EmailAddressRef, EmailCache, MailingListCache, PermissionsGroup,
-        RECOVERY_ADMIN_ID, RoleCache, permissions::BuildPermissions,
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+        ACCOUNT_IS_EQUIPMENT, ACCOUNT_IS_KEY_ACCOUNT, ACCOUNT_IS_ROOM, ACCOUNT_IS_USER,
+        ACCOUNT_TYPE_MASK, AccountCache, AccountInfo, AccountStorage, ChangedBy,
+        DOMAIN_FLAG_DKIM2_STRICT, DOMAIN_FLAG_DNS_MANAGED, DOMAIN_FLAG_RELAY,
+        DOMAIN_FLAG_SUB_ADDRESSING, DOMAIN_FLAG_SUB_ADDRESSING_LOCAL_LOOKUP, DomainCache,
+        EmailAddress, EmailAddressRef, EmailCache, MailingListCache, PermissionsGroup,
+        RECOVERY_ADMIN_ID, RoleCache, permissions::BuildPermissions, vault::is_vault_unusable,
     },
     config::smtp::auth::DkimSigners,
     expr::{
-        ExpressionItem,
+        Bump, ExpressionItem,
         functions::{F_IS_LOCAL_ADDRESS, FUNCTIONS},
         if_block::BootstrapExprExt,
     },
-    network::masked::MaskedAddress,
+    network::{masked::MaskedAddress, mta::AddressResolver},
     storage::{
         ObjectQuota,
         encryption::{AccountEncryption, EncryptionKeys},
@@ -392,19 +386,15 @@ impl Server {
     ) -> trc::Result<Option<EmailCache>> {
         let address = address.to_canonical_address();
         if let Some((local_part, domain)) = address.split_once('@') {
-<<<<<<< HEAD
             if let Some(domain) = self.domain_inner(domain, quiet).await? {
-                self.rcpt_id_from_parts_inner(local_part, domain.id, quiet)
-                    .await
-=======
-            if let Some(domain) = self.domain(domain).await? {
                 let local_part = if domain.flags & DOMAIN_FLAG_SUB_ADDRESSING_LOCAL_LOOKUP == 0 {
-                    self.resolve_sub_address(&domain, local_part, 0).await
+                    self.za_resolve_sub_address(&domain, local_part, quiet)
+                        .await
                 } else {
                     Cow::Borrowed(local_part)
                 };
-                self.rcpt_id_from_parts(&local_part, domain.id).await
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+                self.rcpt_id_from_parts_inner(&local_part, domain.id, quiet)
+                    .await
             } else {
                 Ok(None)
             }
@@ -718,25 +708,10 @@ impl Server {
         local_part: &str,
         domain: &DomainCache,
     ) -> trc::Result<Option<ZaMailClass>> {
-        let mut resolved = Cow::Borrowed(local_part);
-        if domain.flags & DOMAIN_FLAG_SUB_ADDRESSING != 0 {
-            if let Some(sub_addressing) = &domain.sub_addressing_custom {
-                let mut arena = Bump::new();
-                let resolver = AddressResolver(local_part);
-                if let Some(result) = self
-                    .za_eval_if::<String, _>(sub_addressing, &resolver, &mut arena, 0)
-                    .await
-                {
-                    resolved = Cow::Owned(result);
-                }
-            } else if let Some((new_local_part, _)) = local_part.split_once('+') {
-                resolved = Cow::Borrowed(new_local_part);
-            }
-        }
-        if let Some(class) = self
-            .za_masked_mail_class(resolved.as_ref(), domain.id)
-            .await?
-        {
+        // As `rcpt_resolve`: sub-addressing first, whatever the domain's
+        // local-lookup flag.
+        let resolved = self.za_resolve_sub_address(domain, local_part, true).await;
+        if let Some(class) = self.za_masked_mail_class(resolved.as_ref(), domain).await? {
             return Ok(Some(class));
         }
         Ok(self
@@ -748,7 +723,7 @@ impl Server {
     async fn za_masked_mail_class(
         &self,
         local_part: &str,
-        domain_id: u32,
+        domain: &DomainCache,
     ) -> trc::Result<Option<ZaMailClass>> {
         let Some(masked_id) = MaskedAddress::parse(local_part) else {
             return Ok(None);
@@ -769,15 +744,14 @@ impl Server {
             return Ok(None);
         };
         let owner_id = masked.account_id.document_id();
-        let class = if masked.enable
-            && masked
-                .expires_at
-                .is_none_or(|at| at.timestamp() > now() as i64)
+        // `rcpt_resolve`'s eligibility: the exact address handed out, enabled
+        // and unexpired, of an account with an address in this domain.
+        let class = if MaskedAddress::is_deliverable(&masked, local_part, domain)
             && let Some(account) = self.try_account(owner_id).await.map_err(quiet_error)?
             && account
                 .addresses
                 .iter()
-                .any(|addr| addr.domain_id == domain_id)
+                .any(|addr| addr.domain_id == domain.id)
             && !self
                 .za_is_protected_account(owner_id)
                 .await
@@ -788,6 +762,37 @@ impl Server {
             ZaMailClass::Withheld
         };
         Ok(Some(class))
+    }
+
+    /// Upstream's `resolve_sub_address`; on the quiet path a custom rule is
+    /// evaluated without the result trace that carries the local part.
+    async fn za_resolve_sub_address<'x>(
+        &self,
+        domain: &DomainCache,
+        local_part: &'x str,
+        quiet: bool,
+    ) -> Cow<'x, str> {
+        if !quiet {
+            self.resolve_sub_address(domain, local_part, 0).await
+        } else if domain.flags & DOMAIN_FLAG_SUB_ADDRESSING == 0 {
+            Cow::Borrowed(local_part)
+        } else if let Some(sub_addressing) = &domain.sub_addressing_custom {
+            let mut arena = Bump::new();
+            Box::pin(self.za_eval_if::<String, _>(
+                sub_addressing,
+                &AddressResolver(local_part),
+                &mut arena,
+                0,
+            ))
+            .await
+            .map_or(Cow::Borrowed(local_part), Cow::Owned)
+        } else {
+            Cow::Borrowed(
+                local_part
+                    .split_once('+')
+                    .map_or(local_part, |(base, _)| base),
+            )
+        }
     }
 
     /// Mail ruling R56: `domain(domain)` without the cache events that carry
@@ -830,40 +835,11 @@ impl Server {
     ) -> trc::Result<Option<u32>> {
         let address = address.to_canonical_address();
         if let Some((local_part, domain)) = address.split_once('@') {
-<<<<<<< HEAD
             if let Some(domain) = self.domain_inner(domain, quiet).await? {
-                let mut local_part = Cow::Borrowed(local_part);
-                if resolve {
-                    if domain.flags & DOMAIN_FLAG_SUB_ADDRESSING != 0 {
-                        if let Some(sub_addressing) = &domain.sub_addressing_custom {
-                            // Custom sub-addressing resolution
-                            let mut arena = Bump::new();
-                            let resolver = AddressResolver(local_part.as_ref());
-                            // Zero-access fork: the quiet path skips the result trace.
-                            let result = if quiet {
-                                self.za_eval_if::<String, _>(
-                                    sub_addressing,
-                                    &resolver,
-                                    &mut arena,
-                                    0,
-                                )
-                                .await
-                            } else {
-                                self.eval_if::<String, _>(sub_addressing, &resolver, &mut arena, 0)
-                                    .await
-                            };
-                            if let Some(result) = result {
-                                local_part = Cow::Owned(result);
-                            }
-                        } else if let Some((new_local_part, _)) = address.split_once('+') {
-                            local_part = Cow::Borrowed(new_local_part);
-                        }
-                    }
-=======
-            if let Some(domain) = self.domain(domain).await? {
                 let local_part = if resolve {
-                    let local_part = self.resolve_sub_address(&domain, local_part, 0).await;
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+                    let local_part = self
+                        .za_resolve_sub_address(&domain, local_part, quiet)
+                        .await;
                     if let Some(masked_id) = MaskedAddress::parse(local_part.as_ref())
                         && let Some(masked_entry) = self
                             .registry()

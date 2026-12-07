@@ -58,7 +58,6 @@ impl Server {
     /// are dropped here. IMAP and POP3 sessions, which hold the keys for the
     /// connection (mail spec 3.3), use `authenticate_with_keys`.
     pub async fn authenticate(&self, req: &AuthRequest) -> trc::Result<Authenticated> {
-<<<<<<< HEAD
         self.authenticate_with_keys(req)
             .await
             .map(|(authenticated, _keys)| authenticated)
@@ -75,9 +74,7 @@ impl Server {
         &self,
         req: &AuthRequest,
     ) -> trc::Result<(Authenticated, Option<Arc<SessionKeys>>)> {
-=======
         let epoch = self.inner.cache.grant_revocations.epoch();
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
         let result = match &req.credentials {
             Credentials::Basic {
                 username,

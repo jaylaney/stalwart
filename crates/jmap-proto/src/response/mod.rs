@@ -172,12 +172,10 @@ pub struct Response<'x> {
     pub method_responses: Vec<Call<ResponseMethod<'x>>>,
     pub session_state: u32,
     pub created_ids: AHashMap<String, AnyId>,
-<<<<<<< HEAD
-
-    #[serde(skip)]
-    pub(crate) trusted_email_ids: AHashMap<String, TrustedEmailTarget>,
-=======
     pub echo_created_ids: bool,
+
+    // Not serialized: the keyed Email creations a later method may trust.
+    pub(crate) trusted_email_ids: AHashMap<String, TrustedEmailTarget>,
 }
 
 impl Serialize for Response<'_> {
@@ -193,7 +191,6 @@ impl Serialize for Response<'_> {
         }
         response.end()
     }
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 }
 
 impl<'x> Response<'x> {
@@ -208,13 +205,9 @@ impl<'x> Response<'x> {
     ) -> Self {
         Response {
             session_state,
-<<<<<<< HEAD
-            created_ids,
-            trusted_email_ids: AHashMap::new(),
-=======
             echo_created_ids: created_ids.is_some(),
             created_ids: created_ids.unwrap_or_default(),
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+            trusted_email_ids: AHashMap::new(),
             method_responses: Vec::with_capacity(capacity),
         }
     }

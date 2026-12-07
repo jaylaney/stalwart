@@ -286,22 +286,12 @@ impl OAuthApiHandler for Server {
         origin: RequestOrigin<'_>,
         body: Vec<u8>,
     ) -> trc::Result<HttpResponse> {
-        // Zero-access fork (upgrade ruling 176, A2): the body carries the
-        // secret and serde's messages can quote values, so only the error's
-        // category and position are reported, as `api/vault.rs` does.
+        // Upgrade ruling 176 (A2): the body carries the secret and serde's
+        // messages can quote values, so only the error's category and
+        // position are reported; upstream v1.2.x does the same.
         let request = serde_json::from_slice::<LoginRequest>(&body).map_err(|err| {
             trc::EventType::Resource(trc::ResourceEvent::BadParameters)
-<<<<<<< HEAD
-                .reason(format!(
-                    "{:?} error at line {}, column {}",
-                    err.classify(),
-                    err.line(),
-                    err.column()
-                ))
-                .details("JSON deserialization failed")
-=======
                 .from_json_error_redacted(err)
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
         })?;
 
         let response = match request {

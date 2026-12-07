@@ -51,12 +51,9 @@ use exchange::{
 use groupware::DavResourceName;
 use http_proto::{
     DownloadResponse, HttpContext, HttpRequest, HttpResponse, HttpResponseBody, HttpSessionData,
-<<<<<<< HEAD
     JsonProblemResponse, ToHttpResponse, form_urlencoded,
+    range::ByteRange,
     request::{fetch_body, fetch_body_untraced, traced_url},
-=======
-    JsonProblemResponse, ToHttpResponse, form_urlencoded, range::ByteRange, request::fetch_body,
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 };
 use hyper::{
     Method, StatusCode,
@@ -195,29 +192,19 @@ impl ParseHttp for Server {
                             }
                         }
 
-<<<<<<< HEAD
                         // Spec section 10, "Traces": a key account's request
                         // and response bodies are never traced.
                         let untraced = za_jmap_untraced(self, access_token.account_id()).await;
-                        let max_size = if !access_token.has_permission(Permission::UnlimitedUploads)
-                        {
-                            self.core.jmap.upload_max_size
-                        } else {
-                            0
-                        };
                         let bytes = if untraced {
-                            fetch_body_untraced(&mut req, max_size).await
+                            fetch_body_untraced(&mut req, self.core.jmap.request_max_size).await
                         } else {
-                            fetch_body(&mut req, max_size, session.session_id).await
+                            fetch_body(
+                                &mut req,
+                                self.core.jmap.request_max_size,
+                                session.session_id,
+                            )
+                            .await
                         }
-=======
-                        let bytes = fetch_body(
-                            &mut req,
-                            self.core.jmap.request_max_size,
-                            session.session_id,
-                        )
-                        .await
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
                         .ok_or_else(|| trc::LimitEvent::SizeRequest.into_err())?;
 
                         let mut request = match Request::parse(
@@ -227,16 +214,21 @@ impl ParseHttp for Server {
                         ) {
                             Ok(request) => request,
                             // Spec section 10, "Traces": the parser's details
-                            // and reason can echo the body.
-                            Err(err)
-                                if untraced
-                                    && err.matches(trc::EventType::Jmap(
-                                        trc::JmapEvent::NotRequest,
-                                    )) =>
-                            {
-                                return Err(trc::JmapEvent::NotRequest
-                                    .into_err()
-                                    .reason("invalid JMAP request"));
+                            // and reason can echo the body (v1.2.x adds
+                            // `NotJson` with the same excerpt, and
+                            // `UnknownCapability` with the requested name).
+                            Err(err) if untraced => {
+                                let event = [
+                                    trc::JmapEvent::NotRequest,
+                                    trc::JmapEvent::NotJson,
+                                    trc::JmapEvent::UnknownCapability,
+                                ]
+                                .into_iter()
+                                .find(|event| err.matches(trc::EventType::Jmap(*event)));
+                                return Err(match event {
+                                    Some(event) => event.into_err().reason("invalid JMAP request"),
+                                    None => err,
+                                });
                             }
                             Err(err) => return Err(err),
                         };
@@ -268,31 +260,6 @@ impl ParseHttp for Server {
                             path.next().and_then(BlobId::from_base32),
                             path.next(),
                         ) {
-<<<<<<< HEAD
-                            // Ruling R30: the keyless refusal answers 403.
-                            let contents = match self.blob_contents(&blob_id, &access_token).await {
-                                Err(err) if za_is_keyless_refusal(&err) => {
-                                    return Ok(za_keyless_response());
-                                }
-                                contents => contents?,
-                            };
-                            return match contents {
-                                Some(contents) => {
-                                    let (prefix, blob) = contents.into_http_parts()?;
-                                    Ok(DownloadResponse {
-                                        filename: name.to_string(),
-                                        content_type: req
-                                            .uri()
-                                            .query()
-                                            .and_then(|q| {
-                                                form_urlencoded::parse(q.as_bytes())
-                                                    .find(|(k, _)| k == "accept")
-                                                    .map(|(_, v)| v.into_owned())
-                                            })
-                                            .unwrap_or("application/octet-stream".to_string()),
-                                        prefix,
-                                        blob,
-=======
                             let etag = format!("\"{blob_id}\"");
                             let headers = req.headers();
                             let range = headers
@@ -305,25 +272,31 @@ impl ParseHttp for Server {
                                 .and_then(|value| value.to_str().ok())
                                 .and_then(ByteRange::parse);
 
+                            // Ruling R30: the keyless refusal answers 403.
                             let (prefix, blob, range) = match range {
-                                None => match self.blob_contents(&blob_id, &access_token).await? {
-                                    Some(contents) => {
+                                None => match za_keyless_or(
+                                    self.blob_contents(&blob_id, &access_token).await,
+                                )? {
+                                    Err(response) => return Ok(response),
+                                    Ok(Some(contents)) => {
                                         let (prefix, blob) = contents.into_http_parts()?;
                                         (prefix, blob, None)
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
                                     }
-                                    None => return Err(trc::ResourceEvent::NotFound.into_err()),
+                                    Ok(None) => {
+                                        return Err(trc::ResourceEvent::NotFound.into_err());
+                                    }
                                 },
-                                Some(range) => match self
-                                    .blob_contents_range(&blob_id, &access_token, range)
-                                    .await?
-                                {
-                                    Some(RangedContents::Partial {
+                                Some(range) => match za_keyless_or(
+                                    self.blob_contents_range(&blob_id, &access_token, range)
+                                        .await,
+                                )? {
+                                    Err(response) => return Ok(response),
+                                    Ok(Some(RangedContents::Partial {
                                         prefix,
                                         body,
                                         range,
-                                    }) => (prefix, body, Some(range)),
-                                    Some(RangedContents::Unsatisfiable { total }) => {
+                                    })) => (prefix, body, Some(range)),
+                                    Ok(Some(RangedContents::Unsatisfiable { total })) => {
                                         return Ok(HttpResponse::new(
                                             StatusCode::RANGE_NOT_SATISFIABLE,
                                         )
@@ -331,7 +304,9 @@ impl ParseHttp for Server {
                                         .with_etag(etag)
                                         .with_content_range(format!("bytes */{total}")));
                                     }
-                                    None => return Err(trc::ResourceEvent::NotFound.into_err()),
+                                    Ok(None) => {
+                                        return Err(trc::ResourceEvent::NotFound.into_err());
+                                    }
                                 },
                             };
 
@@ -447,14 +422,14 @@ impl ParseHttp for Server {
                         let access_token =
                             access_token.assert_allows_oauth_scopes(OAuthScopes::INTEROPERABLE)?;
 
-<<<<<<< HEAD
                         // A stream outlives the key residency bound (spec 5).
                         return self
-                            .handle_event_source(req, access_token.without_session_keys())
-=======
-                        return self
-                            .handle_event_source(req, access_token, epoch, session.remote_ip)
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+                            .handle_event_source(
+                                req,
+                                access_token.without_session_keys(),
+                                epoch,
+                                session.remote_ip,
+                            )
                             .await;
                     }
                     ("ws", &Method::GET) => {
@@ -1441,6 +1416,16 @@ fn za_keyless_response() -> HttpResponse {
     RequestError::blank(StatusCode::FORBIDDEN.as_u16(), "Forbidden", ZA_MAIL_KEYLESS)
         .into_http_response()
         .with_untraced_body()
+}
+
+/// Ruling R30 for a download, whole or ranged: the keyless refusal becomes
+/// `za_keyless_response`, any other error is returned as it is.
+fn za_keyless_or<T>(result: trc::Result<T>) -> trc::Result<Result<T, HttpResponse>> {
+    match result {
+        Ok(value) => Ok(Ok(value)),
+        Err(err) if za_is_keyless_refusal(&err) => Ok(Err(za_keyless_response())),
+        Err(err) => Err(err),
+    }
 }
 
 const PACC_HOST_PREFIX: &str = "ua-auto-config.";

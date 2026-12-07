@@ -148,14 +148,11 @@ impl AccountStorage {
 }
 
 pub const ACCOUNT_IS_USER: u64 = 1;
-<<<<<<< HEAD
-/// The registry password credential holds `vault::ZA_MARKER` (spec 3.2).
-pub const ACCOUNT_IS_KEY_ACCOUNT: u64 = 1 << 9;
-=======
 pub const ACCOUNT_IS_ROOM: u64 = 1 << 1;
 pub const ACCOUNT_IS_EQUIPMENT: u64 = 1 << 2;
 pub(crate) const ACCOUNT_TYPE_MASK: u64 = ACCOUNT_IS_USER | ACCOUNT_IS_ROOM | ACCOUNT_IS_EQUIPMENT;
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+/// The registry password credential holds `vault::ZA_MARKER` (spec 3.2).
+pub const ACCOUNT_IS_KEY_ACCOUNT: u64 = 1 << 9;
 
 #[derive(Debug, Clone)]
 pub struct RoleCache {
@@ -194,7 +191,6 @@ pub struct AccessToken {
     scope_idx: usize,
     inner: Arc<AccessTokenInner>,
     token_scope: Option<TokenScope>,
-<<<<<<< HEAD
     /// Resident keys for this request or mail session only (spec 5,
     /// "in-flight copies"; mail spec 3.3).
     session_keys: Option<Arc<::vault::session::SessionKeys>>,
@@ -202,9 +198,7 @@ pub struct AccessToken {
     /// recovery admin's `%` form). Kept on this copy, as `session_keys` is,
     /// never in the shared inner: the account's own logins stay unmarked.
     za_impersonated: bool,
-=======
     revocation_epoch: RevocationEpoch,
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -398,16 +392,7 @@ pub trait BuildAccessToken {
 
 impl BuildAccessToken for Arc<AccessTokenInner> {
     fn build(self) -> AccessToken {
-<<<<<<< HEAD
         AccessToken::from_parts(0, self)
-=======
-        AccessToken {
-            scope_idx: 0,
-            inner: self,
-            token_scope: None,
-            revocation_epoch: RevocationEpoch::default(),
-        }
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
     }
 }
 

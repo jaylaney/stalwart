@@ -4,11 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
-<<<<<<< HEAD
 use super::za_bearer::{TOKEN_KEYS_UNAVAILABLE, za_bearer_keys, za_bearer_refusal};
-=======
 use crate::is_exchange_enabled;
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 use common::{
     HttpAuthCache, Server,
     auth::{
@@ -96,81 +93,7 @@ impl Authenticator for Server {
                     .remove(&self.inner.cache.za_fingerprint(token));
             }
 
-<<<<<<< HEAD
             authenticate_uncached(self, mechanism, token, session, epoch).await
-=======
-            let credentials = if mechanism.eq_ignore_ascii_case("basic") {
-                // Decode the base64 encoded credentials
-                let login = if is_exchange_enabled(&self.core) {
-                    BasicLogin::Exchange
-                } else {
-                    BasicLogin::Strict
-                };
-                decode_plain_auth(token, login).ok_or_else(|| {
-                    trc::AuthEvent::Error
-                        .into_err()
-                        .details("Failed to decode Basic auth request.")
-                        .caused_by(trc::location!())
-                })?
-            } else if mechanism.eq_ignore_ascii_case("bearer") {
-                // Enforce anonymous rate limit
-                self.is_http_anonymous_request_allowed(session.remote_ip)
-                    .await?;
-
-                Credentials::Bearer {
-                    username: None,
-                    token: token.to_string(),
-                }
-            } else {
-                // Enforce anonymous rate limit
-                self.is_http_anonymous_request_allowed(session.remote_ip)
-                    .await?;
-
-                return Err(trc::AuthEvent::Error
-                    .into_err()
-                    .reason("Unsupported authentication mechanism.")
-                    .details(CompactString::from(mechanism))
-                    .caused_by(trc::location!()));
-            };
-
-            // Authenticate
-            let Authenticated {
-                access_token,
-                expires_in,
-            } = self
-                .authenticate(&AuthRequest::from_credentials(
-                    credentials,
-                    session.session_id,
-                    session.remote_ip,
-                ))
-                .await?;
-
-            // Cache credentials
-            let cache_ttl = expires_in.map_or(self.core.oauth.oauth_expiry_token, |expires_in| {
-                expires_in.min(self.core.oauth.oauth_expiry_token)
-            });
-            revocations.insert(
-                &self.inner.cache.http_auth,
-                token,
-                HttpAuthCache {
-                    account_id: access_token.account_id(),
-                    expires: self.inner.cache.http_auth.expires_in(cache_ttl),
-                    credential_id: access_token.credential_id(),
-                    revision: access_token.revision(),
-                    token_scope: access_token.token_scope(),
-                },
-                epoch,
-            );
-
-            // Enforce authenticated rate limit
-            self.is_http_authenticated_request_allowed(&access_token, session.remote_ip)
-                .await
-                .map(|in_flight| HttpAuthenticated {
-                    in_flight,
-                    access_token,
-                    epoch,
-                })
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
         } else {
             // Enforce anonymous rate limit
             self.is_http_anonymous_request_allowed(session.remote_ip)
@@ -231,10 +154,16 @@ async fn za_cache_hit(
 /// entry. Every successful login whose username has the master form is an
 /// impersonation; the marker only restricts, so a false positive fails safe.
 fn za_is_impersonation(token: &str) -> bool {
-    matches!(
-        decode_plain_auth(token),
-        Some(Credentials::Basic { username, .. }) if UsernameParts::new(&username).is_master()
-    )
+    // Both of upstream's Basic forms are tried, whatever the Exchange setting
+    // is now: the entry may have been cached under the other one.
+    [BasicLogin::Strict, BasicLogin::Exchange]
+        .into_iter()
+        .any(|login| {
+            matches!(
+                decode_plain_auth(token, login),
+                Some(Credentials::Basic { username, .. }) if UsernameParts::new(&username).is_master()
+            )
+        })
 }
 
 /// Full verification of an Authorization header, caching the result under
@@ -251,7 +180,12 @@ async fn authenticate_uncached(
     // Ruling 28 (C3): the raw header value never reaches an error or event.
     let credentials = if mechanism.eq_ignore_ascii_case("basic") {
         // Decode the base64 encoded credentials
-        decode_plain_auth(token).ok_or_else(|| {
+        let login = if is_exchange_enabled(&server.core) {
+            BasicLogin::Exchange
+        } else {
+            BasicLogin::Strict
+        };
+        decode_plain_auth(token, login).ok_or_else(|| {
             trc::AuthEvent::Error
                 .into_err()
                 .details("Failed to decode Basic auth request.")

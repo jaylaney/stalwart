@@ -78,6 +78,7 @@ impl SqliteStore {
                 })?,
             blocking: BlockingPermits::new(pool_workers),
             sql: Arc::new(SqlStatements::new()),
+            backup_lock: Default::default(),
         };
         db.create_tables()?;
         Ok(db)

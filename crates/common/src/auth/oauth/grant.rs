@@ -232,14 +232,14 @@ impl Server {
             }
             token_scope => token_scope,
         };
-<<<<<<< HEAD
-        AccessToken::renew(inner, access_token.credential_id(), token_scope, remote_ip)
-            .map(|renewed| renewed.za_carry_impersonation(access_token))
-=======
         access_token
             .renew_session(inner, token_scope, remote_ip)
-            .map(|token| token.with_revocation_epoch(epoch))
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+            .map(|token| {
+                // Ruling 11: a renewal keeps R35's impersonation marker.
+                token
+                    .with_revocation_epoch(epoch)
+                    .za_carry_impersonation(access_token)
+            })
     }
 
     pub async fn refresh_access_token(
@@ -259,20 +259,11 @@ impl Server {
         if access_token.is_built_from(&inner) && !access_token.has_expired() {
             Ok(None)
         } else {
-<<<<<<< HEAD
-            AccessToken::renew(
-                inner,
-                access_token.credential_id(),
-                access_token.token_scope(),
-                remote_ip,
-            )
-            .map(|renewed| Some(renewed.za_carry_impersonation(access_token)))
-=======
             #[cfg(stalwart_tests)]
             SESSION_TOKEN_RENEWALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             access_token
                 .renew_session(inner, access_token.token_scope(), remote_ip)
-                .map(Some)
+                .map(|renewed| Some(renewed.za_carry_impersonation(access_token)))
         }
     }
 
@@ -298,7 +289,6 @@ impl Server {
                     .caused_by(err))
             }
             Err(err) => Err(err),
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
         }
     }
 

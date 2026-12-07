@@ -4,14 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
-<<<<<<< HEAD
-use crate::api::session::{JmapAccount, za_hidden_capability};
-=======
 use crate::{
-    api::session::JmapAccount,
+    api::session::{JmapAccount, za_hidden_capability},
     principal::{PrincipalRef, directory_query},
 };
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 use common::{
     Server,
     auth::{AccessToken, AccountCache},
@@ -450,21 +446,6 @@ impl IntoPrincipalValue for serde_json::Value {
     }
 }
 
-<<<<<<< HEAD
-/// Spec 6.10: a key principal's calendar capability block is shown with
-/// `mayGetAvailability` false; Task 6: an account object advertises no object
-/// metadata to or for a key account (`za_hidden_capability`).
-fn za_shown_capability(
-    is_key: bool,
-    caller_is_key: bool,
-    key: &Key<'_, PrincipalProperty>,
-) -> bool {
-    !matches!(
-        key,
-        Key::Property(PrincipalProperty::Capability(capability))
-            if za_hidden_capability(is_key, caller_is_key, *capability)
-    )
-=======
 pub struct VisibleMailingList {
     email: String,
     description: Option<String>,
@@ -494,5 +475,19 @@ impl VisibleMailingList {
         }
         Value::Object(result)
     }
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+}
+
+/// Spec 6.10: a key principal's calendar capability block is shown with
+/// `mayGetAvailability` false; Task 6: an account object advertises no object
+/// metadata to or for a key account (`za_hidden_capability`).
+fn za_shown_capability(
+    is_key: bool,
+    caller_is_key: bool,
+    key: &Key<'_, PrincipalProperty>,
+) -> bool {
+    !matches!(
+        key,
+        Key::Property(PrincipalProperty::Capability(capability))
+            if za_hidden_capability(is_key, caller_is_key, *capability)
+    )
 }

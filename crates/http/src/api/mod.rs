@@ -71,40 +71,21 @@ impl ManagementApi for Server {
         session: &HttpSessionData,
     ) -> trc::Result<HttpResponse> {
         let is_post = req.method() == Method::POST;
-<<<<<<< HEAD
-        // Zero-access and login request bodies carry passwords, tokens and
-        // recovery keys; no account is known before they are parsed.
-        let untraced = matches!(req.uri().path().split('/').nth(2), Some("vault" | "auth"));
-        let body = if !is_post {
-            None
-        } else if untraced {
-            fetch_body_untraced(req, 1024 * 1024).await
-        } else {
-            fetch_body(req, 1024 * 1024, session.session_id).await
-        };
-=======
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
         let path = req.uri().path().split('/').skip(2).collect::<Vec<_>>();
 
         match path.first().copied().unwrap_or_default() {
             "auth" if is_post => {
                 self.is_http_anonymous_request_allowed(session.remote_ip)
                     .await?;
-<<<<<<< HEAD
-                self.handle_login_request(
-                    session,
-                    request_origin(req, session),
-                    body.ok_or_else(|| trc::LimitEvent::SizeRequest.into_err())?,
-                )
-                .await
-                .map(HttpResponse::with_untraced_body)
-=======
-                let body = fetch_body(req, MAX_ANONYMOUS_BODY_SIZE, session.session_id)
+                // Zero-access fork: login bodies carry passwords and no
+                // account is known before they are parsed, so neither the
+                // request nor the response body is traced.
+                let body = fetch_body_untraced(req, MAX_ANONYMOUS_BODY_SIZE)
                     .await
                     .ok_or_else(|| trc::LimitEvent::SizeRequest.into_err())?;
                 self.handle_login_request(session, request_origin(req, session), body)
                     .await
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+                    .map(HttpResponse::with_untraced_body)
             }
             "auth" if path.get(1).copied() == Some("client") => {
                 self.is_http_anonymous_request_allowed(session.remote_ip)
@@ -333,12 +314,18 @@ impl ManagementApi for Server {
                 }
             }
             "vault" if is_post => {
+                // Zero-access request bodies carry passwords, tokens and
+                // recovery keys; read untraced, within upstream's bound for
+                // a body read before authentication.
+                let body = fetch_body_untraced(req, MAX_ANONYMOUS_BODY_SIZE)
+                    .await
+                    .ok_or_else(|| trc::LimitEvent::SizeRequest.into_err())?;
                 self.handle_vault_request(
                     req,
                     session,
                     path.get(1).copied().unwrap_or_default(),
                     path.get(2).copied(),
-                    body.ok_or_else(|| trc::LimitEvent::SizeRequest.into_err())?,
+                    body,
                 )
                 .await
             }

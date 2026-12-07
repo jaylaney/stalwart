@@ -5,11 +5,7 @@
  */
 
 use super::{GrantType, crypto::SymmetricEncrypt};
-<<<<<<< HEAD
 use crate::{Server, za::tokens::za_split_bearer};
-=======
-use crate::Server;
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 use encodify::base64::URL_SAFE_NO_PAD;
 use std::time::SystemTime;
 use store::{
@@ -168,11 +164,9 @@ impl Server {
         expected_grant_type: Option<GrantType>,
         token_: &str,
     ) -> trc::Result<TokenInfo> {
-<<<<<<< HEAD
-        // Zero-access fork (upgrade ruling 171): an undecodable value is a
-        // bearer credential (a foreign token or a misplaced password), so it
-        // is not attached to the error. Spec 4.2: every consumer accepts
-        // the longer form by opening just the upstream token.
+        // Spec 4.2 (D26): every consumer accepts the longer form by opening
+        // just the upstream token. Upstream v1.2.2 no longer attaches an
+        // undecodable value to the error, which upgrade ruling 171 required.
         let token =
             open_token(&self.core.oauth.token_cipher, za_split_bearer(token_).0).map_err(|_| {
                 trc::AuthEvent::Error
@@ -180,14 +174,6 @@ impl Server {
                     .ctx(trc::Key::Reason, FAILED_TO_DECODE_TOKEN)
                     .caused_by(trc::location!())
             })?;
-=======
-        let token = open_token(&self.core.oauth.token_cipher, token_).map_err(|_| {
-            trc::AuthEvent::Error
-                .into_err()
-                .ctx(trc::Key::Reason, FAILED_TO_DECODE_TOKEN)
-                .caused_by(trc::location!())
-        })?;
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 
         let now = seconds_since_oauth_epoch();
         if token.expiry <= now || token.issued_at > now {
