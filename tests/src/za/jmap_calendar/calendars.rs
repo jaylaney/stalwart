@@ -16,7 +16,8 @@ use crate::{
         webdav::DummyWebDavClient,
         za::{
             HookParked, delete_inbox_item, inbox_ids, item_method, open_pending_item_as,
-            stored_event, wait_for_index_queue, wait_for_queue, write_stored_event, za_post,
+            plant_sealed_event, stored_event, wait_for_index_queue, wait_for_queue,
+            write_stored_event, za_post,
         },
     },
     za::{
@@ -40,13 +41,13 @@ use common::za::{
     imip::ZA_IMIP_DROPPED,
     test_hooks::{
         CommitBytesOverride, ForceCommitSplit, set_calendar_delete_built_pause,
-        set_calendar_delete_fence_pause, set_commit_pause, set_delete_commit_fail_once,
-        set_fan_out_pause, set_second_chunk_fail_once,
+        set_calendar_delete_fence_pause, set_delete_commit_fail_once, set_fan_out_pause,
+        set_second_chunk_fail_once,
     },
 };
 use groupware::{
     cache::GroupwareCache,
-    calendar::{CALENDAR_SUBSCRIBED, Calendar, CalendarPreferences, Timezone},
+    calendar::{CALENDAR_SUBSCRIBED, Calendar, CalendarPreferences, Timezone, seal::TokenPairs},
 };
 use hyper::{Method, StatusCode};
 use jmap_proto::types::state::State;
@@ -1294,11 +1295,35 @@ async fn delete_removes_every_name(test: &TestServer, pair: &Pair) {
     assert_eq!(uid_copies(test, owner, uid).await, 0);
 }
 
-/// PR #90 second review C4633314503: two documents at one href (a PUT parked
-/// before its commit while a PUT of another UID creates the same href) show as
-/// one in the path index; the calendar's delete takes its members from the
-/// stored records and removes both, over JMAP and over a CalDAV collection
-/// DELETE.
+/// Model two sealed events left at one href by a historical writer.
+async fn plant_shadowed_events(
+    test: &TestServer,
+    owner: u32,
+    calendar: &str,
+    name: &str,
+    uids: [&str; 2],
+) {
+    let pairs = TokenPairs::new();
+    for uid in uids {
+        plant_sealed_event(
+            test,
+            owner,
+            calendar,
+            name,
+            &event_ics(uid, uid),
+            STRONG,
+            &pairs,
+        )
+        .await;
+    }
+    for uid in uids {
+        assert_eq!(uid_copies(test, owner, uid).await, 1, "{uid}");
+    }
+}
+
+/// PR #90 second review C4633314503: two stored documents at one href show
+/// as one in the path index. Calendar deletion reads the stored membership
+/// and removes both through JMAP and CalDAV.
 async fn delete_reaches_a_shadowed_document(test: &TestServer, pair: &Pair) {
     let owner = pair.key_id;
     for (slug, uids, over_jmap) in [
@@ -1314,37 +1339,7 @@ async fn delete_reaches_a_shadowed_document(test: &TestServer, pair: &Pair) {
         ),
     ] {
         let calendar = make_calendar(test, &pair.key, &pair.dav, slug).await;
-        let href = format!("{HOME}{slug}/shadowed.ics");
-        let parked = HookParked::start(
-            owner,
-            set_commit_pause,
-            put(
-                pair.key.name(),
-                STRONG,
-                href.clone(),
-                event_ics(uids[0], uids[0]),
-            ),
-        )
-        .await;
-        assert_eq!(
-            put(
-                pair.key.name(),
-                STRONG,
-                href.clone(),
-                event_ics(uids[1], uids[1])
-            )
-            .await,
-            StatusCode::CREATED.as_u16(),
-            "{slug}: the second create"
-        );
-        assert_eq!(
-            parked.finish().await,
-            StatusCode::CREATED.as_u16(),
-            "{slug}: the parked create"
-        );
-        for uid in uids {
-            assert_eq!(uid_copies(test, owner, uid).await, 1, "{uid}");
-        }
+        plant_shadowed_events(test, owner, slug, "shadowed.ics", uids).await;
         let resources = test
             .server
             .fetch_groupware_resources(owner, owner, SyncCollection::Calendar)
@@ -1379,28 +1374,7 @@ async fn remove_events_flag_sees_a_hidden_document(test: &TestServer, pair: &Pai
     let calendar = make_calendar(test, &pair.key, &pair.dav, SLUG).await;
     let calendar_id = Id::from(calendar).to_string();
     let href = format!("{HOME}{SLUG}/hidden.ics");
-    let parked = HookParked::start(
-        owner,
-        set_commit_pause,
-        put(
-            pair.key.name(),
-            STRONG,
-            href.clone(),
-            event_ics(UIDS[0], UIDS[0]),
-        ),
-    )
-    .await;
-    assert_eq!(
-        put(
-            pair.key.name(),
-            STRONG,
-            href.clone(),
-            event_ics(UIDS[1], UIDS[1])
-        )
-        .await,
-        StatusCode::CREATED.as_u16()
-    );
-    assert_eq!(parked.finish().await, StatusCode::CREATED.as_u16());
+    plant_shadowed_events(test, owner, SLUG, "hidden.ics", UIDS).await;
     pair.dav
         .request_with_headers("DELETE", &href, [NO_REPLY], "")
         .await

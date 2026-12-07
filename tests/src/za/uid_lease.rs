@@ -385,12 +385,14 @@ pub async fn test(test: &mut TestServer) {
         .await
         .with_status(hyper::StatusCode::NO_CONTENT);
 
-    // (f) A protected DAV create reserves both its UID and its path before fan-out.
+    // (f) A protected DAV create reserves its UID and path before fan-out.
+    // A second create of another UID at that path gets a temporary failure.
     let name = "fo-path.ics";
     let path = format!("{KEY1_CAL}{name}");
     let other_path = format!("{KEY1_CAL}fo-other-path.ics");
     let uid = "za-lease-path";
     let other_uid = "za-lease-other-path";
+    let other_event = invite(other_uid, START_A, &[]);
     let create_only = [CONTENT_TYPE, ("if-none-match", "*")];
     let parked = HookParked::start(
         key2.id,
@@ -408,12 +410,15 @@ pub async fn test(test: &mut TestServer) {
         2,
         "the create should hold its UID lease and DAV path reservation during fan-out"
     );
-    assert_eq!(parked.finish().await, StatusCode::CREATED.as_u16());
+    let contested = put(key1.name, STRONG, path.clone(), other_event.clone()).await;
+    let original_status = parked.finish().await;
     assert_eq!(
-        za_uid_leases(test).await,
-        0,
-        "the create left a reservation"
+        contested,
+        StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+        "a competing create acquired the held path"
     );
+    assert_eq!(original_status, StatusCode::CREATED.as_u16());
+    assert_eq!(za_uid_leases(test).await, 0, "a create left a reservation");
 
     let original = key1
         .client
@@ -441,7 +446,6 @@ pub async fn test(test: &mut TestServer) {
         "conditional admission left a path reservation"
     );
 
-    let other_event = invite(other_uid, START_A, &[]);
     key1.client
         .request_with_headers("PUT", &path, create_only, other_event.clone())
         .await
