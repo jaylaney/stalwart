@@ -5,7 +5,6 @@
  */
 
 mod filter;
-mod text;
 mod window;
 
 #[cfg(all(test, stalwart_tests))]
@@ -39,13 +38,20 @@ use email::{
         mailbox::MailboxCacheAccess,
     },
     message::{
+<<<<<<< HEAD
         sortkeys::{
             CacheSorter, EmailSortKeys, MessageCacheField, MessageComparator, MessageSortField,
         },
         za::search::{query::za_resolve_residual, view::ZaView},
+=======
+        query::{QueryFilter, RowFilter},
+        sortkeys::{
+            CacheSorter, EmailSortKeys, MessageCacheField, MessageComparator, MessageSortField,
+        },
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
     },
 };
-use filter::{QueryFilter, RowFilter};
+use filter::parse_filter;
 use jmap_proto::{
     method::query::{Comparator, Filter, QueryRequest, QueryResponse},
     object::email::{Email, EmailComparator, EmailQueryFilter},
@@ -207,6 +213,7 @@ pub(crate) async fn email_query_with_view(
         None => server
             .get_cached_messages(account_id)
             .await
+<<<<<<< HEAD
             .caused_by(trc::location!())?,
     };
     let access = if access_token.is_shared(account_id) {
@@ -259,6 +266,38 @@ pub(crate) async fn email_query_with_view(
         sampled.state(cache.get_state(false))
     };
     let max_results = server.core.jmap.query_max_results;
+=======
+            .caused_by(trc::location!())?;
+        let access = if access_token.is_shared(account_id) {
+            MessageAccess::Mailboxes(cache.shared_mailboxes(access_token, Acl::ReadItems))
+        } else {
+            MessageAccess::All
+        };
+        let metadata =
+            object_metadata.query(request.filter.iter().filter_map(|filter| match filter {
+                Filter::Property(EmailQueryFilter::Metadata(filter)) => Some(filter),
+                _ => None,
+            }))?;
+        let metadata_matches = object_metadata
+            .evaluate(self, account_id, &metadata, || {
+                cache
+                    .with_metadata()
+                    .filter(|message| access.allows(*message))
+                    .map(|message| message.document_id())
+                    .collect::<RoaringBitmap>()
+            })
+            .await?;
+        let filter = parse_filter(
+            std::mem::take(&mut request.filter),
+            &cache,
+            access,
+            metadata_matches.into_iter(),
+            self.core.email.default_language,
+        )?;
+        let mut comparators = sort_comparators(request.sort.take())?;
+        let query_state = sampled.state(cache.get_state(false));
+        let max_results = self.core.jmap.query_max_results;
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 
     let Some(mut filter) = filter.filter(|query| !query.row.access.is_empty()) else {
         return Page::new(&request, max_results, query_state, map).finish();

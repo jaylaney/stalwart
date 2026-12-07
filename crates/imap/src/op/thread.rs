@@ -17,7 +17,10 @@ use email::{
 };
 use imap_proto::{
     Command, StatusResponse,
-    protocol::thread::{Arguments, Response},
+    protocol::{
+        ImapResponse,
+        thread::{Arguments, Response},
+    },
     receiver::Request,
 };
 use registry::schema::enums::Permission;
@@ -43,12 +46,17 @@ impl<T: SessionStream> Session<T> {
         spawn_op!(permit, data, {
             let tag = std::mem::take(&mut arguments.tag);
 
-            match data.thread(arguments, mailbox, is_uid, op_start).await {
+            match data
+                .thread(arguments, mailbox.clone(), is_uid, op_start)
+                .await
+            {
                 Ok(response) => {
+                    let mut buf = response.serialize();
+                    mailbox.announce_appended(&mut buf);
                     data.write_bytes(
                         StatusResponse::completed(command)
                             .with_tag(tag)
-                            .serialize_after(&response),
+                            .serialize(buf),
                     )
                     .await
                 }
@@ -66,6 +74,7 @@ impl<T: SessionStream> SessionData<T> {
         is_uid: bool,
         op_start: Instant,
     ) -> trc::Result<Response> {
+<<<<<<< HEAD
         // Mail spec 6.3, ruling R34: THREAD reads a key account's mailbox
         // only in its own sessions, checked before its message cache is read.
         self.server
@@ -90,6 +99,14 @@ impl<T: SessionStream> SessionData<T> {
                 .caused_by(trc::location!())?,
         };
         self.sync_and_announce(&mailbox, &cache)
+=======
+        let cache = self
+            .server
+            .get_cached_messages(mailbox.id.account_id)
+            .await
+            .caused_by(trc::location!())?;
+        self.sync_view(&mailbox, &cache, None)
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
             .await
             .caused_by(trc::location!())?;
 

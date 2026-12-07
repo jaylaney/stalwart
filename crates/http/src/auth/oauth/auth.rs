@@ -27,6 +27,7 @@ use common::{
         oauth::{
             DEVICE_CODE_LEN, USER_CODE_ALPHABET, USER_CODE_LEN,
             client::{RequestOrigin, ResolveContext, ResolveMode, ResolvedClient},
+            is_issued_code,
             scope::OAuthScopes,
             supported_scopes,
         },
@@ -290,6 +291,7 @@ impl OAuthApiHandler for Server {
         // category and position are reported, as `api/vault.rs` does.
         let request = serde_json::from_slice::<LoginRequest>(&body).map_err(|err| {
             trc::EventType::Resource(trc::ResourceEvent::BadParameters)
+<<<<<<< HEAD
                 .reason(format!(
                     "{:?} error at line {}, column {}",
                     err.classify(),
@@ -297,6 +299,9 @@ impl OAuthApiHandler for Server {
                     err.column()
                 ))
                 .details("JSON deserialization failed")
+=======
+                .from_json_error_redacted(err)
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
         })?;
 
         let response = match request {
@@ -478,13 +483,14 @@ impl OAuthApiHandler for Server {
                 credentials.used_basic,
             ));
         };
+        let origin = request_origin(req, session);
         let client = match self
             .resolve_token_client(
                 &client_id,
                 &credentials,
                 &ResolveContext {
                     mode: ResolveMode::Token,
-                    origin: Some(request_origin(req, session)),
+                    origin: Some(origin),
                     remote_ip: session.remote_ip,
                 },
                 OAuthGrantType::DeviceCode,
@@ -560,7 +566,15 @@ impl OAuthApiHandler for Server {
             .await?;
 
         // Build response
-        let base_url = &self.core.network.http.url_https;
+        let setup_origin =
+            if self.registry().is_bootstrap_mode() || self.registry().is_recovery_mode() {
+                resource_origin(self, origin)
+            } else {
+                None
+            };
+        let base_url = setup_origin
+            .as_deref()
+            .unwrap_or(&self.core.network.http.url_https);
         Ok(JsonResponse::new(DeviceAuthResponse {
             verification_uri: format!("{base_url}/device"),
             verification_uri_complete: format!("{base_url}/device/?code={user_code}"),
@@ -1076,7 +1090,7 @@ impl ConsentHandler for Server {
         token: &str,
         query: &str,
     ) -> trc::Result<Option<(u32, u64)>> {
-        if token.len() != DEVICE_CODE_LEN || !token.bytes().all(|ch| ch.is_ascii_alphanumeric()) {
+        if !is_issued_code(token) {
             return Ok(None);
         }
         let key = KeyValue::<()>::build_key(KV_OAUTH, token.as_bytes());

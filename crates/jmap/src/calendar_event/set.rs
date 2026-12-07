@@ -26,9 +26,11 @@ use crate::calendar_event::{
     user::user_data_error,
     validate::{
         BooleanValue, InstanceMetadata, InstanceView, OverridePatch, OverridePointer, PropertyName,
+        validate_time_zones,
     },
 };
 use crate::changes::state::JmapCacheState;
+use crate::generate_uid;
 use calcard::{
     common::{
         PartialDateTime,
@@ -45,13 +47,14 @@ use common::{
     ArchivedDavName, DavName, GroupwareResources, Server,
     auth::{AccessToken, AccountInfo},
     storage::{
+        create_lock::CreateLock,
         dav::CachedUid,
         quota::{DiskQuotaBudget, ObjectQuotaUsage},
     },
 };
 use compact_str::ToCompactString;
 use groupware::{
-    DestroyArchive, SizeWriter,
+    DestroyArchive, Disposal, SizeWriter,
     cache::GroupwareCache,
     calendar::{
         CalendarEvent, CalendarEventContent, CalendarEventData, EVENT_DRAFT, EVENT_HIDE_ATTENDEES,
@@ -114,6 +117,15 @@ pub trait CalendarEventSet: Sync + Send {
         access_token: &AccessToken,
         session: &HttpSessionData,
         using: CapabilityIds,
+    ) -> impl Future<Output = trc::Result<SetResponse<calendar_event::CalendarEvent>>> + Send;
+
+    fn apply_calendar_event_set(
+        &self,
+        request: SetRequest<'_, calendar_event::CalendarEvent>,
+        access_token: &AccessToken,
+        session: &HttpSessionData,
+        using: CapabilityIds,
+        uids_locked: bool,
     ) -> impl Future<Output = trc::Result<SetResponse<calendar_event::CalendarEvent>>> + Send;
 
     fn create_calendar_event(
@@ -183,10 +195,48 @@ const DEFAULTED_FLAGS: [JSCalendarProperty<Id>; 5] = [
 impl CalendarEventSet for Server {
     async fn calendar_event_set(
         &self,
+        request: SetRequest<'_, calendar_event::CalendarEvent>,
+        access_token: &AccessToken,
+        session: &HttpSessionData,
+        using: CapabilityIds,
+    ) -> trc::Result<SetResponse<calendar_event::CalendarEvent>> {
+        let account_id = request.account_id.document_id();
+        let locks = self
+            .acquire_create_locks(
+                request
+                    .create
+                    .iter()
+                    .flat_map(|create| create.values())
+                    .filter_map(|object| {
+                        match object.as_object_and_get(&Key::Property(JSCalendarProperty::Uid)) {
+                            Some(Value::Str(uid)) => {
+                                Some(CreateLock::uid(account_id, Collection::CalendarEvent, uid))
+                            }
+                            _ => None,
+                        }
+                    })
+                    .collect(),
+            )
+            .await?;
+        if locks.is_empty() {
+            return self
+                .apply_calendar_event_set(request, access_token, session, using, false)
+                .await;
+        }
+        let result = self
+            .apply_calendar_event_set(request, access_token, session, using, true)
+            .await;
+        self.release_create_locks(locks).await;
+        result
+    }
+
+    async fn apply_calendar_event_set(
+        &self,
         mut request: SetRequest<'_, calendar_event::CalendarEvent>,
         access_token: &AccessToken,
         _session: &HttpSessionData,
         using: CapabilityIds,
+        uids_locked: bool,
     ) -> trc::Result<SetResponse<calendar_event::CalendarEvent>> {
         let account_id = request.account_id.document_id();
         // Release 6 spec 6.5: a key account's events are written by the pipeline.
@@ -195,13 +245,21 @@ impl CalendarEventSet for Server {
         }
         let metadata = ObjectMetadata::new(self, access_token, using, MetadataType::CalendarEvent);
         let sampled = metadata.viewer_change_id(self, account_id).await?;
-        let cache = self
-            .fetch_groupware_resources(
+        let cache = if uids_locked {
+            self.fetch_locked_groupware_resources(
                 access_token.account_id(),
                 account_id,
                 SyncCollection::Calendar,
             )
-            .await?;
+            .await?
+        } else {
+            self.fetch_groupware_resources(
+                access_token.account_id(),
+                account_id,
+                SyncCollection::Calendar,
+            )
+            .await?
+        };
         let account_info = self
             .account_info(account_id)
             .await
@@ -1062,9 +1120,16 @@ impl CalendarEventSet for Server {
                     self,
                     access_token,
                     &account_info,
+<<<<<<< HEAD
                     new_content.data.event_range_end(),
                     // A key account leaves this handler at its head (release 6 spec 5.4): the owner here is plain and upstream's Send applies.
                     false,
+=======
+                    new_content
+                        .data
+                        .event_range_end()
+                        .max(calendar_event.inner.event_range_end()),
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
                 )
             } else {
                 ItipSendStatus::NotRequested
@@ -1590,6 +1655,7 @@ impl CalendarEventSet for Server {
                     &mut AlarmTasks::None,
                     itip_status.is_send(),
                     &cleanup,
+                    Disposal::Archive,
                     &mut batch,
                 )
                 .await
@@ -2424,6 +2490,7 @@ fn update_calendar_event<'x>(
         return Err(SetError::invalid_properties()
             .with_description("Failed to convert calendar event to JSCalendar."));
     };
+    validate_time_zones(entries)?;
 
     if has_recurrence_changes
         && entries
@@ -3391,29 +3458,4 @@ fn patch_parent_ids(
             .with_property(JSCalendarProperty::CalendarIds)
             .with_description("Invalid patch operation for calendarIds.")),
     }
-}
-
-fn generate_uid() -> String {
-    let mut bytes = rand::random::<[u8; 16]>();
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0],
-        bytes[1],
-        bytes[2],
-        bytes[3],
-        bytes[4],
-        bytes[5],
-        bytes[6],
-        bytes[7],
-        bytes[8],
-        bytes[9],
-        bytes[10],
-        bytes[11],
-        bytes[12],
-        bytes[13],
-        bytes[14],
-        bytes[15],
-    )
 }

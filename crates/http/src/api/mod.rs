@@ -47,6 +47,8 @@ use registry::schema::enums::Permission;
 use std::time::Duration;
 use utils::url_params::UrlParams;
 
+const MAX_ANONYMOUS_BODY_SIZE: usize = 64 * 1024;
+
 pub trait ManagementApi: Sync + Send {
     fn handle_api_request(
         &self,
@@ -69,6 +71,7 @@ impl ManagementApi for Server {
         session: &HttpSessionData,
     ) -> trc::Result<HttpResponse> {
         let is_post = req.method() == Method::POST;
+<<<<<<< HEAD
         // Zero-access and login request bodies carry passwords, tokens and
         // recovery keys; no account is known before they are parsed.
         let untraced = matches!(req.uri().path().split('/').nth(2), Some("vault" | "auth"));
@@ -79,12 +82,15 @@ impl ManagementApi for Server {
         } else {
             fetch_body(req, 1024 * 1024, session.session_id).await
         };
+=======
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
         let path = req.uri().path().split('/').skip(2).collect::<Vec<_>>();
 
         match path.first().copied().unwrap_or_default() {
             "auth" if is_post => {
                 self.is_http_anonymous_request_allowed(session.remote_ip)
                     .await?;
+<<<<<<< HEAD
                 self.handle_login_request(
                     session,
                     request_origin(req, session),
@@ -92,6 +98,13 @@ impl ManagementApi for Server {
                 )
                 .await
                 .map(HttpResponse::with_untraced_body)
+=======
+                let body = fetch_body(req, MAX_ANONYMOUS_BODY_SIZE, session.session_id)
+                    .await
+                    .ok_or_else(|| trc::LimitEvent::SizeRequest.into_err())?;
+                self.handle_login_request(session, request_origin(req, session), body)
+                    .await
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
             }
             "auth" if path.get(1).copied() == Some("client") => {
                 self.is_http_anonymous_request_allowed(session.remote_ip)
@@ -111,10 +124,10 @@ impl ManagementApi for Server {
                 self.is_http_anonymous_request_allowed(session.remote_ip)
                     .await?;
 
-                let request = serde_json::from_slice::<RsvpRequest>(
-                    &body.ok_or_else(|| trc::LimitEvent::SizeRequest.into_err())?,
-                )
-                .map_err(|err| {
+                let body = fetch_body(req, MAX_ANONYMOUS_BODY_SIZE, session.session_id)
+                    .await
+                    .ok_or_else(|| trc::LimitEvent::SizeRequest.into_err())?;
+                let request = serde_json::from_slice::<RsvpRequest>(&body).map_err(|err| {
                     trc::EventType::Resource(trc::ResourceEvent::BadParameters).from_json_error(err)
                 })?;
 
@@ -407,7 +420,7 @@ impl ToManageHttpResponse for &trc::Error {
                 | trc::AuthEvent::Error
                 | trc::AuthEvent::TokenExpired
                 | trc::AuthEvent::CredentialExpired,
-            ) => HttpResponse::unauthorized(challenge, &resource_metadata()),
+            ) => HttpResponse::unauthorized(challenge, resource_metadata),
             _ => self.to_request_error().into_http_response(),
         }
     }
@@ -429,25 +442,41 @@ pub(crate) const BASIC_CHALLENGE: &str = "Basic realm=\"Stalwart Server\"";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthChallenge {
+    Basic,
     Bearer,
     BearerAndBasic,
 }
 
+#[cfg(feature = "exchange")]
+impl AuthChallenge {
+    pub fn exchange(authorization: Option<(&str, &str)>) -> Self {
+        if authorization.is_some_and(|(mechanism, _)| mechanism.eq_ignore_ascii_case("bearer")) {
+            AuthChallenge::BearerAndBasic
+        } else {
+            AuthChallenge::Basic
+        }
+    }
+}
+
 pub trait UnauthorizedResponse {
-    fn unauthorized(challenge: AuthChallenge, resource_metadata: &str) -> Self;
+    fn unauthorized(challenge: AuthChallenge, resource_metadata: impl FnOnce() -> String) -> Self;
 }
 
 impl UnauthorizedResponse for HttpResponse {
-    fn unauthorized(challenge: AuthChallenge, resource_metadata: &str) -> Self {
-        let response = HttpResponse::new(StatusCode::UNAUTHORIZED).with_header(
-            header::WWW_AUTHENTICATE,
-            format!("Bearer realm=\"Stalwart Server\", resource_metadata=\"{resource_metadata}\""),
-        );
-
-        if challenge == AuthChallenge::BearerAndBasic {
-            response.with_header(header::WWW_AUTHENTICATE, BASIC_CHALLENGE)
-        } else {
-            response
+    fn unauthorized(challenge: AuthChallenge, resource_metadata: impl FnOnce() -> String) -> Self {
+        let response = HttpResponse::new(StatusCode::UNAUTHORIZED);
+        let bearer = || {
+            format!(
+                "Bearer realm=\"Stalwart Server\", resource_metadata=\"{}\"",
+                resource_metadata()
+            )
+        };
+        match challenge {
+            AuthChallenge::Basic => response.with_header(header::WWW_AUTHENTICATE, BASIC_CHALLENGE),
+            AuthChallenge::Bearer => response.with_header(header::WWW_AUTHENTICATE, bearer()),
+            AuthChallenge::BearerAndBasic => response
+                .with_header(header::WWW_AUTHENTICATE, bearer())
+                .with_header(header::WWW_AUTHENTICATE, BASIC_CHALLENGE),
         }
         .with_content_type("application/problem+json")
         .with_text_body(serde_json::to_string(&RequestError::unauthorized()).unwrap_or_default())

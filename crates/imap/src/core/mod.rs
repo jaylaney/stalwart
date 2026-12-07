@@ -11,6 +11,7 @@ use common::{
     config::mailstore::email::DefaultFolder,
     network::{ServerInstance, SessionStream, limiter::InFlight},
 };
+use compress::{DeflateWriter, InflateReader};
 use email::cache::MessageCacheFetch;
 use imap_proto::{
     Command,
@@ -30,6 +31,7 @@ use trc::AddContext;
 use types::{keyword::Keyword, special_use::SpecialUse};
 
 pub mod client;
+pub mod compress;
 pub mod mailbox;
 pub mod rights;
 pub mod session;
@@ -50,6 +52,9 @@ impl ImapSessionManager {
 }
 
 pub const MAX_CONCURRENT_OPS: u32 = 5;
+const SESSION_REVOKED_BYE: &[u8] = b"* BYE Account access changed, please log in again.\r\n";
+
+pub type SessionWriter<T> = Arc<tokio::sync::Mutex<DeflateWriter<WriteHalf<T>>>>;
 
 pub struct Session<T: SessionStream> {
     pub server: Server,
@@ -65,8 +70,8 @@ pub struct Session<T: SessionStream> {
     pub is_objectid: bool,
     pub is_uidonly: bool,
     pub client: ClientId,
-    pub stream_rx: ReadHalf<T>,
-    pub stream_tx: Arc<tokio::sync::Mutex<WriteHalf<T>>>,
+    pub stream_rx: InflateReader<ReadHalf<T>>,
+    pub stream_tx: SessionWriter<T>,
     pub in_flight: InFlight,
     pub remote_addr: IpAddr,
     pub session_id: u64,
@@ -78,7 +83,7 @@ pub struct SessionData<T: SessionStream> {
     pub server: Server,
     pub session_id: u64,
     pub mailboxes: parking_lot::Mutex<Vec<AccountView>>,
-    pub stream_tx: Arc<tokio::sync::Mutex<WriteHalf<T>>>,
+    pub stream_tx: SessionWriter<T>,
     pub state: AtomicU32,
     pub remote_addr: IpAddr,
     pub in_flight: Option<InFlight>,
@@ -253,7 +258,7 @@ pub enum State<T: SessionStream> {
 impl<T: SessionStream> State<T> {
     pub fn try_replace_stream_tx<U: SessionStream>(
         self,
-        new_stream: Arc<tokio::sync::Mutex<WriteHalf<U>>>,
+        new_stream: SessionWriter<U>,
     ) -> Option<State<U>> {
         match self {
             State::NotAuthenticated { auth_failures, .. } => State::NotAuthenticated {
@@ -289,9 +294,11 @@ impl<T: SessionStream> Session<T> {
 
 impl<T: SessionStream> SessionData<T> {
     pub async fn refresh_access_token(&self) -> trc::Result<AccessToken> {
-        self.server
+        match self
+            .server
             .renew_access_token(&self.access_token, self.remote_addr)
             .await
+<<<<<<< HEAD
             .caused_by(trc::location!())
             // Mail spec 3.3, ruling 11: the renewed token carries the
             // session's keys (R35's marker is carried by `renew_access_token`).
@@ -304,11 +311,49 @@ impl<T: SessionStream> SessionData<T> {
     /// Mail spec 3.3: whether this session holds its account's keys.
     pub fn za_key_session(&self) -> bool {
         self.access_token.za_keys_for(self.account_id).is_some()
+=======
+        {
+            Ok(access_token) => Ok(access_token),
+            Err(err)
+                if matches!(
+                    err.as_ref(),
+                    trc::EventType::Auth(_) | trc::EventType::Security(_)
+                ) =>
+            {
+                Err(trc::ImapEvent::Error
+                    .into_err()
+                    .details("Account access changed.")
+                    .caused_by(err))
+            }
+            Err(err) => Err(err.caused_by(trc::location!())),
+        }
+    }
+
+    pub async fn assert_session_access(
+        &self,
+        access_token: &AccessToken,
+    ) -> trc::Result<Option<AccessToken>> {
+        if self.server.is_access_token_current(access_token) {
+            return Ok(None);
+        }
+        let result = Box::pin(
+            self.server
+                .assert_session_access(access_token, self.remote_addr),
+        )
+        .await;
+        if result
+            .as_ref()
+            .is_err_and(|err| matches!(err.as_ref(), trc::EventType::Security(_)))
+        {
+            self.write_bytes(SESSION_REVOKED_BYE).await.ok();
+        }
+        result
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
     }
 
     pub fn replace_stream_tx<U: SessionStream>(
         self,
-        new_stream: Arc<tokio::sync::Mutex<WriteHalf<U>>>,
+        new_stream: SessionWriter<U>,
     ) -> SessionData<U> {
         SessionData {
             account_id: self.account_id,

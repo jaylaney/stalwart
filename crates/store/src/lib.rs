@@ -7,6 +7,7 @@
 #![warn(clippy::large_futures)]
 
 pub mod backend;
+pub mod backup;
 pub mod build;
 pub mod dispatch;
 pub mod query;
@@ -413,6 +414,8 @@ pub enum BlobStore {
     // SPDX-License-Identifier: LicenseRef-SEL
     #[cfg(feature = "enterprise")]
     Sharded(Arc<backend::composite::sharded_blob::ShardedBlob>),
+    #[cfg(feature = "enterprise")]
+    Mirrored(Arc<backend::composite::mirrored_blob::MirroredBlob>),
     // SPDX-SnippetEnd
 }
 

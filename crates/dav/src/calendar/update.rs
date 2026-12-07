@@ -4,14 +4,17 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
+<<<<<<< HEAD
 use super::{
     CalendarComponentSupport, CalendarEventView, assert_event_privacy_access,
     assert_event_privacy_allowed, assert_is_unique_uid, serves_ical, user_data_error, za_roles,
     za_write_contexts,
 };
+=======
+use super::CalendarEventView;
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 use crate::{
     DavError, DavErrorCondition, DavMethod,
-    calendar::ItipPrecondition,
     common::{
         create::{
             CreateLockHandler, created_concurrently, keyed_event_path_exists,
@@ -22,26 +25,16 @@ use crate::{
     },
     file::DavFileResource,
 };
-use calcard::{
-    Entry, Parser,
-    common::timezone::Tz,
-    icalendar::{ICalendar, ICalendarComponentType},
-};
-use common::{ArchivedDavName, DavName, Server, auth::AccessToken};
-use compact_str::ToCompactString;
+use calcard::{Entry, Parser};
+use common::{Server, auth::AccessToken};
 use dav_proto::{
     RequestHeaders, Return,
     schema::{property::Rfc1123DateTime, response::CalCondition},
 };
-// SPDX-SnippetBegin
-// SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
-// SPDX-License-Identifier: LicenseRef-SEL
-#[cfg(feature = "enterprise")]
-use groupware::SizeWriter;
-// SPDX-SnippetEnd
 use groupware::{
     cache::GroupwareCache,
     calendar::{
+<<<<<<< HEAD
         CalendarEvent, CalendarEventContent, CalendarEventData, SupportedComponent,
         alerts::{DefaultAlerts, DefaultAlertsResolver, DefaultAlertsView, ICalendarDefaultAlerts},
         identity::ParticipantIdentityAddresses,
@@ -69,19 +62,17 @@ use groupware::{
         event_update::itip_update,
         itip::itip_set_unreachable_status,
         recipient::RecipientPolicy,
+=======
+        alerts::DefaultAlertsResolver,
+        attendee_view::AttendeeViewResolver,
+        write::{EventCreate, EventWrite, EventWriter, ItipMode},
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
     },
 };
 use http_proto::HttpResponse;
 use hyper::StatusCode;
-use registry::schema::enums::StorageQuota;
-use store::write::{BatchBuilder, now};
 use trc::AddContext;
-use types::{
-    acl::Acl,
-    collection::{Collection, SyncCollection},
-    field::CalendarEventField,
-};
-use utils::map::bitmap::Bitmap;
+use types::collection::{Collection, SyncCollection};
 
 pub(crate) trait CalendarUpdateRequestHandler: Sync + Send {
     fn handle_calendar_update_request(
@@ -138,7 +129,7 @@ impl CalendarUpdateRequestHandler for Server {
             )
         })?;
 
-        let mut ical = match Parser::new(ical_raw).entry() {
+        let ical = match Parser::new(ical_raw).entry() {
             Entry::ICalendar(ical) => ical,
             _ => {
                 return Err(DavError::Condition(
@@ -165,17 +156,24 @@ impl CalendarUpdateRequestHandler for Server {
                 )),
             ));
         }
-        let personal_id = access_token.personal_id(account_id, Collection::Calendar);
-
         let account_info = self
             .account_info(account_id)
             .await
             .caused_by(trc::location!())?;
+<<<<<<< HEAD
         // Release 4: a key account's write keeps its writer, owner and sender
         // roles apart (delegated scheduling carries SENT-BY).
         let za_roles = match &za_keys {
             Some(_) => Some(za_roles(self, access_token, account_id).await?),
             None => None,
+=======
+        let writer = EventWriter {
+            server: self,
+            access_token,
+            account_id,
+            resources: &resources,
+            account_info: &account_info,
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
         };
 
         if let Some(resource) = resources.by_path(resource_name) {
@@ -183,28 +181,12 @@ impl CalendarUpdateRequestHandler for Server {
                 return Err(DavError::Code(StatusCode::METHOD_NOT_ALLOWED));
             }
 
-            // Validate ACL
-            let parent_id = resource.parent_id().unwrap();
-            let document_id = resource.document_id();
-            let is_owner = access_token.is_member(account_id);
-            if !is_owner
-                && !resources.has_access_to_container(
-                    access_token,
-                    parent_id,
-                    Bitmap::from_iter([
-                        Acl::ModifyItems,
-                        Acl::ModifyItemsOwn,
-                        Acl::ModifyPrivateProperties,
-                        Acl::ModifyRSVP,
-                    ]),
-                )
-            {
-                return Err(DavError::Code(StatusCode::FORBIDDEN));
-            }
-            let viewer = EventViewer::new(is_owner);
-            assert_event_privacy_access(resource.resource.event_flags(), viewer)?;
-            assert_event_privacy_allowed(&ical, viewer)?;
+            let stored = writer
+                .prepare_update(resource.parent_id().unwrap(), resource.document_id(), &ical)
+                .await?;
+            let event = stored.event().caused_by(trc::location!())?;
 
+<<<<<<< HEAD
             // Update
             let (event_, content_) = self
                 .archive_and_field(
@@ -253,6 +235,8 @@ impl CalendarUpdateRequestHandler for Server {
             };
 
             // Validate headers
+=======
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
             match self
                 .validate_headers(
                     access_token,
@@ -260,7 +244,7 @@ impl CalendarUpdateRequestHandler for Server {
                     vec![ResourceState {
                         account_id,
                         collection: Collection::CalendarEvent,
-                        document_id: Some(document_id),
+                        document_id: Some(stored.document_id()),
                         etag: format!("\"{}\"", event.inner.etag.to_native()).into(),
                         path: resource_name,
                         ..Default::default()
@@ -274,6 +258,7 @@ impl CalendarUpdateRequestHandler for Server {
                 Err(DavError::Code(StatusCode::PRECONDITION_FAILED))
                     if headers.ret == Return::Representation =>
                 {
+                    let content = stored.content().caused_by(trc::location!())?;
                     let body = match self
                         .calendar_event_view(
                             access_token,
@@ -281,6 +266,7 @@ impl CalendarUpdateRequestHandler for Server {
                             event.inner,
                             content.inner,
                             &mut DefaultAlertsResolver::default(),
+                            &mut AttendeeViewResolver::default(),
                         )
                         .await?
                     {
@@ -299,30 +285,16 @@ impl CalendarUpdateRequestHandler for Server {
                 Err(e) => return Err(e),
             }
 
-            if ical == content.inner.data.event {
-                // No changes, return existing event
-                return Ok(HttpResponse::new(StatusCode::NO_CONTENT));
-            }
-
-            // Validate iCal
-            let (uid, component) = validate_ical(&ical)?;
-            if event.inner.uid.as_str() != uid {
-                return Err(DavError::Condition(DavErrorCondition::new(
-                    StatusCode::FORBIDDEN,
-                    CalCondition::NoUidConflict(resources.format_resource(resource).into()),
-                )));
-            }
-            self.supported_components(account_id, parent_id)
+            match writer
+                .update(stored, ical, headers.if_schedule_tag, ItipMode::Send)
                 .await?
-                .assert_supports(component)?;
-
-            // Validate schedule tag
-            if headers.if_schedule_tag.is_some()
-                && event.inner.schedule_tag.as_ref().map(|t| t.to_native())
-                    != headers.if_schedule_tag
             {
-                return Err(DavError::Code(StatusCode::PRECONDITION_FAILED));
+                EventWrite::Unchanged => Ok(HttpResponse::new(StatusCode::NO_CONTENT)),
+                EventWrite::Written(written) => Ok(HttpResponse::new(StatusCode::NO_CONTENT)
+                    .with_etag_opt(written.serves_submitted.then_some(written.etag))
+                    .with_schedule_tag_opt(written.schedule_tag)),
             }
+<<<<<<< HEAD
 
             // Obtain previous alarm
             let now = now() as i64;
@@ -740,34 +712,15 @@ impl CalendarUpdateRequestHandler for Server {
             Ok(HttpResponse::new(StatusCode::NO_CONTENT)
                 .with_etag_opt(serves_submitted_ical.then_some(etag))
                 .with_schedule_tag_opt(schedule_tag))
+=======
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
         } else if let Some((Some(parent), name)) = resources.map_parent(resource_name) {
             if !parent.is_container() {
                 return Err(DavError::Code(StatusCode::METHOD_NOT_ALLOWED));
             }
 
-            // Validate ACL
-            let is_owner = access_token.is_member(account_id);
-            if !is_owner
-                && !resources.has_access_to_container(
-                    access_token,
-                    parent.document_id(),
-                    Acl::AddItems,
-                )
-                && !(EventAcl::for_calendar(&resources, access_token, parent.document_id())
-                    .may_manage_own_items()
-                    && self
-                        .account_identity_addresses(access_token.account_id())
-                        .await
-                        .caused_by(trc::location!())?
-                        .event_ownership(&ical)
-                        .may_write_own())
-            {
-                return Err(DavError::Code(StatusCode::FORBIDDEN));
-            }
-            assert_event_privacy_allowed(&ical, EventViewer::new(is_owner))?;
-            ical.validate_user_data().map_err(user_data_error)?;
+            let new = writer.prepare_create(parent.document_id(), &ical).await?;
 
-            // Validate headers
             self.validate_headers(
                 access_token,
                 headers,
@@ -783,6 +736,7 @@ impl CalendarUpdateRequestHandler for Server {
             )
             .await?;
 
+<<<<<<< HEAD
             // Validate ical object
             let (uid, component) = validate_ical(&ical)?;
             let calendar_id = parent.document_id();
@@ -1094,6 +1048,8 @@ impl CalendarUpdateRequestHandler for Server {
                     .queue(&mut batch)
                     .caused_by(trc::location!())?;
             }
+=======
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
             let lock = self
                 .lock_create(
                     access_token,
@@ -1103,18 +1059,29 @@ impl CalendarUpdateRequestHandler for Server {
                     headers,
                 )
                 .await?;
-            self.commit_create(lock, batch)
-                .await
-                .caused_by(trc::location!())?;
+            let written = writer
+                .create(
+                    new,
+                    EventCreate {
+                        name: name.to_string(),
+                        ical,
+                        size: Some(bytes.len()),
+                        itip: ItipMode::Send,
+                    },
+                )
+                .await;
+            self.release_create_lock(&lock).await;
+            let written = written?;
 
             Ok(HttpResponse::new(StatusCode::CREATED)
-                .with_etag_opt(serves_submitted_ical.then_some(etag))
-                .with_schedule_tag_opt(schedule_tag))
+                .with_etag_opt(written.serves_submitted.then_some(written.etag))
+                .with_schedule_tag_opt(written.schedule_tag))
         } else {
             Err(DavError::Code(StatusCode::CONFLICT))?
         }
     }
 }
+<<<<<<< HEAD
 
 fn validate_ical(ical: &ICalendar) -> crate::Result<(&str, SupportedComponent)> {
     let mut uid = None;
@@ -1194,3 +1161,5 @@ mod tests {
         assert!(matches!(za_second_run(Ok(None)), Ok(None)));
     }
 }
+=======
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e

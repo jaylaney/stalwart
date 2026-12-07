@@ -20,9 +20,12 @@ use crate::{
     file::DavFileResource,
 };
 use common::{
-    DavName, GroupwareResources, Server,
+    ArchivedDavName, DavName, GroupwareResources, Server,
     auth::AccessToken,
-    storage::{batch::MAX_BATCH_DOCUMENTS, index::PresenceFlags, metadata::StoredEntry},
+    storage::{
+        batch::MAX_BATCH_DOCUMENTS, create_lock::CreateLock, index::PresenceFlags,
+        metadata::StoredEntry,
+    },
 };
 use dav_proto::{Depth, RequestHeaders};
 use groupware::calendar::{
@@ -35,12 +38,13 @@ use groupware::calendar::{
     sharing::resolve::{ZaCalendarContext, calendars_changed, za_calendar_context},
 };
 use groupware::{
-    DestroyArchive,
+    DestroyArchive, Disposal,
     cache::GroupwareCache,
     calendar::{
-        CALENDAR_SUBSCRIBED, Calendar, CalendarEvent, CalendarEventContent, CalendarPreferences,
-        EVENT_HAS_ALARMS, Timezone,
+        ArchivedCalendarEvent, CALENDAR_SUBSCRIBED, Calendar, CalendarEvent, CalendarEventContent,
+        CalendarPreferences, EVENT_HAS_ALARMS, Timezone,
         alerts::{CalendarSettings, DefaultAlertsResolver},
+        attendee_view::{AttendeeViewResolver, AttendeeViewTarget},
         identity::{CalendarAddresses, ParticipantIdentityAddresses},
         privacy::{EventPrivacy, EventViewer},
         rights::{EventAcl, StoredEventOwnership},
@@ -104,6 +108,7 @@ impl CalendarCopyMoveRequestHandler for Server {
         let from_resource = from_resources
             .by_path(from_resource_name)
             .ok_or(DavError::Code(StatusCode::NOT_FOUND))?;
+<<<<<<< HEAD
         #[cfg(not(any(feature = "dev_mode", feature = "test_mode")))]
         if is_move
             && from_resource.is_container()
@@ -119,6 +124,8 @@ impl CalendarCopyMoveRequestHandler for Server {
                 dav_proto::schema::response::CalCondition::DefaultCalendarNeeded,
             )));
         }
+=======
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 
         // Validate ACL
         let is_from_owner = access_token.is_member(from_account_id);
@@ -654,17 +661,61 @@ async fn copy_event(
     let event = event_
         .to_unarchived::<CalendarEvent>()
         .caused_by(trc::location!())?;
+    let uid = Some(event.inner.uid.as_str()).filter(|uid| !uid.is_empty());
+    let locks = server
+        .acquire_create_locks(
+            uid.map(|uid| CreateLock::uid(to_account_id, Collection::CalendarEvent, uid))
+                .into_iter()
+                .collect(),
+        )
+        .await?;
+    let result = copy_event_locked(
+        server,
+        access_token,
+        to_resources,
+        event,
+        uid,
+        from_account_id,
+        from_document_id,
+        to_account_id,
+        to_document_id,
+        to_calendar_id,
+        new_name,
+    )
+    .await;
+    server.release_create_locks(locks).await;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn copy_event_locked(
+    server: &Server,
+    access_token: &AccessToken,
+    to_resources: &GroupwareResources,
+    event: Archive<&ArchivedCalendarEvent>,
+    uid: Option<&str>,
+    from_account_id: u32,
+    from_document_id: u32,
+    to_account_id: u32,
+    to_document_id: Option<u32>,
+    to_calendar_id: u32,
+    new_name: &str,
+) -> crate::Result<HttpResponse> {
     let mut batch = BatchBuilder::new();
     crate::common::za::za_ordinary_fence(server, &mut batch, to_account_id, None);
 
     // Validate UID
-    assert_is_unique_uid(
-        to_resources,
-        access_token,
-        to_account_id,
-        to_calendar_id,
-        Some(event.inner.uid.as_str()).filter(|uid| !uid.is_empty()),
-    )?;
+    if uid.is_some() {
+        let current = server
+            .fetch_locked_groupware_resources(
+                access_token.account_id(),
+                to_account_id,
+                SyncCollection::Calendar,
+            )
+            .await
+            .caused_by(trc::location!())?;
+        assert_is_unique_uid(&current, access_token, to_account_id, to_calendar_id, uid)?;
+    }
     let checked_content = server
         .assert_stored_event_supported(
             from_account_id,
@@ -751,6 +802,20 @@ async fn copy_event(
         new_content
             .preferences
             .retain(|preferences| preferences.account_id == access_token.account_id());
+        AttendeeViewResolver::default()
+            .apply(
+                server,
+                access_token,
+                AttendeeViewTarget {
+                    resources: None,
+                    account_id: from_account_id,
+                    flags: event_flags,
+                    calendar_ids: event.inner.names.iter().map(ArchivedDavName::parent_id),
+                },
+                &mut new_content.data.event,
+            )
+            .await
+            .caused_by(trc::location!())?;
         let next_email_alarms = server
             .next_event_alarms(
                 to_account_id,
@@ -947,17 +1012,65 @@ async fn move_event(
     }
 
     // Validate UID
-    if from_account_id != to_account_id
-        || from_calendar_id != to_calendar_id
-        || to_document_id.is_none()
-    {
-        assert_is_unique_uid(
-            to_resources,
-            access_token,
-            to_account_id,
-            to_calendar_id,
-            Some(event.inner.uid.as_str()).filter(|uid| !uid.is_empty()),
-        )?;
+    let uid = Some(event.inner.uid.as_str()).filter(|uid| {
+        !uid.is_empty()
+            && (from_account_id != to_account_id
+                || from_calendar_id != to_calendar_id
+                || to_document_id.is_none())
+    });
+    let locks = server
+        .acquire_create_locks(
+            uid.map(|uid| CreateLock::uid(to_account_id, Collection::CalendarEvent, uid))
+                .into_iter()
+                .collect(),
+        )
+        .await?;
+    let result = move_event_locked(
+        server,
+        access_token,
+        to_resources,
+        event,
+        uid,
+        from_account_id,
+        from_document_id,
+        from_calendar_id,
+        from_resource_path,
+        to_account_id,
+        to_document_id,
+        to_calendar_id,
+        new_name,
+    )
+    .await;
+    server.release_create_locks(locks).await;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn move_event_locked(
+    server: &Server,
+    access_token: &AccessToken,
+    to_resources: &GroupwareResources,
+    event: Archive<&ArchivedCalendarEvent>,
+    uid: Option<&str>,
+    from_account_id: u32,
+    from_document_id: u32,
+    from_calendar_id: u32,
+    from_resource_path: String,
+    to_account_id: u32,
+    to_document_id: Option<u32>,
+    to_calendar_id: u32,
+    new_name: &str,
+) -> crate::Result<HttpResponse> {
+    if uid.is_some() {
+        let current = server
+            .fetch_locked_groupware_resources(
+                access_token.account_id(),
+                to_account_id,
+                SyncCollection::Calendar,
+            )
+            .await
+            .caused_by(trc::location!())?;
+        assert_is_unique_uid(&current, access_token, to_account_id, to_calendar_id, uid)?;
     }
     let checked_content = if from_account_id != to_account_id || from_calendar_id != to_calendar_id
     {
@@ -1136,6 +1249,7 @@ async fn move_event(
                 &mut AlarmTasks::None,
                 from_resource_path.into(),
                 &source_cleanup,
+                Disposal::Discard,
                 &mut batch,
             )
             .await
@@ -1333,6 +1447,7 @@ async fn copy_container(
     new_name: &str,
     remove_source: bool,
 ) -> crate::Result<HttpResponse> {
+<<<<<<< HEAD
     if let Some(keys) = super::za_writer_keys(server, access_token, from_account_id).await? {
         return za_copy_container(
             server,
@@ -1352,6 +1467,17 @@ async fn copy_container(
         )
         .await;
     }
+=======
+    #[cfg(not(any(feature = "dev_mode", stalwart_tests)))]
+    if remove_source && server.default_calendar_id(from_account_id).await? == Some(from_document_id)
+    {
+        return Err(DavError::Condition(crate::DavErrorCondition::new(
+            StatusCode::FORBIDDEN,
+            dav_proto::schema::response::CalCondition::DefaultCalendarNeeded,
+        )));
+    }
+
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
     // Fetch calendar
     let calendar_ = server
         .store()
@@ -1705,6 +1831,7 @@ async fn copy_container(
                                 &mut tasks,
                                 None,
                                 &source_cleanup,
+                                Disposal::Discard,
                                 &mut batch,
                             )
                             .await

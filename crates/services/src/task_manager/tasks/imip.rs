@@ -25,7 +25,7 @@ use groupware::{
 };
 use mail_builder::{
     MessageBuilder,
-    headers::{HeaderType, content_type::ContentType},
+    headers::{HeaderType, address::Address, content_type::ContentType},
     mime::{BodyPart, MimePart},
 };
 use mail_parser::decoders::html::html_to_text;
@@ -81,6 +81,13 @@ async fn send_imip(
     // Obtain iMIP payload
     let account_id = imip.account_id.document_id();
     let document_id = imip.document_id.document_id();
+    let Some(account) = server
+        .try_account(account_id)
+        .await
+        .caused_by(trc::location!())?
+    else {
+        return Ok(Outcome::Obsolete("Account no longer exists"));
+    };
 
     let sender_domain = imip
         .messages
@@ -89,11 +96,46 @@ async fn send_imip(
         .and_then(|msg| msg.from.rsplit('@').next())
         .unwrap_or("localhost");
 
+<<<<<<< HEAD
     // Zero-access fork (iMIP spec 3.1 item 1): the setup, the per-message
     // step and the per-recipient submission are the functions below, called
     // here with upstream's arguments; this body keeps the loop, the events
     // and the outcome.
     let context = imip_context(server, account_id, document_id, sender_domain).await?;
+=======
+    // Obtain logo image
+    let logo = match server.logo_resource(sender_domain).await {
+        Ok(logo) => logo,
+        Err(err) => {
+            trc::error!(
+                err.caused_by(trc::location!())
+                    .details("Failed to fetch logo image")
+            );
+            None
+        }
+    };
+    let logo_cid = format!("logo.{}@{sender_domain}", now());
+    let logo = if let Some(logo) = &logo {
+        MimePart::new(
+            ContentType::new(logo.content_type.as_ref()),
+            BodyPart::Binary(logo.contents[..].into()),
+        )
+    } else {
+        MimePart::new(
+            ContentType::new("image/png"),
+            BodyPart::Binary(DEFAULT_LOGO_BASE64.as_bytes().into()),
+        )
+        .transfer_encoding("base64")
+    }
+    .inline()
+    .cid(&logo_cid);
+
+    let account_info = server
+        .build_account_info(account)
+        .await
+        .caused_by(trc::location!())?;
+    let formatter = TextFormatter::new(account_info.locale().as_str())?;
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
     let mut pending = List::default();
     let mut errors = String::new();
 
@@ -106,6 +148,56 @@ async fn send_imip(
         };
         let mut retry_to = Vec::new();
 
+<<<<<<< HEAD
+=======
+        let organizer_info = match server
+            .account_id_from_email(itip_message.from.as_str(), true)
+            .await
+        {
+            Ok(Some(sender_id)) if sender_id != account_id => {
+                match server.account_info(sender_id).await {
+                    Ok(info) => Some(info),
+                    Err(err) => {
+                        trc::error!(
+                            err.account_id(account_id)
+                                .document_id(document_id)
+                                .caused_by(trc::location!())
+                                .details("Failed to load organizer account for iMIP sender")
+                        );
+                        None
+                    }
+                }
+            }
+            Ok(_) => None,
+            Err(err) => {
+                trc::error!(
+                    err.account_id(account_id)
+                        .document_id(document_id)
+                        .caused_by(trc::location!())
+                        .details("Failed to resolve organizer account for iMIP sender")
+                );
+                None
+            }
+        };
+        let sender_info = organizer_info.as_ref().unwrap_or(&account_info);
+        let from = itip_message.from.as_str();
+        let from_name = itip_message.from_name.as_deref().or_else(|| {
+            sender_info
+                .addresses()
+                .first()
+                .filter(|primary| primary.eq_ignore_ascii_case(from))
+                .map(|_| sender_info.description().unwrap_or(sender_info.name()))
+        });
+        let mut template = ItipTemplate::new(
+            server,
+            &formatter,
+            itip_message.from.as_str(),
+            &summary,
+            &logo_cid,
+        );
+        let mut shared_body = None;
+
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
         for recipient in itip_message.to.iter() {
             let result = composer
                 .submit(
@@ -121,8 +213,120 @@ async fn send_imip(
                 )
                 .await?;
 
+<<<<<<< HEAD
             match result {
                 Ok(queue_id) => {
+=======
+            // Build message
+            let message = MessageBuilder::new()
+                .from(Address::new_address(from_name, from))
+                .to(recipient.as_str())
+                .header("Auto-Submitted", HeaderType::Text("auto-generated".into()))
+                .header(
+                    "Reply-To",
+                    HeaderType::Text(itip_message.from.as_str().into()),
+                )
+                .message_id(server.core.network.message_id())
+                .subject(template.subject.as_str())
+                .body(MimePart::new(
+                    ContentType::new("multipart/mixed"),
+                    BodyPart::Multipart(vec![
+                        MimePart::new(
+                            ContentType::new("multipart/related"),
+                            BodyPart::Multipart(vec![
+                                MimePart::new(
+                                    ContentType::new("multipart/alternative"),
+                                    BodyPart::Multipart(vec![
+                                        MimePart::new(
+                                            ContentType::new("text/plain"),
+                                            BodyPart::Text(body.text.as_str().into()),
+                                        ),
+                                        MimePart::new(
+                                            ContentType::new("text/html"),
+                                            BodyPart::Text(body.html.as_str().into()),
+                                        ),
+                                        MimePart::new(
+                                            ContentType::new("text/calendar")
+                                                .attribute("method", summary.method())
+                                                .attribute("charset", "utf-8"),
+                                            BodyPart::Text(
+                                                itip_message.i_calendar_data.as_str().into(),
+                                            ),
+                                        ),
+                                    ]),
+                                ),
+                                logo.clone(),
+                            ]),
+                        ),
+                        MimePart::new(
+                            ContentType::new("application/ics").attribute("name", "event.ics"),
+                            BodyPart::Text(itip_message.i_calendar_data.as_str().into()),
+                        )
+                        .attachment("event.ics"),
+                    ]),
+                ))
+                .write_to_vec()
+                .unwrap_or_default();
+
+            // Send message
+            let server_ = server.clone();
+            let server_instance = server_instance.clone();
+            let sender_info = sender_info.clone();
+            let from = itip_message.from.to_string();
+            let to = recipient.to_string();
+            let result = tokio::spawn(async move {
+                let mut session = Session::<NullIo>::local(
+                    server_,
+                    server_instance,
+                    SessionData::local(sender_info, None, vec![], vec![], 0),
+                );
+
+                // MAIL FROM
+                let _ = session
+                    .handle_mail_from(MailFrom {
+                        address: from.as_str().into(),
+                        ..Default::default()
+                    })
+                    .await;
+                if let Some(error) = session.has_failed() {
+                    let rejection = SmtpRejection::new("MAIL-FROM", &error);
+                    trc::event!(
+                        Calendar(trc::CalendarEvent::ItipMessageError),
+                        AccountId = account_id,
+                        DocumentId = document_id,
+                        From = from,
+                        To = to,
+                        Reason = rejection.reason.clone(),
+                    );
+                    return Err(rejection);
+                }
+
+                // RCPT TO
+                session.params.rcpt_errors_wait = Duration::from_secs(0);
+                let _ = session
+                    .handle_rcpt_to(RcptTo {
+                        address: to.as_str().into(),
+                        ..Default::default()
+                    })
+                    .await;
+                if let Some(error) = session.has_failed() {
+                    let rejection = SmtpRejection::new("RCPT-TO", &error);
+                    trc::event!(
+                        Calendar(trc::CalendarEvent::ItipMessageError),
+                        AccountId = account_id,
+                        DocumentId = document_id,
+                        From = from,
+                        To = to,
+                        Reason = rejection.reason.clone(),
+                    );
+                    return Err(rejection);
+                }
+
+                // DATA
+                session.data.message = message;
+                let response = session.queue_message(MessageOrigin::Internal).await;
+                if let smtp::core::State::Accepted(queue_id) = session.state {
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
                     trc::event!(
                         Calendar(trc::CalendarEvent::ItipMessageSent),
                         From = itip_message.from.to_string(),
@@ -171,6 +375,7 @@ async fn send_imip(
         if !retry_to.is_empty() {
             pending.push(TaskCalendarItipContents {
                 from: itip_message.from.clone(),
+                from_name: itip_message.from_name.clone(),
                 to: Map::new(retry_to),
                 is_from_organizer: itip_message.is_from_organizer,
                 i_calendar_data: itip_message.i_calendar_data.clone(),

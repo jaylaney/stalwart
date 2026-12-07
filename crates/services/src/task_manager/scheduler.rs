@@ -32,7 +32,7 @@ use store::write::now;
 // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
 // SPDX-License-Identifier: LicenseRef-SEL
 #[cfg(feature = "enterprise")]
-use store::write::SearchIndex;
+use store::{BlobStore, write::SearchIndex};
 // SPDX-SnippetEnd
 use trc::{ClusterEvent, Collector, MetricType, TaskManagerEvent, TelemetryEvent};
 
@@ -47,6 +47,7 @@ enum Event {
     PurgeAccount,
     PurgeDataStore,
     PurgeBlobStore,
+    Backup,
     OtelMetrics,
     CalculateMetrics,
     TrainSpamClassifier,
@@ -62,6 +63,8 @@ enum Event {
     AlertMetrics,
     #[cfg(feature = "enterprise")]
     RenewLicense,
+    #[cfg(feature = "enterprise")]
+    RepairBlobMirror,
     // SPDX-SnippetEnd
 }
 
@@ -105,6 +108,10 @@ pub fn spawn_task_scheduler(inner: Arc<Inner>) {
             queue.schedule(
                 Instant::now() + server.core.email.blob_purge_frequency.time_to_next(),
                 Event::PurgeBlobStore,
+            );
+            queue.schedule(
+                Instant::now() + server.core.email.backup_frequency.time_to_next(),
+                Event::Backup,
             );
 
             // Node ID lease renewal
@@ -189,6 +196,12 @@ pub fn spawn_task_scheduler(inner: Arc<Inner>) {
                 );
 
                 queue.schedule(Instant::now() + METRIC_ALERTS_INTERVAL, Event::AlertMetrics);
+                if let BlobStore::Mirrored(mirror) = server.blob_store() {
+                    queue.schedule(
+                        Instant::now() + mirror.repair_interval(),
+                        Event::RepairBlobMirror,
+                    );
+                }
             }
 
             // SPDX-SnippetEnd
@@ -273,10 +286,34 @@ pub fn spawn_task_scheduler(inner: Arc<Inner>) {
                             }));
                         }
                     }
+<<<<<<< HEAD
                     Event::ZaKeySweep => {
                         queue.schedule(Instant::now() + ZA_KEY_SWEEP_INTERVAL, Event::ZaKeySweep);
                         server.inner.cache.za_sweep_keys(Instant::now());
                         server.inner.cache.za_search.sweep_idle();
+=======
+                    Event::Backup => {
+                        queue.schedule(
+                            Instant::now() + server.core.email.backup_frequency.time_to_next(),
+                            Event::Backup,
+                        );
+
+                        if let Some(tasks) = tasks.as_mut()
+                            && server.core.email.backup_enabled
+                            && server.store().supports_backup()
+                        {
+                            trc::event!(
+                                TaskManager(TaskManagerEvent::TaskQueued),
+                                Type = TaskStoreMaintenanceType::Backup.as_str()
+                            );
+
+                            tasks.push(Task::StoreMaintenance(TaskStoreMaintenance {
+                                maintenance_type: TaskStoreMaintenanceType::Backup,
+                                status: TaskStatus::now(),
+                                shard_index: None,
+                            }));
+                        }
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
                     }
                     Event::RenewNodeIdLease => {
                         queue.schedule(
@@ -614,6 +651,29 @@ pub fn spawn_task_scheduler(inner: Arc<Inner>) {
                     }
 
                     #[cfg(feature = "enterprise")]
+                    Event::RepairBlobMirror => {
+                        if let BlobStore::Mirrored(mirror) = server.blob_store() {
+                            queue.schedule(
+                                Instant::now() + mirror.repair_interval(),
+                                Event::RepairBlobMirror,
+                            );
+
+                            if let Some(tasks) = tasks.as_mut() {
+                                trc::event!(
+                                    TaskManager(TaskManagerEvent::TaskQueued),
+                                    Type = TaskStoreMaintenanceType::RepairBlobMirror.as_str()
+                                );
+
+                                tasks.push(Task::StoreMaintenance(TaskStoreMaintenance {
+                                    maintenance_type: TaskStoreMaintenanceType::RepairBlobMirror,
+                                    status: TaskStatus::now(),
+                                    shard_index: None,
+                                }));
+                            }
+                        }
+                    }
+
+                    #[cfg(feature = "enterprise")]
                     Event::RenewLicense => {
                         use common::ipc::RegistryChange;
                         use registry::schema::prelude::ObjectType;
@@ -774,6 +834,7 @@ impl Event {
             Event::PurgeAccount => "purgeAccount",
             Event::PurgeDataStore => "purgeDataStore",
             Event::PurgeBlobStore => "purgeBlobStore",
+            Event::Backup => "backup",
             Event::OtelMetrics => "otelMetrics",
             Event::CalculateMetrics => "calculateMetrics",
             Event::TrainSpamClassifier => "trainSpamClassifier",
@@ -789,6 +850,8 @@ impl Event {
             Event::AlertMetrics => "alertMetrics",
             #[cfg(feature = "enterprise")]
             Event::RenewLicense => "renewLicense",
+            #[cfg(feature = "enterprise")]
+            Event::RepairBlobMirror => "repairBlobMirror",
             // SPDX-SnippetEnd
         }
     }

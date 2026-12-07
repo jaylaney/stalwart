@@ -1,9 +1,15 @@
 # Stalwart: zero-access email and calendars
 
+<<<<<<< HEAD
 A personal, experimental fork of [Stalwart](https://github.com/stalwartlabs/stalwart)
 for self-hosted email and calendars, with server-side zero-access encryption for stored
 mail and private calendar content. Use existing mail and CalDAV clients; no client
 extensions are required.
+=======
+<h3 align="center">
+  Secure, scalable mail & collaboration server with comprehensive protocol support 🛡️ <br/>(IMAP, JMAP, SMTP, CalDAV, CardDAV, WebDAV, Microsoft Exchange)
+</h3>
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 
 ## Current support
 
@@ -29,6 +35,7 @@ extensions are required.
 Ordinary accounts retain upstream behavior. Contacts and files retain upstream storage
 behavior and are outside this fork's zero-access encryption scope.
 
+<<<<<<< HEAD
 For zero-access accounts, server-side mail search, sort and threading run in IMAP and JMAP
 requests that hold the account's keys, over a per-account index sealed under the account's
 search key (release 7); a content search with no current index is refused with a retry
@@ -39,11 +46,126 @@ calendar is also matched in memory, over every event in scope, since those event
 indexed. Granting a share through JMAP, calendar
 re-sharing, free/busy-only grants, cross-server calendar sharing and mail sharing remain
 deferred or refused. Off-server invitations exchange event copies; they do not grant access to a calendar.
+=======
+**Stalwart** is an open-source mail & collaboration server with JMAP, IMAP4, POP3, SMTP, CalDAV, CardDAV, WebDAV and Microsoft Exchange support and a wide range of modern features. It is written in Rust and designed to be secure, fast, robust and scalable.
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 
 Native-client and real-provider qualification for email invitations remain pending; see the
 [manual checklist](docs/zero-access/manual-checklist.md) for current client verification status.
 
+<<<<<<< HEAD
 ## What zero access means here
+=======
+- **Email** server with complete protocol support:
+  - JMAP: 
+    * [JMAP for Mail](https://datatracker.ietf.org/doc/html/rfc8621) server.
+    * [JMAP for Sieve Scripts](https://www.rfc-editor.org/rfc/rfc9661.html).
+    * [JMAP Object Metadata](https://datatracker.ietf.org/doc/html/draft-ietf-jmap-metadata-04) for e-mails, mailboxes, calendars, contacts, files and Sieve scripts.
+    * [WebSocket](https://datatracker.ietf.org/doc/html/rfc8887), [Blob Management](https://www.rfc-editor.org/rfc/rfc9404.html) and [Quotas](https://www.rfc-editor.org/rfc/rfc9425.html) extensions.
+  - IMAP:
+    * [IMAP4rev2](https://datatracker.ietf.org/doc/html/rfc9051) and [IMAP4rev1](https://datatracker.ietf.org/doc/html/rfc3501) server.
+    * [ManageSieve](https://datatracker.ietf.org/doc/html/rfc5804) server.
+    * Numerous [extensions](https://stalw.art/docs/development/rfcs#imap4-and-extensions) supported.
+  - POP3:
+    - [POP3](https://datatracker.ietf.org/doc/html/rfc1939) server.
+    - [STLS](https://datatracker.ietf.org/doc/html/rfc2595) and [SASL](https://datatracker.ietf.org/doc/html/rfc5034) support as well as other [extensions](https://datatracker.ietf.org/doc/html/rfc2449).
+  - SMTP:
+    * SMTP server with built-in [DMARC](https://datatracker.ietf.org/doc/html/rfc7489), [DKIMv2](https://datatracker.ietf.org/doc/draft-ietf-dkim-dkim2-spec/) (including post-quantum signatures), [DKIMv1](https://datatracker.ietf.org/doc/html/rfc6376), [SPF](https://datatracker.ietf.org/doc/html/rfc7208) and [ARC](https://datatracker.ietf.org/doc/html/rfc8617) support for message authentication.
+    * Strong transport security through [DANE](https://datatracker.ietf.org/doc/html/rfc6698), [MTA-STS](https://datatracker.ietf.org/doc/html/rfc8461) and [SMTP TLS](https://datatracker.ietf.org/doc/html/rfc8460) reporting.
+    * Automated DKIM key rotation and management.
+    * Inbound throttling and filtering with granular configuration rules, sieve scripting, MTA hooks and milter integration.
+    * Distributed virtual queues with delayed delivery, priority delivery, quotas, routing rules and throttling support.
+    * Envelope rewriting and message modification.
+  - Microsoft Exchange (drop-in replacement for Outlook and ActiveSync clients):
+    * [MAPI over HTTP](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxcmapihttp/d502edcf-0b22-42f2-8500-019f00d60245) for classic Outlook for Windows, in cached and online mode.
+    * Exchange Web Services (EWS) for Outlook for Mac and Apple Mail, Calendar and Contacts.
+    * [Exchange ActiveSync](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-ashttp/4cbf28dc-2876-41c6-9d87-ba9db86cd40d) 14.1 and 16.1 for phones and tablets.
+    * Autodiscover, global address list and offline address book.
+- **Collaboration** server:
+  - Calendaring and scheduling:
+    - [CalDAV](https://datatracker.ietf.org/doc/html/rfc4791) and [CalDAV Scheduling](https://datatracker.ietf.org/doc/html/rfc6638) support.
+    - [JMAP for Calendars](https://datatracker.ietf.org/doc/html/draft-ietf-jmap-calendars-32) support.
+  - Contact management:
+    - [CardDAV](https://datatracker.ietf.org/doc/html/rfc6352) support.
+    - [JMAP for Contacts](https://datatracker.ietf.org/doc/html/rfc9610) support.
+  - File storage:
+    - [WebDAV](https://datatracker.ietf.org/doc/html/rfc4918) support.
+    - [JMAP for File Storage](https://datatracker.ietf.org/doc/html/draft-ietf-jmap-filenode-17) support.
+  - Sharing with fine-grained access controls:
+    - [WebDAV ACL](https://datatracker.ietf.org/doc/html/rfc3744) support.
+    - [JMAP Sharing](https://datatracker.ietf.org/doc/html/rfc9670) support.
+- **Spam** and **Phishing** built-in filter:
+  - Comprehensive set of filtering **rules** on par with popular solutions.
+  - AI spam classifier with support for OpenAI-compatible, Anthropic, Google Gemini and Ollama models.
+  - Statistical **spam classifier** with collaborative filtering, automatic training capabilities and address book integration.
+  - DNS Blocklists (**DNSBLs**) checking of IP addresses, domains, and hashes.
+  - Collaborative digest-based spam filtering with **Pyzor**.
+  - **Phishing** protection against homographic URL attacks, sender spoofing and other techniques.
+  - Trusted **reply** tracking to recognize and prioritize genuine e-mail replies.
+  - Sender **reputation** monitoring by IP address, ASN, domain and email address.
+  - **Greylisting** to temporarily defer unknown senders.
+  - **Spam traps** to set up decoy email addresses that catch and analyze spam.
+- **Flexible**:
+  - Pluggable storage backends with **RocksDB**, **FoundationDB**, **PostgreSQL**, **mySQL**, **SQLite**, **S3-Compatible**, **Azure** and **Redis** support.
+  - Full-text search available in 17 languages using the built-in search engine or via **Meilisearch**, **ElasticSearch**, **OpenSearch**, **PostgreSQL** or **mySQL** backends.
+  - Text extraction and indexing of **PDF**, **Microsoft Office**, **OpenDocument**, **EPUB** and **RTF** documents.
+  - Sieve scripting language with support for all [registered extensions](https://www.iana.org/assignments/sieve-extensions/sieve-extensions.xhtml).
+  - Email aliases, mailing lists, subaddressing and catch-all addresses support.
+  - Automated DNS management.
+  - Automatic account configuration and discovery with [PACC](https://datatracker.ietf.org/doc/draft-ietf-mailmaint-pacc/), [autoconfig](https://datatracker.ietf.org/doc/draft-ietf-mailmaint-autoconfig/) and [autodiscover](https://learn.microsoft.com/en-us/exchange/architecture/client-access/autodiscover?view=exchserver-2019) for Exchange and Outlook clients.
+  - Multi-tenancy support with domain and tenant isolation.
+  - Disk quotas per user and tenant.
+- **Encryption** with **OpenPGP** and **S/MIME**:
+  - Encryption at rest of each user's mailbox with their own OpenPGP key or S/MIME certificate.
+  - Encryption gateway that encrypts outgoing mail for remote recipients, with opportunistic or required policies and no software needed on the sender's side.
+  - Recipient key discovery from Web Key Directory, keys.openpgp.org, HKP keyservers and DNSSEC-validated OPENPGPKEY and SMIMEA records.
+  - Key harvesting from S/MIME signatures and Autocrypt headers of authenticated incoming mail.
+  - S/MIME certificate validation with bundled root certificates, custom trust anchors and revocation lists.
+  - Post-quantum encryption with ML-KEM for both OpenPGP ([RFC 9980](https://www.rfc-editor.org/rfc/rfc9980)) and S/MIME ([RFC 9936](https://www.rfc-editor.org/rfc/rfc9936)).
+  - OpenPGP v4 and v6 keys with RSA, ECDH (NIST P-256, P-384, P-521, Curve25519), X25519 and X448, and AES-OCB or AES-GCM authenticated encryption ([RFC 9580](https://www.rfc-editor.org/rfc/rfc9580)).
+  - S/MIME with RSA (PKCS #1 v1.5 and RSA-OAEP), ECDH (NIST P-256, P-384, P-521), X25519 and X448 certificates, and AES-CBC or AES-GCM content encryption.
+  - [Header protection](https://www.rfc-editor.org/rfc/rfc9788) with Subject hiding.
+- **Secure and robust**:
+  - Automatic TLS certificate provisioning with [ACME](https://datatracker.ietf.org/doc/html/rfc8555) using `TLS-ALPN-01`, `DNS-01`, `DNS-PERSIST-01` or `HTTP-01` challenges.
+  - Blob store encryption with server-held AES-256-GCM or ChaCha20-Poly1305 keys, with key rotation and re-encryption of stored data.
+  - Automated blocking of IP addresses that attack, abuse or scan the server for exploits.
+  - SSRF protection for outbound requests.
+  - Rate limiting.
+  - Security audited (read the [report](https://stalw.art/blog/security-audit)).
+  - Memory safe (thanks to Rust).
+- **Scalable and fault-tolerant**:
+  - Designed to handle growth seamlessly, from small setups to large-scale deployments of thousands of nodes.
+  - Built with **fault tolerance** and **high availability** in mind, recovers from hardware or software failures with minimal operational impact. 
+  - Peer-to-peer cluster coordination or with **Kafka**, **Redpanda**, **NATS** or **Redis**.
+  - **Kubernetes**, **Apache Mesos** and **Docker Swarm** support for automated scaling and container orchestration.
+  - Read replicas, sharded blob storage and in-memory data stores for high performance and low latency.
+  - Tiered caching with snapshots that can be swapped to disk, Redis or the blob store.
+- **Authentication and Authorization**:
+  - **OpenID Connect** authentication.
+  - OAuth 2.0 authorization with [authorization code](https://www.rfc-editor.org/rfc/rfc8628) and [device authorization](https://www.rfc-editor.org/rfc/rfc8628) flows.
+  - OAuth scopes, connected applications management and [Client ID Metadata Documents](https://datatracker.ietf.org/doc/draft-ietf-oauth-client-id-metadata-document/).
+  - **LDAP**, **OIDC**, **SQL** or built-in authentication backend support.
+  - System for Cross-domain Identity Management ([SCIM](https://www.rfc-editor.org/info/rfc7643/)) v2 for automated provisioning.
+  - Two-factor authentication with Time-based One-Time Passwords (`2FA-TOTP`) 
+  - Passkeys ([WebAuthn](https://www.w3.org/TR/webauthn-3/)) for passwordless, phishing-resistant sign-in.
+  - Application passwords (App Passwords).
+  - Roles and permissions.
+  - Access Control Lists (ACLs).
+- **Observability**:
+  - Logging and tracing with **OpenTelemetry**, journald, log files and console support.
+  - Metrics with **OpenTelemetry** and **Prometheus** integration.
+  - Webhooks for event-driven automation.
+  - Alerts with email and webhook notifications.
+  - Live tracing and metrics.
+- **Web-based administration**:
+  - Dashboard with real-time statistics and monitoring.
+  - Account, domain, group and mailing list management.
+  - SMTP queue management for messages and outbound DMARC and TLS reports.
+  - Report visualization interface for received DMARC, TLS-RPT and Failure (ARF) reports.
+  - Configuration of every aspect of the mail server.
+  - Log viewer with search and filtering capabilities.
+  - Self-service portal for password reset and encryption-at-rest key management.
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 
 Stored mailbox content and sealed calendar fields are designed to be unreadable from
 database dumps, disks and backups without user credentials or an unlocked key.
@@ -124,11 +246,29 @@ not a requirement or plan to submit this fork upstream.
 
 Upstream Stalwart acknowledges funding through:
 
+<<<<<<< HEAD
 - [NGI0 Entrust Fund](https://nlnet.nl/entrust), established by [NLnet](https://nlnet.nl/)
   with European Commission funding through the [Next Generation Internet](https://ngi.eu/)
   programme, under grant agreement No 101069594.
 - [NGI Zero Core](https://nlnet.nl/NGI0/), established by [NLnet](https://nlnet.nl/)
   with European Commission funding, under grant agreement No 101092990.
+=======
+Contributions are welcome, with a few rules that keep the project maintainable:
+
+- Small, self-contained fixes and contributions are accepted as pull requests.
+- New features are not accepted as pull requests. Submit them at [support.stalw.art](https://support.stalw.art) under the **Feature Ideas** category instead.
+- Contributors must sign the [Fiduciary Contributor License Agreement (FLA)](CONTRIBUTING.md#fiduciary-contributor-license-agreement).
+- LLM-generated code is not accepted. You must review and understand every line you submit.
+
+The full guidelines are in [CONTRIBUTING.md](CONTRIBUTING.md). You can also help without writing code: report bugs, answer questions on the support portal, or tell others about Stalwart.
+
+## Funding
+
+Part of the development of this project was funded through:
+
+- [NGI0 Entrust Fund](https://nlnet.nl/entrust), a fund established by [NLnet](https://nlnet.nl/) with financial support from the European Commission's [Next Generation Internet](https://ngi.eu/) programme, under the aegis of DG Communications Networks, Content and Technology under grant agreement No 101069594.
+- [NGI Zero Core](https://nlnet.nl/NGI0/), a fund established by [NLnet](https://nlnet.nl/) with financial support from the European Commission's programme, under the aegis of DG Communications Networks, Content and Technology under grant agreement No 101092990.
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 
 ## License
 

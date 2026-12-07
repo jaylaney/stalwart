@@ -7,7 +7,11 @@ homepage = "https://stalw.art"
 keywords = ["imap", "jmap", "smtp", "email", "mail", "webdav", "server"]
 categories = ["email"]
 license = "AGPL-3.0-only OR LicenseRef-SEL"
+<<<<<<< HEAD
 version = "0.5.0-dev"
+=======
+version = "1.2.3"
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 edition = "2024"
 
 [[bin]]
@@ -29,7 +33,6 @@ common = { path = "../common" }
 email = { path = "../email" }
 directory = { path = "../directory" }
 http = { path = "../http" }
-scim = { path = "../scim" }
 dav = { path = "../dav" }
 groupware = { path = "../groupware" }
 services = { path = "../services" }
@@ -38,7 +41,7 @@ utils = { path = "../utils" }
 registry = { path = "../registry" }
 http_proto = { path = "../http-proto" }
 tokio = { version = "1.54", features = ["full"] }
-rustls = { version = "0.23.46", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
+rustls = { version = "0.23.46", default-features = false, features = ["std", "aws_lc_rs", "tls12", "prefer-post-quantum"] }
 
 [target.'cfg(all(target_arch = "x86_64", any(target_os = "linux", target_os = "freebsd")))'.dependencies]
 libc = "0.2.191"
@@ -52,9 +55,10 @@ tikv-jemallocator = { version = "0.7", features = ["unprefixed_malloc_on_support
 [features]
 #default = ["sqlite", "postgres", "mysql", "rocks", "s3", "redis", "azure", "nats", "enterprise", "zenoh", "kafka"]
 #default = ["sqlite", "postgres", "mysql", "rocks", "s3", "redis", "azure", "nats", "enterprise"]
-default = ["rocks", "enterprise", "keep"]
+default = ["rocks", "enterprise", "keep", "exchange"]
 sqlite = ["store/sqlite", "directory/sqlite"]
-foundationdb = ["store/foundation", "common/foundation"]
+foundationdb = ["store/foundation-native", "common/foundation"]
+foundationdb-c = ["store/foundation-c", "common/foundation"]
 postgres = ["store/postgres", "directory/postgres"]
 mysql = ["store/mysql", "directory/mysql"]
 rocks = ["store/rocks"]
@@ -65,6 +69,7 @@ azure = ["store/azure"]
 nats = ["coordinator/nats"]
 zenoh = ["coordinator/zenoh"]
 kafka = ["coordinator/kafka"]
+exchange = ["http/exchange", "services/exchange"]
 enterprise = [ "jmap/enterprise", 
                "smtp/enterprise", 
                "common/enterprise", 
@@ -74,7 +79,6 @@ enterprise = [ "jmap/enterprise",
                "email/enterprise",
                "spam-filter/enterprise",
                "http/enterprise",
-               "scim/enterprise",
                "dav/enterprise",
                "groupware/enterprise",
                "trc/enterprise",

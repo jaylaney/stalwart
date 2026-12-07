@@ -643,6 +643,7 @@ impl QueueSieveMessage for Server {
                 trc::event!(
                     Sieve(SieveEvent::UnexpectedError),
                     Details = "Failed to queue Sieve generated message.",
+<<<<<<< HEAD
                     To = if params.za_redact {
                         trc::Value::redacted()
                     } else {
@@ -653,6 +654,13 @@ impl QueueSieveMessage for Server {
                                 .collect::<Vec<_>>(),
                         )
                     },
+=======
+                    Source = source.as_str(),
+                    To = recipients
+                        .into_iter()
+                        .map(trc::Value::from)
+                        .collect::<Vec<_>>(),
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
                     SpanId = session_id,
                     Script = CompactString::from(script_id),
                 );

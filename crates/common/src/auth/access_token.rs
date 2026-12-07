@@ -10,10 +10,14 @@ use crate::{
     auth::{
         AccessScope, AccessTo, AccessTokenInner, AccountCache, ChangedBy, Permissions,
         RECOVERY_ADMIN_ID, TokenScope,
-        oauth::scope::{OAuthScopes, scope_data_types},
+        oauth::{
+            scope::{OAuthScopes, scope_data_types},
+            token::assert_credential_version,
+        },
         permissions::{BuildPermissions, PermissionsListBuilder},
         vault::is_vault_unusable,
     },
+    cache::http_auth::{GrantRevocations, RevocationEpoch},
     network::limiter::{AccountLimit, AccountLimits, AccountRate, LimiterResult, RateCounter},
 };
 use ahash::AHasher;
@@ -21,7 +25,7 @@ use compact_str::format_compact;
 use registry::{
     schema::{
         enums::Permission,
-        structs::{self, Account, Roles, UserRoles},
+        structs::{self, Account, GroupAccount, ResourceAccount, Roles, UserRoles},
     },
     types::{EnumImpl, ipmask::IpAddrOrMask},
 };
@@ -210,25 +214,43 @@ impl Server {
                 }
                 .update_size())
             }
-            Account::Group(account) => {
-                let role_ids = account
-                    .roles
+            Account::Group(GroupAccount {
+                roles,
+                permissions,
+                // SPDX-SnippetBegin
+                // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                // SPDX-License-Identifier: LicenseRef-SEL
+                #[cfg(feature = "enterprise")]
+                member_tenant_id,
+                // SPDX-SnippetEnd
+                ..
+            })
+            | Account::Resource(ResourceAccount {
+                roles,
+                permissions,
+                // SPDX-SnippetBegin
+                // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                // SPDX-License-Identifier: LicenseRef-SEL
+                #[cfg(feature = "enterprise")]
+                member_tenant_id,
+                // SPDX-SnippetEnd
+                ..
+            }) => {
+                let role_ids = roles
                     .role_ids()
                     .unwrap_or(self.core.network.security.default_role_ids_group.as_slice());
                 // SPDX-SnippetBegin
                 // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
                 // SPDX-License-Identifier: LicenseRef-SEL
                 #[cfg(feature = "enterprise")]
-                let tenant_id = account.member_tenant_id.map(|t| t.id() as u32);
+                let tenant_id = member_tenant_id.map(|t| t.id() as u32);
                 #[cfg(feature = "enterprise")]
                 let permissions = self
-                    .effective_permissions(&account.permissions, role_ids, tenant_id)
+                    .effective_permissions(&permissions, role_ids, tenant_id)
                     .await?;
                 // SPDX-SnippetEnd
                 #[cfg(not(feature = "enterprise"))]
-                let permissions = self
-                    .effective_permissions(&account.permissions, role_ids)
-                    .await?;
+                let permissions = self.effective_permissions(&permissions, role_ids).await?;
 
                 Ok(AccessTokenInner {
                     limits: self.account_limits(),
@@ -323,6 +345,17 @@ impl Server {
         });
 
         Ok(items)
+    }
+
+    pub fn is_access_token_current(&self, access_token: &AccessToken) -> bool {
+        !access_token.is_grant_revocation_pending(&self.inner.cache.grant_revocations)
+            && !access_token.has_expired()
+            && self
+                .inner
+                .cache
+                .access_tokens
+                .get(&access_token.account_id())
+                .is_some_and(|inner| access_token.is_built_from(&inner))
     }
 
     pub async fn access_token(&self, account_id: u32) -> trc::Result<Arc<AccessTokenInner>> {
@@ -471,8 +504,12 @@ impl AccessToken {
             scope_idx,
             inner,
             token_scope: None,
+<<<<<<< HEAD
             session_keys: None,
             za_impersonated: false,
+=======
+            revocation_epoch: RevocationEpoch::default(),
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
         }
     }
 
@@ -481,7 +518,16 @@ impl AccessToken {
     }
 
     pub fn new_maybe_invalid(inner: Arc<AccessTokenInner>) -> Self {
+<<<<<<< HEAD
         AccessToken::from_parts(0, inner)
+=======
+        AccessToken {
+            scope_idx: 0,
+            inner,
+            token_scope: None,
+            revocation_epoch: RevocationEpoch::default(),
+        }
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
     }
 
     pub fn new_scoped(
@@ -500,7 +546,16 @@ impl AccessToken {
                     .ctx(trc::Key::Id, credential_id)
                     .reason("Credential expired or removed.")
             })
+<<<<<<< HEAD
             .map(|scope_idx| AccessToken::from_parts(scope_idx, inner))
+=======
+            .map(|scope_idx| AccessToken {
+                scope_idx,
+                inner,
+                token_scope: None,
+                revocation_epoch: RevocationEpoch::default(),
+            })
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
             .and_then(|token| token.assert_is_valid(remote_ip))
     }
 
@@ -513,6 +568,7 @@ impl AccessToken {
         if let Some(credential_id) = credential_id.filter(|id| *id != u32::MAX) {
             Self::new_scoped(inner, credential_id, remote_ip)
         } else {
+<<<<<<< HEAD
             AccessToken::from_parts(0, inner)
                 .with_token_scope(token_scope)
                 .assert_is_valid(remote_ip)
@@ -561,15 +617,55 @@ impl AccessToken {
         self.session_keys
             .as_ref()
             .filter(|k| k.account_id == account_id)
+=======
+            AccessToken {
+                scope_idx: 0,
+                inner,
+                token_scope,
+                revocation_epoch: RevocationEpoch::default(),
+            }
+            .assert_is_valid(remote_ip)
+        }
+    }
+
+    pub fn renew_session(
+        &self,
+        inner: Arc<AccessTokenInner>,
+        token_scope: Option<TokenScope>,
+        remote_ip: IpAddr,
+    ) -> trc::Result<Self> {
+        if self.scope_idx == 0 {
+            assert_credential_version(self.inner.credential_version, inner.credential_version)?;
+        }
+        Self::renew(inner, self.credential_id(), token_scope, remote_ip)?
+            .assert_has_permission(Permission::Authenticate)
+            .map(|token| token.with_revocation_epoch(self.revocation_epoch))
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
     }
 
     pub fn is_built_from(&self, inner: &Arc<AccessTokenInner>) -> bool {
         Arc::ptr_eq(&self.inner, inner)
     }
 
+    pub fn has_expired(&self) -> bool {
+        self.inner
+            .scopes
+            .get(self.scope_idx)
+            .is_some_and(|scope| scope.expires_at != u64::MAX && scope.expires_at <= now())
+    }
+
     pub fn with_token_scope(mut self, token_scope: Option<TokenScope>) -> Self {
         self.token_scope = token_scope;
         self
+    }
+
+    pub fn with_revocation_epoch(mut self, revocation_epoch: RevocationEpoch) -> Self {
+        self.revocation_epoch = revocation_epoch;
+        self
+    }
+
+    pub fn is_grant_revocation_pending(&self, revocations: &GrantRevocations) -> bool {
+        self.grant_id().is_some() && self.revocation_epoch != revocations.epoch()
     }
 
     #[inline(always)]
@@ -619,11 +715,21 @@ impl AccessToken {
     }
 
     pub fn state(&self) -> u32 {
-        // Hash state
-        let mut s = AHasher::default();
+        self.state_hasher().finish() as u32
+    }
+
+    pub fn session_state(&self) -> u32 {
+        let mut s = self.state_hasher();
+        self.effective_permissions().hash(&mut s);
+        self.oauth_scopes().hash(&mut s);
+        s.finish() as u32
+    }
+
+    fn state_hasher(&self) -> xxh3::Xxh3Default {
+        let mut s = xxh3::Xxh3Default::new();
         self.inner.member_of.hash(&mut s);
         self.inner.access_to.hash(&mut s);
-        s.finish() as u32
+        s
     }
 
     #[inline(always)]
@@ -811,8 +917,12 @@ impl AccessToken {
                     scope_idx: access_token.scope_idx,
                     inner: Arc::new(inner),
                     token_scope: access_token.token_scope,
+<<<<<<< HEAD
                     session_keys: access_token.session_keys.take(),
                     za_impersonated: access_token.za_impersonated,
+=======
+                    revocation_epoch: access_token.revocation_epoch,
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
                 };
             }
 
@@ -841,6 +951,12 @@ impl AccessToken {
     #[inline(always)]
     pub fn revision(&self) -> u64 {
         self.inner.revision
+    }
+
+    pub fn has_permissions(&self, permissions: &[Permission]) -> bool {
+        permissions
+            .iter()
+            .all(|permission| self.has_permission(*permission))
     }
 
     pub fn assert_has_permissions(self, permissions: &[Permission]) -> trc::Result<Self> {
@@ -976,7 +1092,16 @@ impl AccessToken {
     }
 
     pub fn new_admin() -> AccessToken {
+<<<<<<< HEAD
         AccessToken::from_parts(0, Arc::new(AccessTokenInner::new_admin()))
+=======
+        AccessToken {
+            scope_idx: 0,
+            inner: Arc::new(AccessTokenInner::new_admin()),
+            token_scope: None,
+            revocation_epoch: RevocationEpoch::default(),
+        }
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
     }
 
     pub fn from_permissions(
@@ -987,9 +1112,17 @@ impl AccessToken {
         for permission in set_permissions {
             permissions.set(permission as usize);
         }
+<<<<<<< HEAD
         AccessToken::from_parts(
             0,
             Arc::new(AccessTokenInner {
+=======
+        AccessToken {
+            scope_idx: 0,
+            token_scope: None,
+            revocation_epoch: RevocationEpoch::default(),
+            inner: Arc::new(AccessTokenInner {
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
                 account_id,
                 // SPDX-SnippetBegin
                 // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
@@ -1243,20 +1376,41 @@ fn hash_account(account: &Account) -> u64 {
                 group_id.hash(&mut s);
             }
         }
-        Account::Group(account) => {
+        Account::Group(GroupAccount {
+            roles,
+            permissions,
             // SPDX-SnippetBegin
             // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
             // SPDX-License-Identifier: LicenseRef-SEL
             #[cfg(feature = "enterprise")]
-            account.member_tenant_id.hash(&mut s);
+            member_tenant_id,
             // SPDX-SnippetEnd
-            match &account.roles {
+            ..
+        })
+        | Account::Resource(ResourceAccount {
+            roles,
+            permissions,
+            // SPDX-SnippetBegin
+            // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+            // SPDX-License-Identifier: LicenseRef-SEL
+            #[cfg(feature = "enterprise")]
+            member_tenant_id,
+            // SPDX-SnippetEnd
+            ..
+        }) => {
+            // SPDX-SnippetBegin
+            // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+            // SPDX-License-Identifier: LicenseRef-SEL
+            #[cfg(feature = "enterprise")]
+            member_tenant_id.hash(&mut s);
+            // SPDX-SnippetEnd
+            match roles {
                 Roles::Default => {}
                 Roles::Custom(custom_roles) => {
                     custom_roles.role_ids.as_slice().hash(&mut s);
                 }
             }
-            hash_permissions(&mut s, &account.permissions);
+            hash_permissions(&mut s, permissions);
         }
     }
 

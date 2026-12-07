@@ -4,7 +4,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
+<<<<<<< HEAD
 use super::za_bearer::{TOKEN_KEYS_UNAVAILABLE, za_bearer_keys, za_bearer_refusal};
+=======
+use crate::is_exchange_enabled;
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 use common::{
     HttpAuthCache, Server,
     auth::{
@@ -18,8 +22,15 @@ use directory::Credentials;
 use encodify::base64::LENIENT;
 use http_proto::{HttpRequest, HttpSessionData};
 use hyper::header;
+use mail_parser::Charset;
 use std::future::Future;
 use std::time::Instant;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BasicLogin {
+    Strict,
+    Exchange,
+}
 
 pub struct HttpAuthenticated {
     pub in_flight: Option<InFlight>,
@@ -53,7 +64,8 @@ impl Authenticator for Server {
                         http_cache.credential_id,
                         http_cache.token_scope,
                         session.remote_ip,
-                    )?;
+                    )?
+                    .with_revocation_epoch(epoch);
 
                     // Ruling 10 (mail ruling R35): an impersonation stays one.
                     if za_is_impersonation(token) {
@@ -84,7 +96,81 @@ impl Authenticator for Server {
                     .remove(&self.inner.cache.za_fingerprint(token));
             }
 
+<<<<<<< HEAD
             authenticate_uncached(self, mechanism, token, session, epoch).await
+=======
+            let credentials = if mechanism.eq_ignore_ascii_case("basic") {
+                // Decode the base64 encoded credentials
+                let login = if is_exchange_enabled(&self.core) {
+                    BasicLogin::Exchange
+                } else {
+                    BasicLogin::Strict
+                };
+                decode_plain_auth(token, login).ok_or_else(|| {
+                    trc::AuthEvent::Error
+                        .into_err()
+                        .details("Failed to decode Basic auth request.")
+                        .caused_by(trc::location!())
+                })?
+            } else if mechanism.eq_ignore_ascii_case("bearer") {
+                // Enforce anonymous rate limit
+                self.is_http_anonymous_request_allowed(session.remote_ip)
+                    .await?;
+
+                Credentials::Bearer {
+                    username: None,
+                    token: token.to_string(),
+                }
+            } else {
+                // Enforce anonymous rate limit
+                self.is_http_anonymous_request_allowed(session.remote_ip)
+                    .await?;
+
+                return Err(trc::AuthEvent::Error
+                    .into_err()
+                    .reason("Unsupported authentication mechanism.")
+                    .details(CompactString::from(mechanism))
+                    .caused_by(trc::location!()));
+            };
+
+            // Authenticate
+            let Authenticated {
+                access_token,
+                expires_in,
+            } = self
+                .authenticate(&AuthRequest::from_credentials(
+                    credentials,
+                    session.session_id,
+                    session.remote_ip,
+                ))
+                .await?;
+
+            // Cache credentials
+            let cache_ttl = expires_in.map_or(self.core.oauth.oauth_expiry_token, |expires_in| {
+                expires_in.min(self.core.oauth.oauth_expiry_token)
+            });
+            revocations.insert(
+                &self.inner.cache.http_auth,
+                token,
+                HttpAuthCache {
+                    account_id: access_token.account_id(),
+                    expires: self.inner.cache.http_auth.expires_in(cache_ttl),
+                    credential_id: access_token.credential_id(),
+                    revision: access_token.revision(),
+                    token_scope: access_token.token_scope(),
+                },
+                epoch,
+            );
+
+            // Enforce authenticated rate limit
+            self.is_http_authenticated_request_allowed(&access_token, session.remote_ip)
+                .await
+                .map(|in_flight| HttpAuthenticated {
+                    in_flight,
+                    access_token,
+                    epoch,
+                })
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
         } else {
             // Enforce anonymous rate limit
             self.is_http_anonymous_request_allowed(session.remote_ip)
@@ -527,14 +613,50 @@ impl HttpHeaders for HttpRequest {
     }
 }
 
-fn decode_plain_auth(token: &str) -> Option<Credentials> {
-    LENIENT.decode_to_string(token).ok().and_then(|token| {
-        token
-            .split_once(':')
-            .map(|(login, secret)| Credentials::Basic {
-                username: login.trim().to_lowercase(),
+fn decode_plain_auth(token: &str, login: BasicLogin) -> Option<Credentials> {
+    match login {
+        BasicLogin::Strict => LENIENT.decode_to_string(token).ok().and_then(|token| {
+            token
+                .split_once(':')
+                .map(|(login, secret)| Credentials::Basic {
+                    username: login.trim().to_lowercase(),
+                    secret: secret.to_string(),
+                    mfa_token: None,
+                })
+        }),
+        BasicLogin::Exchange => {
+            let token = match String::from_utf8(LENIENT.decode(token).ok()?) {
+                Ok(token) => token,
+                Err(err) => Charset::Windows1252.decode_owned(err.into_bytes()),
+            };
+            let (login, secret) = token.split_once(':')?;
+            let username = match login.split_once('%') {
+                Some((account, master)) => {
+                    let mut username = without_domain(account)?.to_lowercase();
+                    username.push('%');
+                    username.push_str(&without_domain(master)?.to_lowercase());
+                    username
+                }
+                None => without_domain(login)?.to_lowercase(),
+            };
+            Some(Credentials::Basic {
+                username,
                 secret: secret.to_string(),
                 mfa_token: None,
             })
-    })
+        }
+    }
 }
+
+fn without_domain(login: &str) -> Option<&str> {
+    let login = login
+        .rsplit_once('\\')
+        .map_or(login, |(_, user)| user)
+        .trim();
+    (!login.is_empty()).then_some(login)
+}
+
+#[cfg(all(test, stalwart_tests))]
+#[rustfmt::skip]
+#[path = "../../../../../stalwart-tests/unit/http/src/auth/authenticate/tests.rs"]
+mod tests;

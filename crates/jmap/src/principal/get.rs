@@ -4,7 +4,14 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
+<<<<<<< HEAD
 use crate::api::session::{JmapAccount, za_hidden_capability};
+=======
+use crate::{
+    api::session::JmapAccount,
+    principal::{PrincipalRef, directory_query},
+};
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 use common::{
     Server,
     auth::{AccessToken, AccountCache},
@@ -16,9 +23,12 @@ use jmap_proto::{
     types::state::State,
 };
 use jmap_tools::{Key, Map, Value};
-use registry::schema::prelude::{ObjectType, Permission};
+use registry::schema::{
+    prelude::{ObjectType, Permission, ResourceKind},
+    structs::MailingList,
+};
 use std::{future::Future, sync::Arc};
-use store::{registry::RegistryQuery, roaring::RoaringBitmap};
+use store::roaring::RoaringBitmap;
 use trc::AddContext;
 use types::id::Id;
 
@@ -37,6 +47,12 @@ pub trait PrincipalGet: Sync + Send {
         access_token: &AccessToken,
         principal_id: u32,
     ) -> impl Future<Output = trc::Result<Option<Arc<AccountCache>>>> + Send;
+
+    fn visible_mailing_list(
+        &self,
+        access_token: &AccessToken,
+        list_id: u32,
+    ) -> impl Future<Output = trc::Result<Option<VisibleMailingList>>> + Send;
 }
 
 impl PrincipalGet for Server {
@@ -59,27 +75,38 @@ impl PrincipalGet for Server {
             PrincipalProperty::Accounts,
         ]);
 
-        // Return all principals
-        let query = RegistryQuery::new(ObjectType::Account);
-        // SPDX-SnippetBegin
-        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
-        // SPDX-License-Identifier: LicenseRef-SEL
-        #[cfg(feature = "enterprise")]
-        let query = query.with_tenant(access_token.tenant_id());
-        // SPDX-SnippetEnd
         let ids = match ids {
             Some(ids) => ids,
-            None if allow_directory_query => all_ids(
-                self.registry()
+            None if allow_directory_query => {
+                let limit = self.core.jmap.get_max_objects.saturating_add(1);
+                let accounts = self
+                    .registry()
                     .query::<RoaringBitmap>(
-                        query.with_limit(self.core.jmap.get_max_objects.saturating_add(1)),
+                        directory_query(ObjectType::Account, access_token).with_limit(limit),
                     )
                     .await
-                    .caused_by(trc::location!())?
-                    .iter()
-                    .map(Into::into),
-                self.core.jmap.get_max_objects,
-            )?,
+                    .caused_by(trc::location!())?;
+                let lists =
+                    if self.core.groupware.list_mailing_lists && accounts.len() < limit as u64 {
+                        self.registry()
+                            .query::<RoaringBitmap>(
+                                directory_query(ObjectType::MailingList, access_token)
+                                    .with_limit(limit),
+                            )
+                            .await
+                            .caused_by(trc::location!())?
+                    } else {
+                        RoaringBitmap::new()
+                    };
+                all_ids(
+                    accounts
+                        .iter()
+                        .map(PrincipalRef::Account)
+                        .chain(lists.iter().map(PrincipalRef::MailingList))
+                        .map(PrincipalRef::id),
+                    self.core.jmap.get_max_objects,
+                )?
+            }
             None => all_ids(
                 access_token.all_ids().map(Into::into),
                 self.core.jmap.get_max_objects,
@@ -103,8 +130,22 @@ impl PrincipalGet for Server {
         };
 
         for id in ids {
-            // Obtain the principal
-            let document_id = id.document_id();
+            let document_id = match PrincipalRef::parse(id) {
+                Some(PrincipalRef::Account(account_id)) => account_id,
+                Some(PrincipalRef::MailingList(list_id))
+                    if self.core.groupware.list_mailing_lists =>
+                {
+                    match self.visible_mailing_list(access_token, list_id).await? {
+                        Some(list) => response.list.push(list.into_principal(id, &properties)),
+                        None => response.push_not_found(id),
+                    }
+                    continue;
+                }
+                _ => {
+                    response.push_not_found(id);
+                    continue;
+                }
+            };
             if !allow_directory_query && !access_token.has_account_access(document_id) {
                 response.push_not_found(id);
                 continue;
@@ -120,10 +161,11 @@ impl PrincipalGet for Server {
                 let value = match property {
                     PrincipalProperty::Id => Value::Element(PrincipalValue::Id(id)),
                     PrincipalProperty::Type => {
-                        Value::Element(PrincipalValue::Type(if principal.is_user_account() {
-                            PrincipalType::Individual
-                        } else {
-                            PrincipalType::Group
+                        Value::Element(PrincipalValue::Type(match principal.resource_kind() {
+                            Some(ResourceKind::Room) => PrincipalType::Location,
+                            Some(ResourceKind::Equipment) => PrincipalType::Resource,
+                            None if principal.is_user_account() => PrincipalType::Individual,
+                            None => PrincipalType::Group,
                         }))
                     }
                     PrincipalProperty::Name => Value::Str(principal.name().to_string().into()),
@@ -212,6 +254,46 @@ impl PrincipalGet for Server {
         }
 
         Ok(response)
+    }
+
+    #[cfg_attr(not(feature = "enterprise"), allow(unused_variables))]
+    async fn visible_mailing_list(
+        &self,
+        access_token: &AccessToken,
+        list_id: u32,
+    ) -> trc::Result<Option<VisibleMailingList>> {
+        let Some(list) = self
+            .registry()
+            .object::<MailingList>(list_id.into())
+            .await
+            .caused_by(trc::location!())?
+        else {
+            return Ok(None);
+        };
+        // SPDX-SnippetBegin
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+        // SPDX-License-Identifier: LicenseRef-SEL
+        #[cfg(feature = "enterprise")]
+        if access_token.tenant_id().is_some_and(|tenant_id| {
+            list.member_tenant_id.map(|id| id.document_id()) != Some(tenant_id)
+        }) {
+            return Ok(None);
+        }
+        // SPDX-SnippetEnd
+        let Some(domain) = self
+            .domain_by_id(list.domain_id.document_id())
+            .await
+            .caused_by(trc::location!())?
+        else {
+            return Ok(None);
+        };
+        let Some(domain_name) = domain.names.first() else {
+            return Ok(None);
+        };
+        Ok(Some(VisibleMailingList {
+            email: format!("{}@{}", list.name, domain_name),
+            description: list.description,
+        }))
     }
 
     #[cfg_attr(
@@ -368,6 +450,7 @@ impl IntoPrincipalValue for serde_json::Value {
     }
 }
 
+<<<<<<< HEAD
 /// Spec 6.10: a key principal's calendar capability block is shown with
 /// `mayGetAvailability` false; Task 6: an account object advertises no object
 /// metadata to or for a key account (`za_hidden_capability`).
@@ -381,4 +464,35 @@ fn za_shown_capability(
         Key::Property(PrincipalProperty::Capability(capability))
             if za_hidden_capability(is_key, caller_is_key, *capability)
     )
+=======
+pub struct VisibleMailingList {
+    email: String,
+    description: Option<String>,
+}
+
+impl VisibleMailingList {
+    fn into_principal(self, id: Id, properties: &[PrincipalProperty]) -> PrincipalObject {
+        let mut result = Map::with_capacity(properties.len());
+        for property in properties {
+            let value = match property {
+                PrincipalProperty::Id => Value::Element(PrincipalValue::Id(id)),
+                PrincipalProperty::Type => {
+                    Value::Element(PrincipalValue::Type(PrincipalType::Group))
+                }
+                PrincipalProperty::Name | PrincipalProperty::Email => {
+                    Value::Str(self.email.clone().into())
+                }
+                PrincipalProperty::Description => self
+                    .description
+                    .as_ref()
+                    .map(|v| Value::Str(v.clone().into()))
+                    .unwrap_or(Value::Null),
+                PrincipalProperty::Capabilities => Value::Object(Map::new()),
+                _ => Value::Null,
+            };
+            result.insert_unchecked(property.clone(), value);
+        }
+        Value::Object(result)
+    }
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 }

@@ -8,8 +8,10 @@ use super::{
     ArchivedCalendar, ArchivedCalendarEvent, Calendar, CalendarEvent, CalendarPreferences,
     alarm::CalendarAlarm,
 };
+#[cfg(feature = "enterprise")]
+use crate::archive::GroupwareArchive;
 use crate::{
-    DavResourceName, DestroyArchive, RFC_3986, SizeWriter,
+    DavResourceName, DestroyArchive, Disposal, RFC_3986, SizeWriter,
     cache::GroupwareCache,
     calendar::{
         ArchivedCalendarEventContent, ArchivedCalendarEventNotification, CalendarEventContent,
@@ -572,7 +574,11 @@ impl DestroyArchive<Archive<&ArchivedCalendar>> {
         };
         children_ids.sort_unstable();
         children_ids.dedup();
-        let content_for_all = send_itip || calendars.is_some();
+        let content_for_all = send_itip
+            || calendars.is_some()
+            || Disposal::Archive
+                .retention(server, Collection::CalendarEvent)
+                .is_some();
         let mut content_ids = Vec::new();
         for chunk in children_ids.chunks(MAX_BATCH_DOCUMENTS) {
             content_ids.clear();
@@ -649,6 +655,7 @@ impl DestroyArchive<Archive<&ArchivedCalendar>> {
                         .await
                         .caused_by(trc::location!())?;
                 }
+<<<<<<< HEAD
                 // Every commit chunk that holds an event's write asserts the
                 // calendar's context (each write below ends in a commit point).
                 if let Some(context) = &context {
@@ -675,6 +682,25 @@ impl DestroyArchive<Archive<&ArchivedCalendar>> {
                         )
                         .await?,
                 );
+=======
+                DestroyArchive(event)
+                    .delete_from_calendar(
+                        server,
+                        account_info,
+                        account_id,
+                        document_id,
+                        calendar_id,
+                        content,
+                        &mut tasks,
+                        None,
+                        send_itip,
+                        &mut resolver,
+                        cleanup,
+                        Disposal::Archive,
+                        batch,
+                    )
+                    .await?;
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
             }
         }
 
@@ -823,9 +849,13 @@ impl DestroyArchive<Archive<&ArchivedCalendarEvent>> {
             send_itip,
             &mut DefaultAlertsResolver::default(),
             &ContainerCleanup::empty(Collection::CalendarEvent),
+<<<<<<< HEAD
             domain,
             cutoff,
             false,
+=======
+            Disposal::Archive,
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
             batch,
         )
         .await
@@ -843,6 +873,7 @@ impl DestroyArchive<Archive<&ArchivedCalendarEvent>> {
         tasks: &mut AlarmTasks,
         delete_path: Option<String>,
         cleanup: &ContainerCleanup,
+        disposal: Disposal,
         batch: &mut BatchBuilder,
     ) -> trc::Result<()> {
         self.delete_from_calendar(
@@ -857,13 +888,14 @@ impl DestroyArchive<Archive<&ArchivedCalendarEvent>> {
             false,
             &mut DefaultAlertsResolver::default(),
             cleanup,
+            disposal,
             batch,
         )
         .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn delete_from_calendar(
+    pub(crate) async fn delete_from_calendar(
         self,
         server: &Server,
         account_info: &AccountInfo,
@@ -876,6 +908,7 @@ impl DestroyArchive<Archive<&ArchivedCalendarEvent>> {
         send_itip: bool,
         resolver: &mut DefaultAlertsResolver,
         cleanup: &ContainerCleanup,
+        disposal: Disposal,
         batch: &mut BatchBuilder,
     ) -> trc::Result<()> {
         self.delete_from_calendar_za(
@@ -973,6 +1006,7 @@ impl DestroyArchive<Archive<&ArchivedCalendarEvent>> {
                     .custom(update.into_builder(account_info.changed_by(), None))
                     .caused_by(trc::location!())?;
             } else {
+<<<<<<< HEAD
                 za_message = self
                     .remove_all_za_at(
                         server,
@@ -988,6 +1022,21 @@ impl DestroyArchive<Archive<&ArchivedCalendarEvent>> {
                         batch,
                     )
                     .await?;
+=======
+                self.remove_all(
+                    server,
+                    account_info,
+                    account_id,
+                    document_id,
+                    content,
+                    tasks,
+                    send_itip,
+                    cleanup,
+                    disposal,
+                    batch,
+                )
+                .await?;
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
             }
 
             if let Some(delete_path) = delete_path {
@@ -1020,6 +1069,7 @@ impl DestroyArchive<Archive<&ArchivedCalendarEvent>> {
             &mut AlarmTasks::None,
             send_itip,
             &ContainerCleanup::empty(Collection::CalendarEvent),
+            Disposal::Archive,
             batch,
         )
         .await
@@ -1036,6 +1086,7 @@ impl DestroyArchive<Archive<&ArchivedCalendarEvent>> {
         tasks: &mut AlarmTasks,
         send_itip: bool,
         cleanup: &ContainerCleanup,
+        disposal: Disposal,
         batch: &mut BatchBuilder,
     ) -> trc::Result<()> {
         self.remove_all_za_at(
@@ -1078,8 +1129,13 @@ impl DestroyArchive<Archive<&ArchivedCalendarEvent>> {
         batch: &mut BatchBuilder,
     ) -> trc::Result<Option<ZaDeleteMessage>> {
         let event = self.0;
+<<<<<<< HEAD
         let now = cutoff;
         let mut za_message = None;
+=======
+        let now = now() as i64;
+        let retention = disposal.retention(server, Collection::CalendarEvent);
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 
         let has_alarms = event.inner.flags.to_native() & EVENT_HAS_ALARMS != 0;
         let send_itip =
@@ -1087,7 +1143,7 @@ impl DestroyArchive<Archive<&ArchivedCalendarEvent>> {
 
         let content_ = match content {
             Some(content) => Some(content),
-            None if send_itip || has_alarms => server
+            None if send_itip || has_alarms || retention.is_some() => server
                 .store()
                 .get_value::<Archive<ArchiveBytes>>(ValueKey::property(
                     account_id,
@@ -1116,6 +1172,19 @@ impl DestroyArchive<Archive<&ArchivedCalendarEvent>> {
                 .await
                 .caused_by(trc::location!())?;
         }
+
+        // SPDX-SnippetBegin
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+        // SPDX-License-Identifier: LicenseRef-SEL
+        #[cfg(feature = "enterprise")]
+        if let (Some(retention), Some(content)) = (retention, &content) {
+            server
+                .archive_event(batch, account_id, retention, event.inner, content.inner)
+                .await
+                .caused_by(trc::location!())?;
+        }
+        // SPDX-SnippetEnd
+
         server
             .release_or_read(
                 cleanup,

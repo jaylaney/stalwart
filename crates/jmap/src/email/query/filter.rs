@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
+<<<<<<< HEAD
 use super::EmailQueryMap;
 use super::text::{push_text, strip_subject_prefix};
 use crate::email::za_search::za_resolve_condition;
@@ -12,13 +13,20 @@ use compact_str::ToCompactString;
 use email::{
     cache::email::{MessageAccess, MessageCacheAccess, SearchOperator, thread_keywords},
     message::za::search::threads::za_thread_keywords,
+=======
+use common::MessageStoreCache;
+use compact_str::ToCompactString;
+use email::{
+    cache::email::MessageAccess,
+    message::query::{MailCondition, MailFilter, MailTextField, QueryFilter, ThreadKeywordMatch},
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 };
 use jmap_proto::{
     method::query::Filter,
     object::email::{EmailFilter, EmailQueryFilter},
 };
-use mail_parser::HeaderName;
 use nlp::language::Language;
+<<<<<<< HEAD
 use std::ops::RangeInclusive;
 use store::{
     ahash::AHashSet,
@@ -521,44 +529,80 @@ pub(super) fn push_condition(
         EmailFilter::Text(text) => {
             let (text, language) = Language::detect(text, default_language);
             push_text(filters, &strip_subject_prefix(&text), language);
+=======
+use store::roaring::RoaringBitmap;
+
+pub(super) fn parse_filter(
+    filters: Vec<Filter<EmailQueryFilter>>,
+    cache: &MessageStoreCache,
+    access: MessageAccess,
+    mut metadata_matches: impl Iterator<Item = RoaringBitmap>,
+    default_language: Language,
+) -> trc::Result<Option<QueryFilter>> {
+    let mut mail_filters = Vec::with_capacity(filters.len());
+    for filter in filters {
+        mail_filters.push(match filter {
+            Filter::Property(EmailQueryFilter::Email(condition)) => {
+                MailFilter::Condition(mail_condition(condition)?)
+            }
+            Filter::Property(EmailQueryFilter::Metadata(_)) => MailFilter::Condition(
+                MailCondition::DocumentSet(metadata_matches.next().unwrap_or_default()),
+            ),
+            Filter::And => MailFilter::And,
+            Filter::Or => MailFilter::Or,
+            Filter::Not => MailFilter::Not,
+            Filter::Close => MailFilter::Close,
+        });
+    }
+    Ok(QueryFilter::parse(
+        mail_filters,
+        cache,
+        access,
+        default_language,
+    ))
+}
+
+pub(super) fn mail_condition(condition: EmailFilter) -> trc::Result<MailCondition> {
+    Ok(match condition {
+        EmailFilter::InMailbox(id) => MailCondition::InMailbox(id.document_id()),
+        EmailFilter::InMailboxOtherThan(ids) => {
+            MailCondition::InMailboxOtherThan(ids.iter().map(|id| id.document_id()).collect())
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
         }
-        EmailFilter::From(text) => filters.push(SearchFilter::has_text(
-            EmailSearchField::From,
-            text,
-            Language::None,
-        )),
-        EmailFilter::To(text) => filters.push(SearchFilter::has_text(
-            EmailSearchField::To,
-            text,
-            Language::None,
-        )),
-        EmailFilter::Cc(text) => filters.push(SearchFilter::has_text(
-            EmailSearchField::Cc,
-            text,
-            Language::None,
-        )),
-        EmailFilter::Bcc(text) => filters.push(SearchFilter::has_text(
-            EmailSearchField::Bcc,
-            text,
-            Language::None,
-        )),
-        EmailFilter::Subject(text) => filters.push(SearchFilter::has_text_detect(
-            EmailSearchField::Subject,
-            strip_subject_prefix(&text),
-            default_language,
-        )),
-        EmailFilter::Body(text) => filters.push(SearchFilter::has_text_detect(
-            EmailSearchField::Body,
-            text,
-            default_language,
-        )),
+        EmailFilter::InThread(id) => MailCondition::InThread(id.document_id()),
+        EmailFilter::Before(date) => MailCondition::ReceivedBefore(date.timestamp()),
+        EmailFilter::After(date) => MailCondition::ReceivedAfter(date.timestamp()),
+        EmailFilter::SentBefore(date) => MailCondition::SentBefore(date.timestamp()),
+        EmailFilter::SentAfter(date) => MailCondition::SentAfter(date.timestamp()),
+        EmailFilter::MinSize(size) => MailCondition::MinSize(size),
+        EmailFilter::MaxSize(size) => MailCondition::MaxSize(size),
+        EmailFilter::HasKeyword(keyword) => MailCondition::HasKeyword(keyword),
+        EmailFilter::NotKeyword(keyword) => MailCondition::NotKeyword(keyword),
+        EmailFilter::HasAttachment(has_attachment) => MailCondition::HasAttachment(has_attachment),
+        EmailFilter::AllInThreadHaveKeyword(keyword) => {
+            MailCondition::ThreadKeyword(keyword, ThreadKeywordMatch::All)
+        }
+        EmailFilter::SomeInThreadHaveKeyword(keyword) => {
+            MailCondition::ThreadKeyword(keyword, ThreadKeywordMatch::Some)
+        }
+        EmailFilter::NoneInThreadHaveKeyword(keyword) => {
+            MailCondition::ThreadKeyword(keyword, ThreadKeywordMatch::None)
+        }
+        EmailFilter::Text(text) => MailCondition::Text(MailTextField::Any, text),
+        EmailFilter::From(text) => MailCondition::Text(MailTextField::From, text),
+        EmailFilter::To(text) => MailCondition::Text(MailTextField::To, text),
+        EmailFilter::Cc(text) => MailCondition::Text(MailTextField::Cc, text),
+        EmailFilter::Bcc(text) => MailCondition::Text(MailTextField::Bcc, text),
+        EmailFilter::Subject(text) => MailCondition::Text(MailTextField::Subject, text),
+        EmailFilter::Body(text) => MailCondition::Text(MailTextField::Body, text),
         EmailFilter::Header(header) => {
             let mut header = header.into_iter();
-            let header_name = header.next().ok_or_else(|| {
+            let name = header.next().ok_or_else(|| {
                 trc::JmapEvent::InvalidArguments
                     .into_err()
                     .details("Header name is missing.")
             })?;
+<<<<<<< HEAD
 
             match (HeaderName::parse(header_name), header.next()) {
                 (Some(HeaderName::Subject), Some(value)) => {
@@ -707,41 +751,17 @@ pub(super) fn push_condition(
             filters.push(SearchFilter::is_in_set(RoaringBitmap::from_iter(
                 cache.with_keyword(&keyword).map(|item| item.document_id()),
             )));
+=======
+            MailCondition::Header(name, header.next())
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
         }
         EmailFilter::Id(ids) => {
-            let mut set = RoaringBitmap::new();
-            for id in ids {
-                set.insert(id.document_id());
-            }
-            filters.push(SearchFilter::is_in_set(set));
+            MailCondition::DocumentSet(ids.iter().map(|id| id.document_id()).collect())
         }
-        EmailFilter::SentBefore(date) => {
-            filters.push(SearchFilter::is_in_set(RoaringBitmap::from_iter(
-                cache
-                    .sent(date.timestamp(), SearchOperator::LowerThan)
-                    .map(|m| m.document_id()),
-            )))
-        }
-        EmailFilter::SentAfter(date) => {
-            filters.push(SearchFilter::is_in_set(RoaringBitmap::from_iter(
-                cache
-                    .sent(date.timestamp(), SearchOperator::GreaterThan)
-                    .map(|m| m.document_id()),
-            )))
-        }
-        EmailFilter::InThread(id) => {
-            filters.push(SearchFilter::is_in_set(RoaringBitmap::from_iter(
-                cache
-                    .in_thread(id.document_id())
-                    .map(|item| item.document_id()),
-            )))
-        }
-        other => {
+        other @ EmailFilter::_T(_) => {
             return Err(trc::JmapEvent::UnsupportedFilter
                 .into_err()
                 .details(other.to_compact_string()));
         }
-    }
-
-    Ok(())
+    })
 }

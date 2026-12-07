@@ -7,18 +7,24 @@
 use super::{ImapContext, IntoImapError, ToModSeq};
 use crate::core::{MailboxId, Row, SelectedMailbox, Session, SessionData};
 use common::{
-    MAX_RECEIVED_AT,
-    auth::BuildAccessToken,
-    ipc::{EmailPush, PushNotification},
-    network::SessionStream,
+    MAX_RECEIVED_AT, auth::BuildAccessToken, ipc::PushNotification, network::SessionStream,
 };
+<<<<<<< HEAD
 use email::message::{
     ingest::{
+=======
+use email::{
+    mailbox::JUNK_ID,
+    message::ingest::{
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
         IngestEmail, IngestSource, IngestedEmail,
         group::{IngestGroup, ThreadKey},
         recheck::ThreadRecheck,
     },
+<<<<<<< HEAD
     za::search::ensure::ZaSearchEnsure,
+=======
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 };
 use imap_proto::{
     Command, ResponseCode, StatusResponse,
@@ -208,6 +214,7 @@ impl<T: SessionStream> SessionData<T> {
                     .received_at
                     .map(|received_at| received_at.clamp(0, MAX_RECEIVED_AT as i64) as u64);
 
+<<<<<<< HEAD
                 let key = match &parsed {
                     Some(parsed) if grouping => ThreadKey::new(parsed),
                     _ => ThreadKey::default(),
@@ -258,6 +265,49 @@ impl<T: SessionStream> SessionData<T> {
                     &mut last_change_id,
                 ),
                 Err(err) => return Err(append_error(err)),
+=======
+            let train_classifier = mailbox_id == JUNK_ID
+                || keywords
+                    .iter()
+                    .any(|k| matches!(k, Keyword::Junk | Keyword::NotJunk));
+            let key = match &parsed {
+                Some(parsed) if grouping => ThreadKey::new(parsed),
+                _ => ThreadKey::default(),
+            };
+            if group.must_flush_before(message.message.len()) {
+                match group.flush(&self.server).await {
+                    Ok(emails) => appended(
+                        emails,
+                        account_id,
+                        recheck,
+                        &mut created,
+                        &mut last_change_id,
+                    ),
+                    Err(err) => return Err(append_error(err).id(arguments.tag)),
+                }
+            }
+
+            if let Err(err) = group
+                .ingest(
+                    &self.server,
+                    IngestEmail {
+                        raw_message: &message.message,
+                        message: parsed.as_ref(),
+                        blob_hash: None,
+                        access_token: &access_token,
+                        mailbox_ids: vec![mailbox_id],
+                        keywords,
+                        received_at,
+                        source: IngestSource::Imap { train_classifier },
+                        metadata: None,
+                        session_id: self.session_id,
+                    },
+                    key,
+                )
+                .await
+            {
+                return Err(append_error(err).id(arguments.tag));
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
             }
             Ok::<_, trc::Error>(())
         }
@@ -273,28 +323,15 @@ impl<T: SessionStream> SessionData<T> {
 
         // Broadcast changes
         if let Some(change_id) = last_change_id {
-            if created.is_empty() {
-                self.server
-                    .broadcast_push_notification(PushNotification::StateChange(
-                        StateChange::new(account_id)
-                            .with_change_id(change_id)
-                            .with_change(DataType::EmailDelivery)
-                            .with_change(DataType::Email)
-                            .with_change(DataType::Mailbox)
-                            .with_change(DataType::Thread),
-                    ))
-                    .await;
-            } else {
-                for row in &created {
-                    self.server
-                        .broadcast_push_notification(PushNotification::EmailPush(EmailPush {
-                            account_id,
-                            email_id: row.id,
-                            change_id,
-                        }))
-                        .await;
-                }
-            }
+            self.server
+                .broadcast_push_notification(PushNotification::StateChange(
+                    StateChange::new(account_id)
+                        .with_change_id(change_id)
+                        .with_change(DataType::Email)
+                        .with_change(DataType::Mailbox)
+                        .with_change(DataType::Thread),
+                ))
+                .await;
         }
 
         trc::event!(

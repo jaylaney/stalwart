@@ -17,6 +17,7 @@ use crate::{
     },
 };
 use common::storage::blob::FetchedBlob;
+<<<<<<< HEAD
 use common::{
     MAX_RECEIVED_AT, Server,
     auth::AccessToken,
@@ -24,6 +25,9 @@ use common::{
     za::mail::za_keyless_refusal,
 };
 use email::message::za::search::snapshot::{ZaSnapshotFetch, za_no_map_error};
+=======
+use common::{MAX_RECEIVED_AT, Server, auth::AccessToken, ipc::PushNotification};
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 use email::{
     cache::{MessageCacheFetch, mailbox::MailboxCacheAccess},
     mailbox::JUNK_ID,
@@ -42,7 +46,12 @@ use jmap_proto::{
 };
 use mail_parser::MessageParser;
 use std::future::Future;
-use types::{acl::Acl, id::Id, keyword::Keyword};
+use types::{
+    acl::Acl,
+    id::Id,
+    keyword::Keyword,
+    type_state::{DataType, StateChange},
+};
 use utils::map::vec_map::VecMap;
 
 pub trait EmailImport: Sync + Send {
@@ -123,7 +132,6 @@ impl EmailImport for Server {
             session.session_id,
         );
         let mut last_change_id = None;
-        let mut delivered = Vec::with_capacity(request.emails.len());
         let mut recheck = ThreadRecheck::default();
         let grouping = request.emails.len() > 1;
         'outer: for (id, email) in request.emails {
@@ -242,7 +250,6 @@ impl EmailImport for Server {
                     &mut response,
                     &mut recheck,
                     &mut last_change_id,
-                    &mut delivered,
                     account_id,
                     post_write.as_deref_mut(),
                 )
@@ -273,7 +280,6 @@ impl EmailImport for Server {
                 &mut response,
                 &mut recheck,
                 &mut last_change_id,
-                &mut delivered,
                 account_id,
                 post_write.as_deref_mut(),
             ) {
@@ -288,7 +294,6 @@ impl EmailImport for Server {
             &mut response,
             &mut recheck,
             &mut last_change_id,
-            &mut delivered,
             account_id,
             post_write.as_deref_mut(),
         )
@@ -301,6 +306,7 @@ impl EmailImport for Server {
 
         // Update state
         if let Some(change_id) = last_change_id {
+<<<<<<< HEAD
             for email_id in delivered {
                 self.broadcast_push_notification(PushNotification::EmailPush(EmailPush {
                     account_id,
@@ -310,6 +316,16 @@ impl EmailImport for Server {
                 .await;
             }
         }
+=======
+            self.broadcast_push_notification(PushNotification::StateChange(
+                StateChange::new(account_id)
+                    .with_change_id(change_id)
+                    .with_change(DataType::Email)
+                    .with_change(DataType::Mailbox)
+                    .with_change(DataType::Thread),
+            ))
+            .await;
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 
         if let Some(keys) = access_token.za_keys_for(account_id) {
             let snapshot = self
@@ -336,11 +352,11 @@ async fn flush(
     response: &mut ImportEmailResponse,
     recheck: &mut ThreadRecheck,
     last_change_id: &mut Option<u64>,
-    delivered: &mut Vec<u32>,
     account_id: u32,
     post_write: Option<&mut PostWriteCall<'_>>,
 ) -> trc::Result<()> {
     grouped.flush(server).await?;
+<<<<<<< HEAD
     record(
         grouped,
         response,
@@ -350,6 +366,9 @@ async fn flush(
         account_id,
         post_write,
     )
+=======
+    record(grouped, response, recheck, last_change_id, account_id)
+>>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 }
 
 fn record(
@@ -357,7 +376,6 @@ fn record(
     response: &mut ImportEmailResponse,
     recheck: &mut ThreadRecheck,
     last_change_id: &mut Option<u64>,
-    delivered: &mut Vec<u32>,
     account_id: u32,
     post_write: Option<&mut PostWriteCall<'_>>,
 ) -> trc::Result<()> {
@@ -369,7 +387,6 @@ fn record(
             Ok(mut email) => {
                 recheck.push(account_id, &mut email);
                 *last_change_id = Some(email.change_id);
-                delivered.push(email.document_id);
                 response
                     .created
                     .append(id, ingested_into_object(email).into());
