@@ -40,3 +40,25 @@ fn gzipped_static_pages_are_in_sync() {
         );
     }
 }
+
+#[test]
+fn jmap_trace_withholds_passkey_options_and_ambiguous_requests() {
+    for body in [
+        r#"{"methodCalls":[["x:Passkey/registrationOptions",{"currentSecret":"trace-canary"},"0"]]}"#,
+        r#"{"methodCalls":[["Core/echo",{"text":"ordinary-canary"},"0"],["x:\u0050asskey\/registrationOptions",{"currentSecret":"trace-canary"},"1"]]}"#,
+        r#"{"methodCalls":[["x:Passkey/registrationOptions",{"currentSecret":"trace-canary"},"0"]],"methodCalls":[["Core/echo",{},"1"]]}"#,
+        r#"{"methodCalls":[["x:Passkey/registrationOptions",{"currentSecret":"trace-canary"}"#,
+    ] {
+        assert!(!super::jmap_request_trace_allowed(body.as_bytes()));
+    }
+}
+
+#[test]
+fn jmap_trace_keeps_unrelated_requests() {
+    for body in [
+        r#"{"methodCalls":[["Core/echo",{"text":"ordinary-canary"},"0"]]}"#,
+        r#"{"methodCalls":[["Core/echo",{"text":"x:Passkey/registrationOptions"},"0"],["Mailbox/get",{},"1"]]}"#,
+    ] {
+        assert!(super::jmap_request_trace_allowed(body.as_bytes()));
+    }
+}

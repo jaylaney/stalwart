@@ -39,6 +39,7 @@ members = [
     "crates/s3",
     "crates/crypto",
     "tests",
+    "tests/passkey-client",
 ]
 default-members = [
     "crates/main",

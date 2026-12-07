@@ -134,9 +134,19 @@
 //!   spec 6.1's provisioning fence).
 //! - `COPY_PAUSE`: in `copy_message` right after the destination account
 //!   read, keyed by the destination (`email::message::copy`).
+//! - `SETUP_TOKEN_ACCOUNT_PAUSE`: after setup-token reads the Account and
+//!   checks eligibility, before it reads the pending vault.
+//! - `SETUP_TOKEN_WITHDRAW_PAUSE`: after a withdrawal attempt reads the
+//!   markerless Account, before its conditional delete.
 //! - `SETUP_TOKEN_PAUSE`: in `setup-token` after its first emptiness check
 //!   and immediately before the pending record's write, keyed by the
 //!   account (`http::api::vault`, mail spec 6.1's recheck).
+//! - `SETUP_TOKEN_MARKER_PAUSE`: after the post-pending emptiness check and
+//!   before the revision-checked Account marker write, keyed by the account.
+//! - `PASSKEY_REGISTRATION_PAUSE`: after an ordinary registration has been
+//!   validated and before its revision-checked Account write.
+//! - `MASKED_REGISTRY_COMMIT_PAUSE`: immediately before a masked registry
+//!   mutation's fenced write, keyed by the target owner.
 //! - `FORCE_SQL_STORE`: `setup-token` answers as on PostgreSQL or MySQL
 //!   (mail spec 6.1).
 //! - `INDEX_WRITE_PAUSE`: in the index worker after a pass's documents are
@@ -327,6 +337,11 @@ pub static INGEST_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 pub static COPY_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 
 pub static SETUP_TOKEN_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+static SETUP_TOKEN_ACCOUNT_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+static SETUP_TOKEN_WITHDRAW_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+static SETUP_TOKEN_MARKER_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+static PASSKEY_REGISTRATION_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+static MASKED_REGISTRY_COMMIT_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 
 pub static INDEX_WRITE_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 
@@ -521,6 +536,26 @@ pub fn set_setup_token_pause(pause: Option<Arc<Pause>>) {
     set_slot(&SETUP_TOKEN_PAUSE, pause);
 }
 
+pub fn set_setup_token_account_pause(pause: Option<Arc<Pause>>) {
+    set_slot(&SETUP_TOKEN_ACCOUNT_PAUSE, pause);
+}
+
+pub fn set_setup_token_withdraw_pause(pause: Option<Arc<Pause>>) {
+    set_slot(&SETUP_TOKEN_WITHDRAW_PAUSE, pause);
+}
+
+pub fn set_setup_token_marker_pause(pause: Option<Arc<Pause>>) {
+    set_slot(&SETUP_TOKEN_MARKER_PAUSE, pause);
+}
+
+pub fn set_passkey_registration_pause(pause: Option<Arc<Pause>>) {
+    set_slot(&PASSKEY_REGISTRATION_PAUSE, pause);
+}
+
+pub fn set_masked_registry_commit_pause(pause: Option<Arc<Pause>>) {
+    set_slot(&MASKED_REGISTRY_COMMIT_PAUSE, pause);
+}
+
 pub fn set_index_write_pause(pause: Option<Arc<Pause>>) {
     set_slot(&INDEX_WRITE_PAUSE, pause);
 }
@@ -692,6 +727,26 @@ pub async fn copy_pause_point(to_account_id: u32) {
 
 pub async fn setup_token_pause_point(account_id: u32) {
     wait(take_for(&SETUP_TOKEN_PAUSE, account_id)).await;
+}
+
+pub async fn setup_token_account_pause_point(account_id: u32) {
+    wait(take_for(&SETUP_TOKEN_ACCOUNT_PAUSE, account_id)).await;
+}
+
+pub async fn setup_token_withdraw_pause_point(account_id: u32) {
+    wait(take_for(&SETUP_TOKEN_WITHDRAW_PAUSE, account_id)).await;
+}
+
+pub async fn setup_token_marker_pause_point(account_id: u32) {
+    wait(take_for(&SETUP_TOKEN_MARKER_PAUSE, account_id)).await;
+}
+
+pub async fn passkey_registration_pause_point(account_id: u32) {
+    wait(take_for(&PASSKEY_REGISTRATION_PAUSE, account_id)).await;
+}
+
+pub async fn masked_registry_commit_pause_point(owner_id: u32) {
+    wait(take_for(&MASKED_REGISTRY_COMMIT_PAUSE, owner_id)).await;
 }
 
 pub async fn index_write_pause_point(account_id: u32) {

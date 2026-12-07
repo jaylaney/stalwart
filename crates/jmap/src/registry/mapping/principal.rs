@@ -96,6 +96,13 @@ pub async fn validate_account(
                 .is_some_and(|c| c.secret == vault::ZA_MARKER)
                 && account.credentials != old_account.credentials
             {
+                if account.credentials.values().any(|credential| {
+                    matches!(credential, Credential::Passkey(passkey) if !old_account
+                        .passkeys()
+                        .any(|old| old.credential_id == passkey.credential_id))
+                }) {
+                    return Ok(Err(passkey_creation_error()));
+                }
                 return Ok(Err(SetError::forbidden().with_description(
                     "This account's credentials are managed by the zero-access account API (/api/vault).",
                 )));
@@ -358,10 +365,14 @@ async fn validate_credential_creation(
                     "Secondary credentials cannot be set directly.",
                 )))
         }
-        Credential::Passkey(_) => Ok(Err(SetError::invalid_properties()
-            .with_property(Property::Credentials)
-            .with_description("Passkeys can only be registered by the account owner."))),
+        Credential::Passkey(_) => Ok(Err(passkey_creation_error())),
     }
+}
+
+fn passkey_creation_error() -> SetError<Property> {
+    SetError::invalid_properties()
+        .with_property(Property::Credentials)
+        .with_description("Passkeys can only be registered by the account owner.")
 }
 
 #[cfg_attr(not(feature = "enterprise"), allow(unused_variables))]

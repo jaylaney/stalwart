@@ -6,6 +6,12 @@ The inherited [CHANGELOG.md](CHANGELOG.md) records upstream Stalwart history.
 
 ## Unreleased
 
+Removing a passkey from an ordinary account triggers best-effort revocation of all the account's
+OAuth grants, including grants issued after signing in with a password or a different passkey.
+Apps using revoked grants will ask you to sign in again. If grant cleanup encounters a storage
+error, the server logs it and can still report that the passkey was removed. Any grants left in
+the store can remain usable.
+
 ## 0.4.0-beta.1 — 2026-11-21
 
 Immutable tag: `fork-v0.4.0-beta.1`; GitHub prerelease title `release-0.4.0-beta-1`. A limited

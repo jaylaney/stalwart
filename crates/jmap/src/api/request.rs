@@ -67,14 +67,12 @@ use email::message::{
 };
 use groupware::calendar::drain::ZaDrain;
 use http_proto::HttpSessionData;
-#[cfg(feature = "test_mode")]
-use jmap_proto::request::method::MethodFunction;
 use jmap_proto::{
     request::{
         Call, CopyRequestMethod, GetRequestMethod, INVALID_ACCOUNT_ID, ParseRequestMethod,
         QueryRequestMethod, Request, RequestMethod, SetRequestMethod,
         capability::{Capability, CapabilityIds},
-        method::{MethodName, MethodObject},
+        method::{MethodFunction, MethodName, MethodObject},
     },
     response::{CopyResponseMethod, Response, ResponseMethod, SetResponseMethod},
 };
@@ -116,6 +114,14 @@ impl<'a> PostWriteCall<'a> {
             server.za_search_pass_hook(keys.account_id, keys).await;
         }
     }
+}
+
+pub fn is_passkey_registration_options(method: MethodName) -> bool {
+    method
+        == MethodName::new(
+            MethodObject::Registry(registry::schema::prelude::ObjectType::Passkey),
+            MethodFunction::RegistrationOptions,
+        )
 }
 
 pub(crate) fn is_mail_method(obj: MethodObject) -> bool {
@@ -252,7 +258,7 @@ impl RequestHandler for Server {
                     post_write.attempt(self).await;
                 }
                 let method_error = error.clone();
-                let error = za_method_error_for_trace(self, access_token, error).await;
+                let error = za_method_error_for_trace(self, access_token, call.name, error).await;
 
                 trc::error!(error.span_id(session.session_id));
 
@@ -403,7 +409,8 @@ impl RequestHandler for Server {
                             post_write.attempt(self).await;
                         }
                         let method_error = error.clone();
-                        let error = za_method_error_for_trace(self, access_token, error).await;
+                        let error =
+                            za_method_error_for_trace(self, access_token, call.name, error).await;
 
                         trc::error!(
                             error
@@ -1123,15 +1130,21 @@ pub(crate) async fn za_jmap_untraced(server: &Server, account_id: u32) -> bool {
 /// Spec section 10, "Traces": the five method errors whose details carry
 /// free text derived from the request (the argument parser's error echoes
 /// the arguments, an unknown method its name, an invalid result reference
-/// its call id or path) are traced for a key account with a fixed reason
-/// instead.
-/// The client still receives the detailed error.
+/// its call id or path) are traced for a key account with a fixed reason.
+/// Registration options can contain credentials on any account, so their
+/// trace always uses a fixed reason. The client keeps the detailed error.
 async fn za_method_error_for_trace(
     server: &Server,
     access_token: &AccessToken,
+    method: MethodName,
     error: trc::Error,
 ) -> trc::Error {
     let event_type = error.event_type();
+    if is_passkey_registration_options(method) {
+        return event_type
+            .into_err()
+            .reason("Passkey registration options failed");
+    }
     if matches!(
         event_type,
         trc::EventType::Jmap(

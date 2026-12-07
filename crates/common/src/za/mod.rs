@@ -130,6 +130,27 @@ pub async fn setup_token_pause_point(account_id: u32) {
     let _ = account_id;
 }
 
+pub async fn setup_token_account_pause_point(account_id: u32) {
+    #[cfg(feature = "test_mode")]
+    test_hooks::setup_token_account_pause_point(account_id).await;
+    #[cfg(not(feature = "test_mode"))]
+    let _ = account_id;
+}
+
+pub async fn setup_token_withdraw_pause_point(account_id: u32) {
+    #[cfg(feature = "test_mode")]
+    test_hooks::setup_token_withdraw_pause_point(account_id).await;
+    #[cfg(not(feature = "test_mode"))]
+    let _ = account_id;
+}
+
+pub async fn setup_token_marker_pause_point(account_id: u32) {
+    #[cfg(feature = "test_mode")]
+    test_hooks::setup_token_marker_pause_point(account_id).await;
+    #[cfg(not(feature = "test_mode"))]
+    let _ = account_id;
+}
+
 /// Mail ruling R55: the training sample's pause point
 /// (`test_hooks::TRAIN_PAUSE`); a forwarder for the email crate's test
 /// builds, as above.

@@ -196,7 +196,12 @@ impl WebSocketHandler for Server {
                                                 err
                                             };
                                             let response = WebSocketRequestError::from(err.to_request_error()).to_json();
-                                            trc::error!(err.details("Failed to parse WebSocket message").span_id(session.session_id));
+                                            let trace = if err.matches(trc::EventType::Jmap(JmapEvent::NotRequest)) {
+                                                JmapEvent::NotRequest.into_err()
+                                            } else {
+                                                err
+                                            };
+                                            trc::error!(trace.details("Failed to parse WebSocket message").span_id(session.session_id));
                                             response
                                         },
                                     };

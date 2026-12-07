@@ -9,7 +9,7 @@ use crate::{
     registry::{
         mapping::{
             RegistryGetResponse, RegistryQueryResponse, RegistrySetResponse,
-            passkey::{passkey_get, passkey_set},
+            passkey::{ZA_PASSKEY_CREATION_REFUSED, passkey_get, passkey_set},
             principal::build_set_error,
             public_key::PublicKeyManagement,
         },
@@ -18,6 +18,7 @@ use crate::{
     },
 };
 use common::{
+    Server,
     auth::{
         AccessToken, Permissions,
         credential::{ApiKey, AppPassword},
@@ -56,16 +57,26 @@ use trc::AddContext;
 use types::id::Id;
 use utils::map::vec_map::VecMap;
 
+async fn read_account(
+    server: &Server,
+    id: Id,
+    object_type: ObjectType,
+) -> trc::Result<Option<Object>> {
+    if object_type == ObjectType::Passkey {
+        server.za_read_account(id.document_id()).await
+    } else {
+        server
+            .registry()
+            .get(ObjectId::new(ObjectType::Account, id))
+            .await
+    }
+}
+
 pub(crate) async fn account_set(
     mut set: RegistrySetResponse<'_>,
 ) -> trc::Result<RegistrySetResponse<'_>> {
     let item_id = Id::from(set.account_id);
-    let Some(object) = set
-        .server
-        .registry()
-        .get(ObjectId::new(ObjectType::Account, item_id))
-        .await?
-    else {
+    let Some(object) = read_account(set.server, item_id, set.object_type).await? else {
         set.fail_all(SetError::not_found());
         return Ok(set);
     };
@@ -688,7 +699,11 @@ pub(crate) async fn account_set(
         let object = Object::new(Account::User(account).into());
         let old_object = Object::with_revision(Account::User(old_account.clone()).into(), revision);
 
-        match set
+        #[cfg(feature = "test_mode")]
+        if set.object_type == ObjectType::Passkey && !set.response.created.is_empty() {
+            common::za::test_hooks::passkey_registration_pause_point(set.account_id).await;
+        }
+        let error = match set
             .server
             .registry()
             .write(RegistryWrite::Update {
@@ -696,41 +711,37 @@ pub(crate) async fn account_set(
                 id: item_id,
                 old_object: &old_object,
             })
-            .await?
+            .await
         {
-            RegistryWriteResult::Success(_) => {
-                // Invalidate caches
+            Ok(RegistryWriteResult::Success(_)) => {
                 set.server.invalidate_caches(cache_invalidator).await?;
+                return Ok(set);
             }
-            err => {
-                let err = map_write_error(err);
-                let failed_create = set
-                    .response
-                    .created
-                    .into_keys()
-                    .map(|id| (id, err.clone()))
-                    .collect::<Vec<_>>();
-                let failed_update = set
-                    .response
-                    .updated
-                    .into_keys()
-                    .map(|id| (MaybeInvalid::Value(id), err.clone()))
-                    .collect::<Vec<_>>();
-                let failed_delete = set
-                    .response
-                    .destroyed
-                    .into_iter()
-                    .map(|id| (MaybeInvalid::Value(id), err.clone()))
-                    .collect::<Vec<_>>();
+            Ok(err) => map_write_error(err),
+            Err(err)
+                if err.is_assertion_failure()
+                    && set.object_type == ObjectType::Passkey
+                    && !set.response.created.is_empty()
+                    && set.server.za_is_protected_account(set.account_id).await? =>
+            {
+                // Setup's marker and passkey registration update the same Account.
+                SetError::forbidden().with_description(ZA_PASSKEY_CREATION_REFUSED)
+            }
+            Err(err) => return Err(err),
+        };
+        let failed_create = std::mem::take(&mut set.response.created)
+            .into_keys()
+            .map(|id| (id, error.clone()));
+        let failed_update = std::mem::take(&mut set.response.updated)
+            .into_keys()
+            .map(|id| (MaybeInvalid::Value(id), error.clone()));
+        let failed_delete = std::mem::take(&mut set.response.destroyed)
+            .into_iter()
+            .map(|id| (MaybeInvalid::Value(id), error.clone()));
 
-                set.response.not_created.extend(failed_create);
-                set.response.not_updated.extend(failed_update);
-                set.response.not_destroyed.extend(failed_delete);
-                set.response.created = Default::default();
-                set.response.updated = Default::default();
-                set.response.destroyed = Default::default();
-            }
-        }
+        set.response.not_created.extend(failed_create);
+        set.response.not_updated.extend(failed_update);
+        set.response.not_destroyed.extend(failed_delete);
     }
 
     Ok(set)
@@ -739,11 +750,10 @@ pub(crate) async fn account_set(
 pub(crate) async fn account_get(
     mut get: RegistryGetResponse<'_>,
 ) -> trc::Result<RegistryGetResponse<'_>> {
-    let Some(Account::User(account)) = get
-        .server
-        .registry()
-        .object::<Account>(get.account_id.into())
-        .await?
+    let Some(Account::User(account)) =
+        read_account(get.server, get.account_id.into(), get.object_type)
+            .await?
+            .map(Account::from)
     else {
         return Ok(get.not_found_any());
     };

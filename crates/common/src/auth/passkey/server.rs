@@ -103,11 +103,19 @@ impl Server {
                 .reason("Passkey challenge expired or already used"));
         }
 
+        if self.za_is_protected_account(account_id).await? {
+            return Err(trc::AuthEvent::Failed
+                .into_err()
+                .ctx(trc::Key::AccountId, account_id)
+                .ctx(trc::Key::SpanId, session_id)
+                .reason("Passkey sign-in is unavailable for zero-access accounts"));
+        }
+
         let Some(account) = self
-            .registry()
-            .object::<structs::Account>(account_id.into())
+            .za_read_account(account_id)
             .await?
-            .and_then(|account| account.into_user())
+            .map(structs::Account::from)
+            .and_then(structs::Account::into_user)
         else {
             trc::event!(
                 Auth(trc::AuthEvent::Failed),

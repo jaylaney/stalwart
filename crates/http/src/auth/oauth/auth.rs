@@ -723,7 +723,15 @@ async fn authenticate_login(
                 .authenticate_passkey(&assertion, &rp, session.remote_ip, session.session_id)
                 .await
             {
-                Ok(PasskeySignIn::Authenticated(access_token)) => (access_token, None),
+                Ok(PasskeySignIn::Authenticated(access_token)) => {
+                    if server
+                        .za_is_protected_account(access_token.account_id())
+                        .await?
+                    {
+                        return Ok(Err(LoginResponse::Failure));
+                    }
+                    (access_token, None)
+                }
                 Ok(PasskeySignIn::UnknownCredential) => {
                     return Ok(Err(LoginResponse::PasskeyUnknown));
                 }

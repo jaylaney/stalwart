@@ -73,7 +73,7 @@ use store::{
     write::BatchBuilder,
 };
 use trc::AddContext;
-use types::id::Id;
+use types::{collection::Collection, field::PrincipalField, id::Id};
 use utils::{map::vec_map::VecMap, outbound::OutboundPolicy};
 // SPDX-SnippetBegin
 // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
@@ -290,6 +290,17 @@ async fn registry_object_set(
                     }
                 }
             }
+        }
+
+        let masked_owner = masked_email_owner(match &modification {
+            Modification::Create { .. } => &new_object,
+            Modification::Update { object, .. } => object,
+        });
+        if let Some(owner_id) = masked_owner
+            && server.za_is_protected_account(owner_id).await?
+        {
+            set.failed(modification, masked_email_forbidden());
+            continue;
         }
 
         // Validate objects
@@ -526,45 +537,40 @@ async fn registry_object_set(
         }
 
         // Save object
-        let result = match &modification {
+        let write = match &modification {
             Modification::Create { client_id, object } => {
                 if let Some(object) = object {
                     if object.inner != new_object.inner {
-                        server
-                            .registry()
-                            .write(RegistryWrite::update(Id::singleton(), &new_object, object))
-                            .await?
+                        RegistryWrite::update(Id::singleton(), &new_object, object)
                     } else {
                         set.response.created(client_id.to_string(), Id::singleton());
                         continue;
                     }
                 } else {
-                    server
-                        .registry()
-                        .write(RegistryWrite::Insert {
-                            object: &new_object,
-                            id: response.id,
-                        })
-                        .await?
+                    RegistryWrite::Insert {
+                        object: &new_object,
+                        id: response.id,
+                    }
                 }
             }
             Modification::Update { id, object } => {
                 if object.inner != new_object.inner {
                     if !(is_singleton && object.revision == 0) {
-                        server
-                            .registry()
-                            .write(RegistryWrite::update(*id, &new_object, object))
-                            .await?
+                        RegistryWrite::update(*id, &new_object, object)
                     } else {
-                        server
-                            .registry()
-                            .write(RegistryWrite::insert(&new_object))
-                            .await?
+                        RegistryWrite::insert(&new_object)
                     }
                 } else {
                     set.response.updated.append(*id, None);
                     continue;
                 }
+            }
+        };
+        let result = match save_registry_object(server, write, masked_owner).await? {
+            Ok(result) => result,
+            Err(err) => {
+                set.failed(modification, err);
+                continue;
             }
         };
 
@@ -663,19 +669,33 @@ async fn registry_object_set(
                 continue;
             }
 
-            match server
-                .registry()
-                .write(RegistryWrite::Delete {
-                    object_id,
-                    object: Some(&object),
-                    allowed_orphan_types: if object_type == ObjectType::Account {
-                        ACCOUNT_ORPHAN_TYPES
-                    } else {
-                        &[]
-                    },
-                })
-                .await?
+            let masked_owner = masked_email_owner(&object);
+            if let Some(owner_id) = masked_owner
+                && server.za_is_protected_account(owner_id).await?
             {
+                set.response
+                    .not_destroyed
+                    .append(id, masked_email_forbidden());
+                continue;
+            }
+
+            let write = RegistryWrite::Delete {
+                object_id,
+                object: Some(&object),
+                allowed_orphan_types: if object_type == ObjectType::Account {
+                    ACCOUNT_ORPHAN_TYPES
+                } else {
+                    &[]
+                },
+            };
+            let result = match save_registry_object(server, write, masked_owner).await? {
+                Ok(result) => result,
+                Err(err) => {
+                    set.response.not_destroyed.append(id, err);
+                    continue;
+                }
+            };
+            match result {
                 RegistryWriteResult::Success(_) => {
                     if let ObjectInner::Account(account) = &object.inner {
                         for sharee_id in server
@@ -713,6 +733,46 @@ async fn registry_object_set(
     server.invalidate_caches(cache_invalidator).await?;
 
     Ok(set.into_response())
+}
+
+fn masked_email_owner(object: &Object) -> Option<u32> {
+    match &object.inner {
+        ObjectInner::MaskedEmail(masked) => Some(masked.account_id.document_id()),
+        _ => None,
+    }
+}
+
+fn masked_email_forbidden() -> SetError<Property> {
+    SetError::forbidden()
+        .with_description("Masked addresses are unavailable for zero-access accounts.")
+}
+
+async fn save_registry_object(
+    server: &Server,
+    write: RegistryWrite<'_>,
+    masked_owner: Option<u32>,
+) -> trc::Result<Result<RegistryWriteResult, SetError<Property>>> {
+    let registry = server.registry();
+    let Some(owner_id) = masked_owner else {
+        return registry.write(write).await.map(Ok);
+    };
+
+    let vault_absence = (
+        owner_id,
+        Collection::Principal,
+        0,
+        PrincipalField::ZeroAccessVault.into(),
+    );
+    #[cfg(feature = "test_mode")]
+    common::za::test_hooks::masked_registry_commit_pause_point(owner_id).await;
+    match registry.write_fenced(write, &vault_absence).await {
+        Err(err)
+            if err.is_assertion_failure() && server.za_is_protected_account(owner_id).await? =>
+        {
+            Ok(Err(masked_email_forbidden()))
+        }
+        result => result.map(Ok),
+    }
 }
 
 #[allow(clippy::large_enum_variant)]

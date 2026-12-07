@@ -412,7 +412,7 @@ impl CacheInvalidationBuilder {
         current: &List<Credential>,
         new: &List<Credential>,
     ) {
-        if password_secret(current) != password_secret(new)
+        if (password_secret(current) != password_secret(new) || passkey_removed(current, new))
             && !self.revoke_oauth_grants.contains(&account_id)
         {
             self.revoke_oauth_grants.push(account_id);
@@ -465,7 +465,7 @@ impl Server {
             if let Err(err) = self.revoke_oauth_grants(account_id, &mut changes).await {
                 trc::error!(
                     err.account_id(account_id)
-                        .details("Failed to revoke OAuth grants after a password change")
+                        .details("Failed to revoke OAuth grants after a credential change")
                         .caused_by(trc::location!())
                 );
             }
@@ -897,7 +897,69 @@ fn password_secret(credentials: &List<Credential>) -> Option<&str> {
     })
 }
 
+fn passkey_removed(current: &List<Credential>, new: &List<Credential>) -> bool {
+    current
+        .iter()
+        .filter_map(|credential| match credential {
+            Credential::Passkey(passkey) => Some(passkey),
+            _ => None,
+        })
+        .any(|previous| {
+            !new.iter().any(|credential| {
+                matches!(credential, Credential::Passkey(passkey)
+                if passkey.credential_id == previous.credential_id
+                    && passkey.key_id == previous.key_id
+                    && passkey.public_key == previous.public_key
+                    && passkey.algorithm == previous.algorithm)
+            })
+        })
+}
+
 #[cfg(all(test, stalwart_tests))]
 #[rustfmt::skip]
 #[path = "../../../../../stalwart-tests/unit/common/src/cache/invalidate/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod passkey_policy_tests {
+    use super::*;
+    use registry::schema::structs::PasskeyCredential;
+
+    #[test]
+    fn passkey_removal_revokes_grants_for_the_account() {
+        let mut credentials = List::default();
+        credentials.push(Credential::Passkey(PasskeyCredential {
+            credential_id: Id::from(1u32),
+            ..Default::default()
+        }));
+        let mut changes = CacheInvalidationBuilder::default();
+
+        changes.process_credentials_update(21, &credentials, &List::default());
+
+        assert_eq!(changes.revoke_oauth_grants, vec![21]);
+    }
+
+    #[test]
+    fn passkey_addition_and_description_change_keep_existing_grants() {
+        let mut old = List::default();
+        let passkey = PasskeyCredential {
+            credential_id: Id::from(1u32),
+            ..Default::default()
+        };
+        old.push(Credential::Passkey(passkey.clone()));
+        let mut new = List::default();
+        new.push(Credential::Passkey(PasskeyCredential {
+            description: "Renamed".into(),
+            ..passkey
+        }));
+        new.push(Credential::Passkey(PasskeyCredential {
+            credential_id: Id::from(2u32),
+            ..Default::default()
+        }));
+        let mut changes = CacheInvalidationBuilder::default();
+
+        changes.process_credentials_update(21, &old, &new);
+
+        assert!(changes.revoke_oauth_grants.is_empty());
+    }
+}

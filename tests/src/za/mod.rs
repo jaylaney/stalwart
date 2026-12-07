@@ -52,6 +52,7 @@ pub mod tokens;
 pub mod totp;
 pub mod tracing;
 pub mod uid_lease;
+mod upgrade_passkey_masked;
 pub mod websocket;
 
 pub const STRONG: &str = "correct horse battery staple 1";
@@ -139,6 +140,7 @@ pub async fn za_tests() {
     // skips every account's drain; the drain modules turn it on (`DrainOn`).
     test_hooks::set_drain_skip(test_hooks::DRAIN_SKIP_ALL);
 
+    upgrade_passkey_masked::upgrade_passkey_and_masked_setup(&test).await;
     setup::test(&mut test).await;
     setup::test_data_check(&mut test).await;
     setup::test_grants_die_with_the_marker(&mut test).await;

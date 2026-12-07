@@ -46,7 +46,9 @@ use groupware::DavResourceName;
 use http_proto::{
     DownloadResponse, HttpContext, HttpRequest, HttpResponse, HttpResponseBody, HttpSessionData,
     JsonProblemResponse, ToHttpResponse, form_urlencoded,
-    request::{fetch_body, fetch_body_untraced, traced_url},
+    request::{
+        fetch_body, fetch_body_deferred_trace, fetch_body_untraced, trace_request_body, traced_url,
+    },
 };
 use hyper::{
     Method, StatusCode,
@@ -64,7 +66,7 @@ use jmap::{
         ToJmapHttpResponse,
         auth::JmapAuthorization,
         event_source::EventSourceHandler,
-        request::RequestHandler,
+        request::{RequestHandler, is_passkey_registration_options},
         session::{SessionHandler, allowed_capabilities},
     },
     blob::{download::BlobDownload, upload::BlobUpload},
@@ -72,7 +74,7 @@ use jmap::{
 };
 use jmap_proto::{
     error::request::RequestError,
-    request::{Request, capability::Session},
+    request::{Request, capability::Session, method::MethodName},
 };
 // SPDX-SnippetBegin
 // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
@@ -185,12 +187,9 @@ impl ParseHttp for Server {
                         } else {
                             0
                         };
-                        let bytes = if untraced {
-                            fetch_body_untraced(&mut req, max_size).await
-                        } else {
-                            fetch_body(&mut req, max_size, session.session_id).await
-                        }
-                        .ok_or_else(|| trc::LimitEvent::SizeRequest.into_err())?;
+                        let (bytes, complete) = fetch_body_deferred_trace(&mut req, max_size)
+                            .await
+                            .ok_or_else(|| trc::LimitEvent::SizeRequest.into_err())?;
 
                         let mut request = match Request::parse(
                             &bytes,
@@ -198,13 +197,10 @@ impl ParseHttp for Server {
                             self.core.jmap.request_max_size,
                         ) {
                             Ok(request) => request,
-                            // Spec section 10, "Traces": the parser's details
-                            // and reason can echo the body.
+                            // An unclassifiable body can contain credentials.
                             Err(err)
-                                if untraced
-                                    && err.matches(trc::EventType::Jmap(
-                                        trc::JmapEvent::NotRequest,
-                                    )) =>
+                                if err
+                                    .matches(trc::EventType::Jmap(trc::JmapEvent::NotRequest)) =>
                             {
                                 return Err(trc::JmapEvent::NotRequest
                                     .into_err()
@@ -212,6 +208,20 @@ impl ParseHttp for Server {
                             }
                             Err(err) => return Err(err),
                         };
+                        let untraced = untraced
+                            || !complete
+                            || request
+                                .method_calls
+                                .iter()
+                                .any(|call| is_passkey_registration_options(call.name));
+                        if !untraced
+                            && trc::Collector::has_interest(trc::EventType::Http(
+                                trc::HttpEvent::RequestBody,
+                            ))
+                            && jmap_request_trace_allowed(&bytes)
+                        {
+                            trace_request_body(&req, session.session_id, &bytes);
+                        }
                         request.using = allowed_capabilities(&access_token, request.using);
 
                         let mut reservation = self.memory_reservation(MemoryClass::Read);
@@ -1238,6 +1248,23 @@ impl SessionManager for HttpSessionManager {
             let _ = self.inner.ipc.push_tx.send(PushEvent::Stop).await;
         }
     }
+}
+
+/// Inspect the actual JSON method names before tracing the original bytes.
+/// The projection rejects duplicate methodCalls fields that the main parser
+/// can otherwise replace, and it never materializes the calls' arguments.
+fn jmap_request_trace_allowed(bytes: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct TraceRequest {
+        #[serde(rename = "methodCalls")]
+        method_calls: Vec<(String, serde::de::IgnoredAny, serde::de::IgnoredAny)>,
+    }
+
+    serde_json::from_slice::<TraceRequest>(bytes).is_ok_and(|request| {
+        request.method_calls.iter().all(|(name, _, _)| {
+            !MethodName::parse(name).is_some_and(is_passkey_registration_options)
+        })
+    })
 }
 
 /// Spec section 10, "Traces": a key account's JMAP request and response

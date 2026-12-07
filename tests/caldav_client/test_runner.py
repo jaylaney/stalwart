@@ -18,6 +18,28 @@ import runner
 
 
 class RunnerTests(unittest.TestCase):
+    def test_public_origin_persists_without_changing_loopback_transport(self):
+        for override in ({}, {"public_origin": "https://localhost"}):
+            with self.subTest(override=override), tempfile.TemporaryDirectory() as raw, \
+                    patch.object(runner, "port", return_value=12345), \
+                    patch.object(runner.subprocess, "Popen") as launch:
+                server = runner.ProductServer("unused", Path(raw), **override)
+                try:
+                    launch.return_value.poll.return_value = None
+                    session = {"primaryAccounts": {"urn:stalwart:jmap": "fixture-id"}}
+                    with patch.object(server, "request", return_value=session):
+                        for recovery in (True, False, False):
+                            server.start(recovery)
+                            env = launch.call_args.kwargs["env"]
+                            self.assertEqual(server.url, "http://127.0.0.1:12345")
+                            self.assertEqual(env["STALWART_PUBLIC_URL"],
+                                             override.get("public_origin", server.url))
+                            self.assertEqual(env.get("STALWART_RECOVERY_MODE"),
+                                             "1" if recovery else None)
+                finally:
+                    server.child = None
+                    server.close()
+
     def test_collection_requires_exact_mode_lists_and_unique_nonempty_ids(self):
         existing = json.loads((runner.HERE / "collection.json").read_text())["plain"]
         self.assertEqual(len(existing), 72)

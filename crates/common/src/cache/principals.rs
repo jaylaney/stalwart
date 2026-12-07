@@ -668,11 +668,9 @@ impl Server {
 
     /// iMIP PR review ruling P1: a scheduling address's class
     /// (`za::imip::ZaMailClass`), as quiet as `za_account_id_from_email`. It
-    /// mirrors `account_id_from_email_inner`'s sub-addressing step and its
-    /// catch-all step (the catch-all only when the address has no entry),
-    /// keeping what that function drops: a list, and a disabled address. A
-    /// change to either step there needs the same change here. The
-    /// enterprise build's masked addresses are not resolved.
+    /// follows SMTP's masked-address eligibility and resolves ordinary
+    /// registry entries, including lists and disabled addresses. The catch-all
+    /// applies when neither a masked record nor a direct entry is found.
     pub async fn za_mail_class(&self, address: &str) -> trc::Result<ZaMailClass> {
         let address = address.to_canonical_address();
         let Some((local_part, domain)) = address.split_once('@') else {
@@ -681,29 +679,103 @@ impl Server {
         let Some(domain) = self.domain_inner(domain, true).await? else {
             return Ok(ZaMailClass::NotLocal);
         };
-        let mut local_part = Cow::Borrowed(local_part);
+        if let Some(class) = self.za_mail_class_in_domain(local_part, &domain).await? {
+            return Ok(class);
+        }
+
+        // Resolve the configured destination once, using its domain's own
+        // mask and addressing rules.
+        let Some(catch_all) = &domain.catch_all else {
+            return Ok(ZaMailClass::Withheld);
+        };
+        let catch_all = catch_all.to_canonical_address();
+        let Some((local_part, domain)) = catch_all.split_once('@') else {
+            return Ok(ZaMailClass::Withheld);
+        };
+        let Some(domain) = self.domain_inner(domain, true).await? else {
+            return Ok(ZaMailClass::Withheld);
+        };
+        Ok(self
+            .za_mail_class_in_domain(local_part, &domain)
+            .await?
+            .unwrap_or(ZaMailClass::Withheld))
+    }
+
+    async fn za_mail_class_in_domain(
+        &self,
+        local_part: &str,
+        domain: &DomainCache,
+    ) -> trc::Result<Option<ZaMailClass>> {
+        let mut resolved = Cow::Borrowed(local_part);
         if domain.flags & DOMAIN_FLAG_SUB_ADDRESSING != 0 {
             if let Some(sub_addressing) = &domain.sub_addressing_custom {
                 let mut arena = Bump::new();
-                let resolver = AddressResolver(local_part.as_ref());
+                let resolver = AddressResolver(local_part);
                 if let Some(result) = self
                     .za_eval_if::<String, _>(sub_addressing, &resolver, &mut arena, 0)
                     .await
                 {
-                    local_part = Cow::Owned(result);
+                    resolved = Cow::Owned(result);
                 }
-            } else if let Some((new_local_part, _)) = address.split_once('+') {
-                local_part = Cow::Borrowed(new_local_part);
+            } else if let Some((new_local_part, _)) = local_part.split_once('+') {
+                resolved = Cow::Borrowed(new_local_part);
             }
         }
-        let entry = self
-            .rcpt_id_from_parts_inner(local_part.as_ref(), domain.id, true)
-            .await?;
-        let catch_all = match (&entry, &domain.catch_all) {
-            (None, Some(catch_all)) => Some(self.rcpt_id_from_email_inner(catch_all, true).await?),
-            _ => None,
+        if let Some(class) = self
+            .za_masked_mail_class(resolved.as_ref(), domain.id)
+            .await?
+        {
+            return Ok(Some(class));
+        }
+        Ok(self
+            .rcpt_id_from_parts_inner(resolved.as_ref(), domain.id, true)
+            .await?
+            .map(|entry| za_mail_class_of(Some(entry), None)))
+    }
+
+    async fn za_masked_mail_class(
+        &self,
+        local_part: &str,
+        domain_id: u32,
+    ) -> trc::Result<Option<ZaMailClass>> {
+        let Some(masked_id) = MaskedAddress::parse(local_part) else {
+            return Ok(None);
         };
-        Ok(za_mail_class_of(entry, catch_all))
+        // A registry deserialization error can contain the stored value.
+        let quiet_error = |err: trc::Error| {
+            err.event_type()
+                .into_err()
+                .details("Masked recipient lookup failed")
+                .caused_by(trc::location!())
+        };
+        let Some(masked) = self
+            .registry()
+            .object::<MaskedEmail>(Id::new(masked_id))
+            .await
+            .map_err(quiet_error)?
+        else {
+            return Ok(None);
+        };
+        let owner_id = masked.account_id.document_id();
+        let class = if masked.enable
+            && masked
+                .expires_at
+                .is_none_or(|at| at.timestamp() > now() as i64)
+            && let Some(account) = self.try_account(owner_id).await.map_err(quiet_error)?
+            && account
+                .addresses
+                .iter()
+                .any(|addr| addr.domain_id == domain_id)
+            && !self
+                .za_is_protected_account(owner_id)
+                .await
+                .map_err(quiet_error)?
+        {
+            ZaMailClass::Account(owner_id)
+        } else {
+            ZaMailClass::Withheld
+        };
+        Ok(Some(class))
     }
 
     /// Mail ruling R56: `domain(domain)` without the cache events that carry

@@ -19,6 +19,7 @@ kafka = ["coordinator/kafka"]
 azure = ["store/azure"]
 
 [dev-dependencies]
+upgrade-passkey-client = { path = "passkey-client" }
 store = { path = "../crates/store", features = ["test_mode", "enterprise"] }
 nlp = { path = "../crates/nlp" }
 directory = { path = "../crates/directory", features = ["enterprise"] }

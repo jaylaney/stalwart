@@ -37,6 +37,8 @@ use std::{future::Future, net::IpAddr};
 use types::id::Id;
 
 const PUBLIC_KEY_TYPE: &str = "public-key";
+pub(super) const ZA_PASSKEY_CREATION_REFUSED: &str =
+    "Passkey registration is unavailable for zero-access accounts.";
 
 pub trait PasskeyRegistrationOptions: Sync + Send {
     fn passkey_registration_options(
@@ -53,12 +55,15 @@ impl PasskeyRegistrationOptions for Server {
         remote_ip: IpAddr,
     ) -> trc::Result<PasskeyRegistrationOptionsResponse> {
         let account_id = request.account_id.document_id();
+        if self.za_is_protected_account(account_id).await? {
+            return Err(forbidden(ZA_PASSKEY_CREATION_REFUSED));
+        }
         let rp = PasskeyRp::from_issuer(&self.core.network.http.url_https)
             .ok_or_else(|| forbidden("Passkeys are not available on this server."))?;
         let account = self
-            .registry()
-            .object::<Account>(account_id.into())
+            .za_read_account(account_id)
             .await?
+            .map(Account::from)
             .and_then(Account::into_user)
             .ok_or_else(|| forbidden("Account not found."))?;
 
@@ -210,7 +215,9 @@ pub(crate) async fn passkey_set(
                 set.response.not_created.append(id, err);
                 continue;
             }
-            if total >= quota {
+            let protected_at_quota =
+                total >= quota && set.server.za_is_protected_account(set.account_id).await?;
+            if total >= quota && !protected_at_quota {
                 set.response.not_created.append(
                     id,
                     SetError::over_quota().with_description(format!(
@@ -236,7 +243,7 @@ pub(crate) async fn passkey_set(
                     continue;
                 }
             };
-            if !set
+            let challenge_valid = set
                 .server
                 .consume_passkey_challenge(
                     &registered.challenge,
@@ -244,8 +251,15 @@ pub(crate) async fn passkey_set(
                         account_id: set.account_id,
                     },
                 )
-                .await?
-            {
+                .await?;
+            if protected_at_quota || set.server.za_is_protected_account(set.account_id).await? {
+                set.response.not_created.append(
+                    id,
+                    SetError::forbidden().with_description(ZA_PASSKEY_CREATION_REFUSED),
+                );
+                continue;
+            }
+            if !challenge_valid {
                 set.response.not_created.append(
                     id,
                     SetError::invalid_properties()

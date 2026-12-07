@@ -26,7 +26,7 @@ use registry::{
 };
 use std::{borrow::Cow, fmt::Display};
 use trc::AddContext;
-use types::id::Id;
+use types::{collection::Collection, id::Id};
 // SPDX-SnippetBegin
 // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
 // SPDX-License-Identifier: LicenseRef-SEL
@@ -88,8 +88,49 @@ pub enum RegistryWrite<'x> {
     },
 }
 
+enum RegistryVaultGuard<'x> {
+    Absent(&'x (u32, Collection, u32, ValueClass)),
+    Revision(&'x (u32, Collection, u32, ValueClass), u64),
+}
+
 impl RegistryStore {
     pub async fn write(&self, write: RegistryWrite<'_>) -> trc::Result<RegistryWriteResult> {
+        self.write_inner(write, None).await
+    }
+
+    /// Write a registry object while the supplied vault key is absent from the
+    /// registry's transaction store. Each object and index commit chunk carries
+    /// the assertion. PostgreSQL and MySQL use the ordinary write path, as
+    /// those backends do not support vault setup.
+    pub async fn write_fenced(
+        &self,
+        write: RegistryWrite<'_>,
+        vault_absence: &(u32, Collection, u32, ValueClass),
+    ) -> trc::Result<RegistryWriteResult> {
+        self.write_inner(write, Some(RegistryVaultGuard::Absent(vault_absence)))
+            .await
+    }
+
+    /// Update the registry from the observed vault value. The vault hash
+    /// and the object's own revision are checked in the same transaction.
+    pub async fn write_with_vault_revision(
+        &self,
+        write: RegistryWrite<'_>,
+        vault_key: &(u32, Collection, u32, ValueClass),
+        vault_hash: u64,
+    ) -> trc::Result<RegistryWriteResult> {
+        self.write_inner(
+            write,
+            Some(RegistryVaultGuard::Revision(vault_key, vault_hash)),
+        )
+        .await
+    }
+
+    async fn write_inner(
+        &self,
+        write: RegistryWrite<'_>,
+        vault_guard: Option<RegistryVaultGuard<'_>>,
+    ) -> trc::Result<RegistryWriteResult> {
         let mut set_index = IndexBuilder::default();
         let mut clear_index = IndexBuilder::default();
 
@@ -100,6 +141,32 @@ impl RegistryStore {
         let mut item_id;
 
         let mut batch = BatchBuilder::new();
+        let guarded = vault_guard.is_some();
+        match vault_guard {
+            Some(RegistryVaultGuard::Absent((account_id, collection, document_id, class)))
+                if !self.store().is_pg_or_mysql() =>
+            {
+                batch.za_assert_absent_per_chunk(
+                    *account_id,
+                    *collection,
+                    *document_id,
+                    class.clone(),
+                );
+            }
+            Some(RegistryVaultGuard::Revision(
+                (account_id, collection, document_id, class),
+                hash,
+            )) => {
+                batch
+                    .za_one_transaction()
+                    .with_account_id(*account_id)
+                    .with_collection(*collection)
+                    .with_document(*document_id)
+                    .assert_value(class.clone(), AssertValue::Hash(hash));
+            }
+            _ => {}
+        }
+
         let mut write_id = true;
         let mut generate_id = false;
 
@@ -165,7 +232,7 @@ impl RegistryStore {
                 allowed_orphan_types,
             } => {
                 return if object_id.object().flags() & OBJ_SINGLETON == 0 {
-                    Box::pin(self.delete(object_id, object, allowed_orphan_types)).await
+                    Box::pin(self.delete(object_id, object, allowed_orphan_types, batch)).await
                 } else {
                     Ok(RegistryWriteResult::CannotDeleteSingleton)
                 };
@@ -199,7 +266,7 @@ impl RegistryStore {
 
         // Write to local registry
         if let ObjectInner::DataStore(data_store) = &object.inner {
-            if generate_id {
+            if generate_id || guarded {
                 return Ok(RegistryWriteResult::NotSupported);
             }
 
@@ -405,6 +472,7 @@ impl RegistryStore {
         object_id: ObjectId,
         object: Option<&Object>,
         allowed_orphan_types: &[ObjectType],
+        mut batch: BatchBuilder,
     ) -> trc::Result<RegistryWriteResult> {
         let object_type = object_id.object();
         let object_type_id = object_type.to_id();
@@ -442,7 +510,6 @@ impl RegistryStore {
         }
 
         // Build deletion batch
-        let mut batch = BatchBuilder::new();
         batch
             .assert_value(
                 ValueClass::Registry(RegistryClass::Item {
@@ -746,6 +813,264 @@ impl Display for RegistryWriteResult {
                 Ok(())
             }
             RegistryWriteResult::NotSupported => write!(f, "Operation not supported"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{RegistryStoreInner, backend::ephemeral::EphemeralStore, registry::RegistryQuery};
+    use registry::schema::structs::Domain;
+    use types::field::PrincipalField;
+
+    fn registry_with_store(store: crate::Store) -> RegistryStore {
+        let mut inner = RegistryStoreInner::new(Default::default());
+        inner.store = store;
+        RegistryStore(inner.into())
+    }
+
+    #[tokio::test]
+    async fn registry_vault_fence_protects_objects_and_indexes() {
+        check_vault_absence(EphemeralStore::open()).await;
+    }
+
+    async fn check_vault_absence(store: crate::Store) {
+        let registry = registry_with_store(store);
+        let fence = (
+            41,
+            Collection::Principal,
+            0,
+            PrincipalField::ZeroAccessVault.into(),
+        );
+
+        let original_name = "original.example";
+        let blocked_name = "blocked.example";
+        let original: Object = Domain {
+            name: original_name.to_string(),
+            ..Default::default()
+        }
+        .into();
+        let blocked: Object = Domain {
+            name: blocked_name.to_string(),
+            ..Default::default()
+        }
+        .into();
+        let saved_id = Id::new(1);
+        let blocked_id = Id::new(2);
+        let saved_object = ObjectId::new(ObjectType::Domain, saved_id);
+
+        assert_eq!(
+            registry
+                .write_fenced(RegistryWrite::insert_with_id(saved_id, &original), &fence)
+                .await
+                .unwrap(),
+            RegistryWriteResult::Success(saved_id)
+        );
+        let saved = registry.get(saved_object).await.unwrap().unwrap();
+        let mut marker = BatchBuilder::new();
+        marker
+            .with_account_id(fence.0)
+            .with_collection(fence.1)
+            .with_document(fence.2)
+            .set(fence.3.clone(), vec![1u8]);
+        registry.store().write_batch(&mut marker).await.unwrap();
+
+        for write in [
+            RegistryWrite::insert_with_id(blocked_id, &blocked),
+            RegistryWrite::update(saved_id, &blocked, &saved),
+            RegistryWrite::delete(saved_object),
+        ] {
+            let error = registry.write_fenced(write, &fence).await.unwrap_err();
+            assert!(error.is_assertion_failure());
+        }
+
+        assert_eq!(
+            registry.get(saved_object).await.unwrap().unwrap().revision,
+            saved.revision
+        );
+        assert!(
+            registry
+                .get(ObjectId::new(ObjectType::Domain, blocked_id))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            registry
+                .query::<Vec<Id>>(RegistryQuery::new(ObjectType::Domain))
+                .await
+                .unwrap(),
+            vec![saved_id]
+        );
+        for (name, expected) in [(original_name, vec![saved_id]), (blocked_name, vec![])] {
+            assert_eq!(
+                registry
+                    .query::<Vec<Id>>(RegistryQuery::new(ObjectType::Domain).equal_pk(
+                        Property::Name,
+                        name,
+                        true,
+                    ))
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn registry_vault_revision_requires_the_original_value() {
+        check_vault_revision(EphemeralStore::open()).await;
+    }
+
+    async fn check_vault_revision(store: crate::Store) {
+        let registry = registry_with_store(store);
+        let vault_key: (u32, Collection, u32, ValueClass) = (
+            42,
+            Collection::Principal,
+            0,
+            PrincipalField::ZeroAccessVault.into(),
+        );
+        let original_name = "revision-original.example";
+        let original: Object = Domain {
+            name: original_name.to_string(),
+            ..Default::default()
+        }
+        .into();
+        let updated_name = "revision-updated.example";
+        let updated: Object = Domain {
+            name: updated_name.to_string(),
+            ..Default::default()
+        }
+        .into();
+        let id = Id::new(7);
+        let object_id = ObjectId::new(ObjectType::Domain, id);
+        assert_eq!(
+            registry
+                .write(RegistryWrite::insert_with_id(id, &original))
+                .await
+                .unwrap(),
+            RegistryWriteResult::Success(id)
+        );
+        let original = registry.get(object_id).await.unwrap().unwrap();
+        let original_value = b"observed pending record";
+        let vault_hash = xxhash_rust::xxh3::xxh3_64(original_value);
+
+        for value in [
+            Some(b"replacement record".as_slice()),
+            None,
+            Some(original_value),
+        ] {
+            let mut marker = BatchBuilder::new();
+            marker
+                .with_account_id(vault_key.0)
+                .with_collection(vault_key.1)
+                .with_document(vault_key.2);
+            if let Some(value) = value {
+                marker.set(vault_key.3.clone(), value.to_vec());
+            } else {
+                marker.clear(vault_key.3.clone());
+            }
+            registry.store().write_batch(&mut marker).await.unwrap();
+
+            let result = registry
+                .write_with_vault_revision(
+                    RegistryWrite::update(id, &updated, &original),
+                    &vault_key,
+                    vault_hash,
+                )
+                .await;
+            let applied = value == Some(original_value);
+            let (current_name, other_name) = if applied {
+                assert_eq!(result.unwrap(), RegistryWriteResult::Success(id));
+                (updated_name, original_name)
+            } else {
+                assert!(result.unwrap_err().is_assertion_failure());
+                (original_name, updated_name)
+            };
+            assert_eq!(
+                registry.object::<Domain>(id).await.unwrap().unwrap().name,
+                current_name
+            );
+            for (name, expected) in [(current_name, vec![id]), (other_name, vec![])] {
+                assert_eq!(
+                    registry
+                        .query::<Vec<Id>>(RegistryQuery::new(ObjectType::Domain).equal_pk(
+                            Property::Name,
+                            name,
+                            true,
+                        ))
+                        .await
+                        .unwrap(),
+                    expected
+                );
+            }
+        }
+
+        let revision_conflict = registry
+            .write_with_vault_revision(
+                RegistryWrite::update(id, &original, &original),
+                &vault_key,
+                vault_hash,
+            )
+            .await
+            .unwrap_err();
+        assert!(revision_conflict.is_assertion_failure());
+        assert_eq!(
+            registry.object::<Domain>(id).await.unwrap().unwrap().name,
+            updated_name
+        );
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn registry_vault_guards_on_sqlite() {
+        let directory = RegistryTestDir::new();
+        let store =
+            crate::backend::sqlite::SqliteStore::open(registry::schema::structs::SqliteStore {
+                path: directory.0.to_string_lossy().into_owned(),
+                pool_workers: Some(1),
+                pool_max_connections: Some(1),
+            })
+            .unwrap();
+        store.create_tables().await.unwrap();
+        check_vault_absence(store.clone()).await;
+        check_vault_revision(store).await;
+    }
+
+    #[cfg(feature = "rocks")]
+    #[tokio::test]
+    async fn registry_vault_guards_on_rocksdb() {
+        let directory = RegistryTestDir::new();
+        let store =
+            crate::backend::rocksdb::RocksDbStore::open(registry::schema::structs::RocksDbStore {
+                path: directory.0.to_string_lossy().into_owned(),
+                pool_workers: Some(1),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        check_vault_absence(store.clone()).await;
+        check_vault_revision(store).await;
+    }
+
+    #[cfg(any(feature = "rocks", feature = "sqlite"))]
+    struct RegistryTestDir(std::path::PathBuf);
+
+    #[cfg(any(feature = "rocks", feature = "sqlite"))]
+    impl RegistryTestDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("stalwart-registry-{:016x}", rand::random::<u64>()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    #[cfg(any(feature = "rocks", feature = "sqlite"))]
+    impl Drop for RegistryTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 }
