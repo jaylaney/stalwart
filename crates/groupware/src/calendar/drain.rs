@@ -1728,7 +1728,7 @@ async fn merge(
                             // in the release 2 arm and the mail arm alike.
                             true,
                             RecipientPolicy::new(&server.core.groupware, event.meta.flags),
-                            reply_lease.as_ref().map(|lease| lease.lease()),
+                            reply_lease.as_ref().map(|lease| lease.lease().into()),
                             None,
                         )
                         .await

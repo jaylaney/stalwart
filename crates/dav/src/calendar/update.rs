@@ -13,7 +13,10 @@ use crate::{
     DavError, DavErrorCondition, DavMethod,
     calendar::ItipPrecondition,
     common::{
-        create::CreateLockHandler,
+        create::{
+            CreateLockHandler, created_concurrently, keyed_event_path_exists,
+            lock_keyed_event_create,
+        },
         lock::{LockRequestHandler, ResourceState},
         uri::DavUriResource,
     },
@@ -47,6 +50,7 @@ use groupware::{
         pipeline::{
             ZaScheduling,
             create::{ZaEventCreate, za_create_event},
+            error::ZaPipelineError,
             placement::ZaPlacementContexts,
             schedule::{ZaScheduled, za_schedule_create, za_schedule_update},
             uid::za_take_uid_lease,
@@ -781,22 +785,40 @@ impl CalendarUpdateRequestHandler for Server {
 
             // Validate ical object
             let (uid, component) = validate_ical(&ical)?;
+            let calendar_id = parent.document_id();
+            let map_create_failure = |err: ZaPipelineError| async move {
+                if matches!(
+                    err,
+                    ZaPipelineError::UidConflict { .. } | ZaPipelineError::Busy(_)
+                ) {
+                    match keyed_event_path_exists(self, access_token, account_id, calendar_id, name)
+                        .await
+                    {
+                        Ok(Some(true)) => return created_concurrently(headers),
+                        Err(err) => return err.into(),
+                        Ok(_) => {}
+                    }
+                }
+                err.into()
+            };
+
             // Invitations spec 5.1, 6.3: a key account's create holds the UID
             // creation lease from here through the insert, and checks current
             // archives instead of the snapshot.
             let mut za_lease = if za_keys.is_some() {
-                Some((
-                    za_take_uid_lease(
-                        self,
-                        &resources,
-                        access_token,
-                        account_id,
-                        &[parent.document_id()],
-                        uid,
-                    )
-                    .await?,
-                    uid.to_string(),
-                ))
+                match za_take_uid_lease(
+                    self,
+                    &resources,
+                    access_token,
+                    account_id,
+                    &[calendar_id],
+                    uid,
+                )
+                .await
+                {
+                    Ok(lease) => Some((lease, uid.to_string())),
+                    Err(err) => return Err(map_create_failure(err).await),
+                }
             } else {
                 assert_is_unique_uid(
                     &resources,
@@ -962,7 +984,23 @@ impl CalendarUpdateRequestHandler for Server {
             if let (Some(keys), Some(roles), Some((lease, uid))) =
                 (&za_keys, &za_roles, za_lease.take())
             {
-                let written = za_create_event(
+                let path_lease = match lock_keyed_event_create(
+                    self,
+                    access_token,
+                    account_id,
+                    calendar_id,
+                    name,
+                    headers,
+                )
+                .await
+                {
+                    Ok(path_lease) => path_lease,
+                    Err(err) => {
+                        lease.release().await;
+                        return Err(err);
+                    }
+                };
+                let written = match za_create_event(
                     self,
                     access_token,
                     &resources,
@@ -978,11 +1016,16 @@ impl CalendarUpdateRequestHandler for Server {
                             resolution: za_resolution,
                         },
                         lease,
+                        path_lease: Some(path_lease),
                         uid,
                         contexts: std::mem::take(&mut contexts),
                     },
                 )
-                .await?;
+                .await
+                {
+                    Ok(written) => written,
+                    Err(err) => return Err(map_create_failure(err).await),
+                };
                 // A key account's content holds no preferences, so the view applies none.
                 let serves_submitted_ical = if is_owner {
                     serves_ical(&written.ical, &submitted_ical)
