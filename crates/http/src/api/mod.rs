@@ -317,17 +317,13 @@ impl ManagementApi for Server {
                 // Zero-access request bodies carry passwords, tokens and
                 // recovery keys; read untraced, within upstream's bound for
                 // a body read before authentication.
+                let endpoint = path.get(1).copied().unwrap_or_default().to_string();
+                let sub = path.get(2).map(|sub| sub.to_string());
                 let body = fetch_body_untraced(req, MAX_ANONYMOUS_BODY_SIZE)
                     .await
                     .ok_or_else(|| trc::LimitEvent::SizeRequest.into_err())?;
-                self.handle_vault_request(
-                    req,
-                    session,
-                    path.get(1).copied().unwrap_or_default(),
-                    path.get(2).copied(),
-                    body,
-                )
-                .await
+                self.handle_vault_request(req, session, &endpoint, sub.as_deref(), body)
+                    .await
             }
             _ => Err(trc::ResourceEvent::NotFound.into_err()),
         }
