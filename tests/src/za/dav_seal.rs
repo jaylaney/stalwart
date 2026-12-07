@@ -1298,8 +1298,9 @@ pub(super) fn dead_calendar_proppatch(value: &str) -> String {
     )
 }
 
-/// The colour `dead_calendar_proppatch` sets, as v1.2.3 normalises it.
-const DEAD_COLOUR: &str = "#c0ffee";
+/// The colour `dead_calendar_proppatch` sets, as v1.2.3 renders it
+/// (`#RRGGBBFF`; it stores `#c0ffee`).
+const DEAD_COLOUR: &str = "#C0FFEEFF";
 
 /// A PROPFIND of the three dead properties.
 const DEAD_PROPFIND: &str = concat!(
