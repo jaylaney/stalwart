@@ -24,6 +24,8 @@ concurrency:
 
 jobs:
   macos-aarch64:
+    # Disabled in this fork: these builds enable the enterprise feature (see issue #25).
+    if: ${{ false }}
     name: Build / ${{matrix.target}}
     runs-on: macos-latest
     strategy:
@@ -52,6 +54,8 @@ jobs:
           path: artifacts
 
   macos-x86_64:
+    # Disabled in this fork: these builds enable the enterprise feature (see issue #25).
+    if: ${{ false }}
     name: Build / ${{matrix.target}}
     runs-on: macos-latest
     strategy:
@@ -65,7 +69,9 @@ jobs:
       id-token: write
       contents: write
       attestations: write
-    if: github.event_name == 'push' || inputs.Release
+    # Disabled in this fork: they publish the enterprise builds above (see issue #25).
+    # Upstream's condition: github.event_name == 'push' || inputs.Release
+    if: ${{ false }}
     needs: [macos-aarch64]
     runs-on: ubuntu-latest
     timeout-minutes: 350
@@ -151,7 +157,9 @@ jobs:
       id-token: write
       contents: write
       attestations: write
-    if: github.event_name == 'push' || inputs.Release
+    # Disabled in this fork: they publish the enterprise builds above (see issue #25).
+    # Upstream's condition: github.event_name == 'push' || inputs.Release
+    if: ${{ false }}
     needs: [macos-x86_64]
     runs-on: ubuntu-latest
     timeout-minutes: 350
