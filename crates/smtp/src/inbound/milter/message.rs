@@ -59,10 +59,7 @@ impl<T: SessionStream> Session<T> {
             }
 
             let time = Instant::now();
-<<<<<<< HEAD
             match self.connect_and_run(milter, message, za_redact).await {
-=======
-            match self.connect_and_run(milter, message).await {
                 Err(Interrupt::Accept) => {
                     trc::event!(
                         Milter(MilterEvent::ActionAccept),
@@ -71,7 +68,6 @@ impl<T: SessionStream> Session<T> {
                         Elapsed = time.elapsed(),
                     );
                 }
->>>>>>> 3adead91f3c87e7415b58c9ed8e6ec05a5dda521
                 Ok(new_modifications) => {
                     trc::event!(
                         Milter(MilterEvent::ActionAccept),
@@ -190,12 +186,8 @@ impl<T: SessionStream> Session<T> {
         &self,
         milter: &Milter,
         message: Option<&AuthenticatedMessage<'_>>,
-<<<<<<< HEAD
         za_redact: bool,
-    ) -> Result<Vec<Modification>, Rejection> {
-=======
     ) -> Result<Vec<Modification>, Interrupt> {
->>>>>>> 3adead91f3c87e7415b58c9ed8e6ec05a5dda521
         // Build client
         let client = MilterClient::connect(milter, self.data.session_id, za_redact).await?;
         if !milter.tls {
