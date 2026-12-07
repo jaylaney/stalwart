@@ -136,13 +136,19 @@ const _: () = {
 };
 
 /// Zero-access fork: the first byte of every UID creation lease key
-/// (`common::KV_LOCK_ZA_UID`, `common::za::lease`). The lease is a
+/// (`common::za::lease`). The lease is a
 /// `ValueClass::Any` value in the data store, and this byte starts its key
 /// inside the subspace that holds it, not a subspace byte, so every lease
 /// sits in one key range. The asserting sweep
 /// (`common::za::lease::sweep_expired_uid_leases`) scans that range and is
 /// the only cleanup of lease keys.
-pub const ZA_UID_LEASE_PREFIX: u8 = 27;
+///
+/// The byte is 200, far above upstream's sequential `KV_*` prefixes
+/// (`common::KV_*`, which v1.2.4 extends to 28) and `SystemKind`
+/// (`write::key::SystemKind`, the other first bytes of `Subspace::System`).
+/// `common::za::lease` asserts both at compile time. Fork releases up to
+/// 0.4.0 used 27.
+pub const ZA_UID_LEASE_PREFIX: u8 = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
