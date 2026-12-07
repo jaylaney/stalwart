@@ -525,38 +525,36 @@ async fn case_empty_account_after_mailbox_change(test: &TestServer, key: &Accoun
             .all(|(_, entries)| entries.iter().all(|change| !change.is_item_change()))
     );
 
-    for (method, args, list, expected_state) in [
+    for (method, args, list, (field, expected)) in [
         (
             "Email/get",
             json!({"accountId": key.id_string()}),
             "list",
-            Some(("state", bootstrap_state.clone())),
+            ("state", bootstrap_state.clone()),
         ),
         (
             "Email/query",
             query_args(key, false),
             "ids",
-            Some(("queryState", bootstrap_state)),
+            ("queryState", bootstrap_state.clone()),
         ),
         (
             "Email/changes",
             json!({"accountId": key.id_string(), "sinceState": "n"}),
             "created",
-            None,
+            ("newState", bootstrap_state),
         ),
         (
             "Thread/get",
             json!({"accountId": key.id_string()}),
             "list",
-            Some(("state", State::new_exact(cache.last_change_id))),
+            ("state", State::new_exact(cache.last_change_id)),
         ),
     ] {
         let reply = key.jmap_method_call(method, args).await;
         let result = response(&reply, method);
         assert_eq!(result[list], json!([]));
-        if let Some((field, expected)) = expected_state {
-            assert_eq!(state(result, field), expected, "{method}");
-        }
+        assert_eq!(state(result, field), expected, "{method}");
     }
     let reply = key
         .jmap_method_call("Mailbox/get", json!({"accountId": key.id_string()}))
