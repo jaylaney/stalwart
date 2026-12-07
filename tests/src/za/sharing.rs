@@ -7043,7 +7043,10 @@ async fn grantee_dav_admission(test: &mut TestServer) {
     assert!(owner_after.contains("Shared owner private name"));
     assert!(!owner_after.contains("Bob personal name"));
     assert!(bob_after.contains("Bob personal name"));
-    assert!(owner_after.contains("#123456FF") && bob_after.contains("#123456FF"));
+    // v1.2.3 stores the Apple colour as a live personal preference (D14's
+    // personal bundle on a key calendar), no longer a shared dead property,
+    // so the grantee's colour is its own.
+    assert!(!owner_after.contains("#123456FF") && bob_after.contains("#123456FF"));
     bob.request_with_headers(
         "PUT",
         &format!("{SHARED}new.ics"),
