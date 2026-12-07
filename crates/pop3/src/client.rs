@@ -268,7 +268,12 @@ impl<T: SessionStream> Session<T> {
                         )
                         .await?
                     {
-                        *access_token = renewed;
+                        // Mail spec 3.3, ruling 11: the renewed token keeps
+                        // the session's keys.
+                        *access_token = match access_token.session_keys() {
+                            Some(keys) => renewed.with_session_keys(keys.clone()),
+                            None => renewed,
+                        };
                     }
                     self.server
                         .is_imap_request_allowed(access_token)

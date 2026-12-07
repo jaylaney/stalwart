@@ -286,12 +286,11 @@ pub fn spawn_task_scheduler(inner: Arc<Inner>) {
                             }));
                         }
                     }
-<<<<<<< HEAD
                     Event::ZaKeySweep => {
                         queue.schedule(Instant::now() + ZA_KEY_SWEEP_INTERVAL, Event::ZaKeySweep);
                         server.inner.cache.za_sweep_keys(Instant::now());
                         server.inner.cache.za_search.sweep_idle();
-=======
+                    }
                     Event::Backup => {
                         queue.schedule(
                             Instant::now() + server.core.email.backup_frequency.time_to_next(),
@@ -313,7 +312,6 @@ pub fn spawn_task_scheduler(inner: Arc<Inner>) {
                                 shard_index: None,
                             }));
                         }
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
                     }
                     Event::RenewNodeIdLease => {
                         queue.schedule(

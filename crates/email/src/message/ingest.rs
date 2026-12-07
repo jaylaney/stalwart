@@ -541,7 +541,10 @@ impl EmailIngest for Server {
                         overridden = Some("trusted-reply");
                     }
 
+                    // iMIP spec 44: a key account's delivery decides from
+                    // the message and keyless indexes only.
                     if is_spam
+                        && !za_key
                         && self.core.spam.trusted_reply
                         && self.core.groupware.itip_enabled
                         && sender_authentication.is_authenticated()
@@ -598,16 +601,13 @@ impl EmailIngest for Server {
                     } else {
                         ItipOrigin::Delivery
                     };
-<<<<<<< HEAD
-                    for part in message.root().parts() {
-                        if part.content_type().is_some_and(|ct| {
-                            ct.ctype().eq_ignore_ascii_case("text")
-                                && ct
-                                    .subtype()
-                                    .is_some_and(|st| st.eq_ignore_ascii_case("calendar"))
-                                && ct.has_attribute("method")
-                        }) && let Some(itip_message) = part.text()
-                        {
+                    for part in message
+                        .root()
+                        .parts()
+                        .filter(|part| is_itip_part(part))
+                        .take(MAX_ITIP_PARTS)
+                    {
+                        if let Some(itip_message) = part.text() {
                             // iMIP spec 4.1: a key account's part becomes a
                             // sealed mail-borne item, never `itip_ingest`, and
                             // nothing reaches `itip_messages`.
@@ -626,15 +626,6 @@ impl EmailIngest for Server {
                                 .await;
                                 continue;
                             }
-=======
-                    for part in message
-                        .root()
-                        .parts()
-                        .filter(|part| is_itip_part(part))
-                        .take(MAX_ITIP_PARTS)
-                    {
-                        if let Some(itip_message) = part.text() {
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
                             if itip_message.len() < self.core.groupware.itip_inbound_max_ical_size {
                                 if let Some(sender) =
                                     itip_sender.get_or_insert_with(resolve_itip_sender)

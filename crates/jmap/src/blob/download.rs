@@ -189,50 +189,13 @@ impl BlobDownload for Server {
             return Ok(None);
         };
 
-<<<<<<< HEAD
-        if matches!(blob_id.class, BlobClass::Embedded { .. }) {
-            return match self
-                .embedded_blob(blob_id)
-                .await
-                .caused_by(trc::location!())?
-            {
-                Some(bytes) => self
-                    .account_blob(bytes)
-                    .map(|blob| Some(BlobContents::Plain(blob))),
-                None => Ok(None),
-            };
-        }
         // Mail spec 5.7, 7: a key account's message or upload, opened with
         // the request's keys, before any read of the stored bytes.
-        if self.za_is_sealed_source(blob_id).await? {
-            return match blob_id.class {
-                BlobClass::Linked {
-                    account_id,
-                    document_id,
-                    ..
-                } => {
-                    za_download_message(self, blob_id, access_token, account_id, document_id, size)
-                        .await
-                }
-                BlobClass::Reserved { account_id, .. } => {
-                    za_download_upload(self, blob_id, access_token, account_id, size).await
-                }
-                // Embedded IDs were handled above. An SMTP queue blob is
-                // read through its queue authorization and ordinary path.
-                BlobClass::Embedded { .. } | BlobClass::Queued { .. } => Ok(None),
-            };
+        if let Some(contents) = za_sealed_contents(self, blob_id, access_token, size).await? {
+            return Ok(contents);
         }
-        if let Some(section) = &blob_id.section {
-            return self
-                .fetch_blob_section(&blob_id.hash, section, size)
-                .await
-                .caused_by(trc::location!())
-                .map(|blob| blob.map(BlobContents::Plain));
-        }
-=======
         self.read_blob_contents(blob_id, size).await
     }
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 
     async fn blob_contents_range(
         &self,
@@ -245,7 +208,12 @@ impl BlobDownload for Server {
             return Ok(None);
         };
 
-        if let Some(total) = size.filter(|_| is_stored_verbatim(blob_id)) {
+        // Mail spec 5.7, 7: a sealed source is never read raw, not even a
+        // range of it: it is opened whole with the request's keys, then cut.
+        let za_sealed = za_sealed_contents(self, blob_id, access_token, size).await?;
+        if za_sealed.is_none()
+            && let Some(total) = size.filter(|_| is_stored_verbatim(blob_id))
+        {
             let Some(resolved) = range.resolve(total) else {
                 return Ok(Some(RangedContents::Unsatisfiable { total }));
             };
@@ -268,7 +236,11 @@ impl BlobDownload for Server {
             }
         }
 
-        let Some(contents) = self.read_blob_contents(blob_id, size).await? else {
+        let contents = match za_sealed {
+            Some(contents) => contents,
+            None => self.read_blob_contents(blob_id, size).await?,
+        };
+        let Some(contents) = contents else {
             return Ok(None);
         };
         let (prefix, body) = contents.into_http_parts()?;
@@ -501,6 +473,41 @@ fn slice_http_parts(
     let body_end = range.end.saturating_sub(prefix_len).min(body.len());
     let body_start = range.start.saturating_sub(prefix_len).min(body_end);
     (prefix, body.slice(body_start..body_end))
+}
+
+/// Mail spec 5.7, 7: a key account's message or upload, opened with the
+/// request's keys (`Some`, holding the answer), or `None` for any other blob,
+/// which upstream's reader serves. Embedded ids are read by the embedded-blob
+/// path, and an SMTP queue blob through its queue authorization and the
+/// ordinary path.
+async fn za_sealed_contents(
+    server: &Server,
+    blob_id: &BlobId,
+    access_token: &AccessToken,
+    size: Option<u64>,
+) -> trc::Result<Option<Option<BlobContents>>> {
+    if matches!(
+        blob_id.class,
+        BlobClass::Embedded { .. } | BlobClass::Queued { .. }
+    ) || !server.za_is_sealed_source(blob_id).await?
+    {
+        return Ok(None);
+    }
+    match blob_id.class {
+        BlobClass::Linked {
+            account_id,
+            document_id,
+            ..
+        } => za_download_message(server, blob_id, access_token, account_id, document_id, size)
+            .await
+            .map(Some),
+        BlobClass::Reserved { account_id, .. } => {
+            za_download_upload(server, blob_id, access_token, account_id, size)
+                .await
+                .map(Some)
+        }
+        BlobClass::Embedded { .. } | BlobClass::Queued { .. } => Ok(None),
+    }
 }
 
 /// Spec 9: whether a blob of `collection` in `account_id` is a key account's

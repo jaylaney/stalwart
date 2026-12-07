@@ -154,7 +154,6 @@ impl<T: SessionStream> SessionData<T> {
         message_limit: u32,
         op_start: Instant,
     ) -> trc::Result<(search::Response, Option<u32>)> {
-<<<<<<< HEAD
         // Mail spec 6.3, ruling R34: SEARCH and SORT read a key account's
         // mailbox only in its own sessions, checked before its message cache
         // is read (THREAD checks in `thread`).
@@ -195,15 +194,7 @@ impl<T: SessionStream> SessionData<T> {
                 .await
                 .caused_by(trc::location!())?,
         };
-        self.sync_and_announce(&mailbox, &cache)
-=======
-        let cache = self
-            .server
-            .get_cached_messages(mailbox.id.account_id)
-            .await
-            .caused_by(trc::location!())?;
         self.sync_view(&mailbox, &cache, None)
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
             .await
             .caused_by(trc::location!())?;
 

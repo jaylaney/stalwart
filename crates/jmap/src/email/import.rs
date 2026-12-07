@@ -17,17 +17,10 @@ use crate::{
     },
 };
 use common::storage::blob::FetchedBlob;
-<<<<<<< HEAD
 use common::{
-    MAX_RECEIVED_AT, Server,
-    auth::AccessToken,
-    ipc::{EmailPush, PushNotification},
-    za::mail::za_keyless_refusal,
+    MAX_RECEIVED_AT, Server, auth::AccessToken, ipc::PushNotification, za::mail::za_keyless_refusal,
 };
 use email::message::za::search::snapshot::{ZaSnapshotFetch, za_no_map_error};
-=======
-use common::{MAX_RECEIVED_AT, Server, auth::AccessToken, ipc::PushNotification};
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 use email::{
     cache::{MessageCacheFetch, mailbox::MailboxCacheAccess},
     mailbox::JUNK_ID,
@@ -306,17 +299,6 @@ impl EmailImport for Server {
 
         // Update state
         if let Some(change_id) = last_change_id {
-<<<<<<< HEAD
-            for email_id in delivered {
-                self.broadcast_push_notification(PushNotification::EmailPush(EmailPush {
-                    account_id,
-                    email_id,
-                    change_id,
-                }))
-                .await;
-            }
-        }
-=======
             self.broadcast_push_notification(PushNotification::StateChange(
                 StateChange::new(account_id)
                     .with_change_id(change_id)
@@ -325,7 +307,7 @@ impl EmailImport for Server {
                     .with_change(DataType::Thread),
             ))
             .await;
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+        }
 
         if let Some(keys) = access_token.za_keys_for(account_id) {
             let snapshot = self
@@ -356,19 +338,14 @@ async fn flush(
     post_write: Option<&mut PostWriteCall<'_>>,
 ) -> trc::Result<()> {
     grouped.flush(server).await?;
-<<<<<<< HEAD
     record(
         grouped,
         response,
         recheck,
         last_change_id,
-        delivered,
         account_id,
         post_write,
     )
-=======
-    record(grouped, response, recheck, last_change_id, account_id)
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 }
 
 fn record(

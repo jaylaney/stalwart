@@ -17,11 +17,7 @@ use crate::{
     email::{
         PatchResult, conflicting_patch,
         grouped::{GroupedIngest, QueuedEmail},
-<<<<<<< HEAD
-        handle_email_patch, ingested_into_object, map_created_ids, parse_keywords,
-=======
-        handle_email_patch, ingested_into_object, invalid_pointer, parse_keywords,
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+        handle_email_patch, ingested_into_object, invalid_pointer, map_created_ids, parse_keywords,
     },
 };
 use common::{
@@ -1802,18 +1798,10 @@ impl EmailSet for Server {
             for destroy_id in will_destroy {
                 let document_id = destroy_id.document_id();
 
-<<<<<<< HEAD
                 match cache.email_by_id(&document_id).filter(|message| {
                     check_prefix(destroy_id, message.thread_id()) && can_read.allows(*message)
                 }) {
-                    Some(message) if can_destroy.allows(message) => {
-=======
-                match cache
-                    .email_by_jmap_id(destroy_id)
-                    .filter(|message| can_read.allows(*message))
-                {
                     Some(message) if can_destroy.allows_all(message) => {
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
                         destroy_ids.insert(document_id);
                         response.destroyed.push(destroy_id);
                     }

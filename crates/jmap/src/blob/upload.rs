@@ -9,12 +9,8 @@ use super::{
     download::{BlobAccess, BlobDownload},
     embedded::EmbeddedBlobs,
 };
-<<<<<<< HEAD
-use common::{Server, auth::AccessToken};
-use email::message::za::view::ZaMailView;
-=======
 use common::{Server, auth::AccessToken, config::mailstore::jmap::BLOB_MAX_DATA_SOURCES};
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+use email::message::za::view::ZaMailView;
 use jmap_proto::{
     error::set::SetError,
     method::upload::{

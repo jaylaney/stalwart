@@ -613,20 +613,9 @@ impl<T: AsyncWrite + AsyncRead + Unpin> Session<T> {
 
     #[inline(always)]
     pub async fn write(&mut self, bytes: &[u8]) -> Result<(), ()> {
-<<<<<<< HEAD
         // Issue #20: the reply to a 334 can carry a SASL response, also when
         // the session left the exchange (the MFA reply).
         self.data.za_answers_334 |= bytes.starts_with(b"334");
-        match self.stream.write_all(bytes).await {
-            Ok(_) => match self.stream.flush().await {
-                Ok(_) => {
-                    trc::event!(
-                        Smtp(SmtpEvent::RawOutput),
-                        SpanId = self.data.session_id,
-                        Size = bytes.len(),
-                        Contents = trc::Value::from_maybe_string(bytes),
-                    );
-=======
         let result = ready_or_timeout(self.params.timeout, async {
             match self.stream.write_all(bytes).await {
                 Ok(_) => match self.stream.flush().await {
@@ -637,7 +626,6 @@ impl<T: AsyncWrite + AsyncRead + Unpin> Session<T> {
                             Size = bytes.len(),
                             Contents = trc::Value::from_maybe_string(bytes),
                         );
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 
                         Ok(())
                     }

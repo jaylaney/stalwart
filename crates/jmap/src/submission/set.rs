@@ -4,11 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
-<<<<<<< HEAD
-use crate::email::trusted_email_id;
-=======
-use crate::changes::state::StateManager;
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+use crate::{changes::state::StateManager, email::trusted_email_id};
 use common::{
     Server,
     auth::AccessToken,
@@ -107,7 +103,6 @@ impl EmailSubmissionSet for Server {
         next_call: &mut Option<Call<RequestMethod<'x>>>,
     ) -> trc::Result<SetResponse<email_submission::EmailSubmission>> {
         let account_id = request.account_id.document_id();
-<<<<<<< HEAD
         let snapshot = match access_token.za_keys_for(account_id) {
             Some(keys) => Some(
                 self.za_snapshot(account_id, keys)
@@ -116,8 +111,6 @@ impl EmailSubmissionSet for Server {
             ),
             None => None,
         };
-        let mut response = SetResponse::from_request(&request, self.core.jmap.set_max_objects)?;
-=======
         let mut response = SetResponse::from_request(&request, self.core.jmap.set_max_objects)?
             .with_state(
                 self.assert_state(
@@ -127,7 +120,6 @@ impl EmailSubmissionSet for Server {
                 )
                 .await?,
             );
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
         let will_destroy = response.collect_will_destroy(request.unwrap_destroy());
 
         // Obtain submission quota

@@ -11,12 +11,8 @@ use common::{
         oauth::scope::OAuthScopes,
         sasl::{BearerFailure, BearerMechanism, SASL_CANCEL, SASL_EMPTY},
     },
-<<<<<<< HEAD
-    network::{SessionStream, limiter::LimiterResult},
-    za::ZA_MAIL_LOGIN_REFUSED,
-=======
     network::{SessionResult, SessionStream, limiter::LimiterResult},
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+    za::ZA_MAIL_LOGIN_REFUSED,
 };
 use compact_str::CompactString;
 use directory::Credentials;

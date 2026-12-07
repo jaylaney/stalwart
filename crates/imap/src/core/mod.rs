@@ -298,22 +298,10 @@ impl<T: SessionStream> SessionData<T> {
             .server
             .renew_access_token(&self.access_token, self.remote_addr)
             .await
-<<<<<<< HEAD
-            .caused_by(trc::location!())
+        {
             // Mail spec 3.3, ruling 11: the renewed token carries the
             // session's keys (R35's marker is carried by `renew_access_token`).
-            .map(|token| match self.access_token.session_keys() {
-                Some(keys) => token.with_session_keys(keys.clone()),
-                None => token,
-            })
-    }
-
-    /// Mail spec 3.3: whether this session holds its account's keys.
-    pub fn za_key_session(&self) -> bool {
-        self.access_token.za_keys_for(self.account_id).is_some()
-=======
-        {
-            Ok(access_token) => Ok(access_token),
+            Ok(access_token) => Ok(self.za_carry_session_keys(access_token)),
             Err(err)
                 if matches!(
                     err.as_ref(),
@@ -340,7 +328,9 @@ impl<T: SessionStream> SessionData<T> {
             self.server
                 .assert_session_access(access_token, self.remote_addr),
         )
-        .await;
+        .await
+        // Mail spec 3.3, ruling 11: a renewed token keeps the session's keys.
+        .map(|renewed| renewed.map(|token| self.za_carry_session_keys(token)));
         if result
             .as_ref()
             .is_err_and(|err| matches!(err.as_ref(), trc::EventType::Security(_)))
@@ -348,7 +338,20 @@ impl<T: SessionStream> SessionData<T> {
             self.write_bytes(SESSION_REVOKED_BYE).await.ok();
         }
         result
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+    }
+
+    /// Mail spec 3.3, ruling 11: a token renewed for this session carries the
+    /// keys the session logged in with.
+    fn za_carry_session_keys(&self, token: AccessToken) -> AccessToken {
+        match self.access_token.session_keys() {
+            Some(keys) => token.with_session_keys(keys.clone()),
+            None => token,
+        }
+    }
+
+    /// Mail spec 3.3: whether this session holds its account's keys.
+    pub fn za_key_session(&self) -> bool {
+        self.access_token.za_keys_for(self.account_id).is_some()
     }
 
     pub fn replace_stream_tx<U: SessionStream>(

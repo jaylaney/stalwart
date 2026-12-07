@@ -9,22 +9,16 @@ use crate::core::{MailboxId, Row, SelectedMailbox, Session, SessionData};
 use common::{
     MAX_RECEIVED_AT, auth::BuildAccessToken, ipc::PushNotification, network::SessionStream,
 };
-<<<<<<< HEAD
-use email::message::{
-    ingest::{
-=======
 use email::{
     mailbox::JUNK_ID,
-    message::ingest::{
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
-        IngestEmail, IngestSource, IngestedEmail,
-        group::{IngestGroup, ThreadKey},
-        recheck::ThreadRecheck,
+    message::{
+        ingest::{
+            IngestEmail, IngestSource, IngestedEmail,
+            group::{IngestGroup, ThreadKey},
+            recheck::ThreadRecheck,
+        },
+        za::search::ensure::ZaSearchEnsure,
     },
-<<<<<<< HEAD
-    za::search::ensure::ZaSearchEnsure,
-=======
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 };
 use imap_proto::{
     Command, ResponseCode, StatusResponse,
@@ -214,7 +208,10 @@ impl<T: SessionStream> SessionData<T> {
                     .received_at
                     .map(|received_at| received_at.clamp(0, MAX_RECEIVED_AT as i64) as u64);
 
-<<<<<<< HEAD
+                let train_classifier = mailbox_id == JUNK_ID
+                    || keywords
+                        .iter()
+                        .any(|k| matches!(k, Keyword::Junk | Keyword::NotJunk));
                 let key = match &parsed {
                     Some(parsed) if grouping => ThreadKey::new(parsed),
                     _ => ThreadKey::default(),
@@ -243,9 +240,7 @@ impl<T: SessionStream> SessionData<T> {
                             mailbox_ids: vec![mailbox_id],
                             keywords,
                             received_at,
-                            source: IngestSource::Imap {
-                                train_classifier: true,
-                            },
+                            source: IngestSource::Imap { train_classifier },
                             metadata: None,
                             session_id: self.session_id,
                         },
@@ -265,49 +260,6 @@ impl<T: SessionStream> SessionData<T> {
                     &mut last_change_id,
                 ),
                 Err(err) => return Err(append_error(err)),
-=======
-            let train_classifier = mailbox_id == JUNK_ID
-                || keywords
-                    .iter()
-                    .any(|k| matches!(k, Keyword::Junk | Keyword::NotJunk));
-            let key = match &parsed {
-                Some(parsed) if grouping => ThreadKey::new(parsed),
-                _ => ThreadKey::default(),
-            };
-            if group.must_flush_before(message.message.len()) {
-                match group.flush(&self.server).await {
-                    Ok(emails) => appended(
-                        emails,
-                        account_id,
-                        recheck,
-                        &mut created,
-                        &mut last_change_id,
-                    ),
-                    Err(err) => return Err(append_error(err).id(arguments.tag)),
-                }
-            }
-
-            if let Err(err) = group
-                .ingest(
-                    &self.server,
-                    IngestEmail {
-                        raw_message: &message.message,
-                        message: parsed.as_ref(),
-                        blob_hash: None,
-                        access_token: &access_token,
-                        mailbox_ids: vec![mailbox_id],
-                        keywords,
-                        received_at,
-                        source: IngestSource::Imap { train_classifier },
-                        metadata: None,
-                        session_id: self.session_id,
-                    },
-                    key,
-                )
-                .await
-            {
-                return Err(append_error(err).id(arguments.tag));
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
             }
             Ok::<_, trc::Error>(())
         }

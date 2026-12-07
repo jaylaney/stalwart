@@ -19,15 +19,11 @@ use common::{
     Server,
     auth::AccessToken,
     sharing::EffectiveAcl,
-<<<<<<< HEAD
-    storage::index::{ObjectIndexBuilder, PresenceFlags, RewritePresence},
-    za::{ZA_MAIL_KEYLESS, mail::za_acl_widens},
-=======
     storage::{
         create_lock::CreateLock,
         index::{ObjectIndexBuilder, PresenceFlags, RewritePresence},
     },
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+    za::{ZA_MAIL_KEYLESS, mail::za_acl_widens},
 };
 use email::{
     cache::{

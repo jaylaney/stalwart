@@ -208,13 +208,8 @@ async fn dkim_management(
         };
 
         // Generate new key and selector
-<<<<<<< HEAD
         #[cfg(not(feature = "test_mode"))]
-        let secret = match generate_dkim_private_key(algorithm).await? {
-=======
-        #[cfg(not(stalwart_tests))]
         let secret = match generate_dkim_private_key(algorithm, dkim.rsa_key_size).await? {
->>>>>>> a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
             Ok(secret) => secret,
             Err(err) => {
                 return Ok(Outcome::fatal(err));
