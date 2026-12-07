@@ -10,14 +10,19 @@
 
 use super::{
     STRONG,
+    dav_seal::resource_id,
     fanout::{CONTENT_TYPE, KEY1_CAL, MKCALENDAR, NO_REPLY, Party, START_A, invite, uid_copies},
 };
 use crate::utils::{
     http::HttpRequest,
     server::TestServer,
-    za::{HookParked, inbox_ids, new_inbox_items, plant_sealed_event, za_uid_leases},
+    za::{HookParked, inbox_ids, new_inbox_items, plant_sealed_event, za_uid_leases, za_unlock},
 };
-use common::za::{lease::ZaUidLease, test_hooks};
+use common::{
+    auth::AccessToken,
+    za::{lease::ZaUidLease, test_hooks},
+};
+use dav::common::create::za_test_conditional_event_create;
 use groupware::calendar::seal::TokenPairs;
 use hyper::{Method, StatusCode};
 use std::{future::Future, time::Duration};
@@ -381,7 +386,8 @@ pub async fn test(test: &mut TestServer) {
         .with_status(hyper::StatusCode::NO_CONTENT);
 
     // (f) A protected DAV create reserves both its UID and its path before fan-out.
-    let path = format!("{KEY1_CAL}fo-path.ics");
+    let name = "fo-path.ics";
+    let path = format!("{KEY1_CAL}{name}");
     let other_path = format!("{KEY1_CAL}fo-other-path.ics");
     let uid = "za-lease-path";
     let other_uid = "za-lease-other-path";
@@ -421,6 +427,20 @@ pub async fn test(test: &mut TestServer) {
             .unwrap()
             .contains(&format!("UID:{uid}"))
     );
+    let calendar_id = resource_id(test, key1.id, "default").await;
+    let owner = AccessToken::new_maybe_invalid(test.server.access_token(key1.id).await.unwrap())
+        .with_session_keys(za_unlock(test, key1.id, STRONG).await);
+    assert_eq!(
+        za_test_conditional_event_create(&test.server, &owner, calendar_id, name).await,
+        Err(StatusCode::PRECONDITION_FAILED),
+        "the protected create admission accepted an occupied path"
+    );
+    assert_eq!(
+        za_uid_leases(test).await,
+        0,
+        "conditional admission left a path reservation"
+    );
+
     let other_event = invite(other_uid, START_A, &[]);
     key1.client
         .request_with_headers("PUT", &path, create_only, other_event.clone())

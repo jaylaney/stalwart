@@ -15,7 +15,7 @@ use groupware::cache::GroupwareCache;
 use hyper::StatusCode;
 use std::{ops::RangeInclusive, time::Duration};
 use store::{
-    InMemoryStore, Store, U32_LEN, U64_LEN,
+    InMemoryStore, U32_LEN, U64_LEN,
     rand::{self, RngExt},
     write::{AssignedIds, BatchBuilder},
     xxhash_rust::xxh3::xxh3_64,
@@ -186,28 +186,7 @@ pub(crate) async fn lock_keyed_event_create(
     name: &str,
     headers: &RequestHeaders<'_>,
 ) -> crate::Result<ZaUidLeaseGuard> {
-    reserve_keyed_event_path(
-        server.store(),
-        account_id,
-        calendar_id,
-        name,
-        headers,
-        || keyed_event_path_exists(server, access_token, account_id, calendar_id, name),
-    )
-    .await
-}
-
-async fn reserve_keyed_event_path<F>(
-    store: &Store,
-    account_id: u32,
-    calendar_id: u32,
-    name: &str,
-    headers: &RequestHeaders<'_>,
-    path_exists: impl Fn() -> F,
-) -> crate::Result<ZaUidLeaseGuard>
-where
-    F: Future<Output = trc::Result<Option<bool>>> + Send,
-{
+    let store = server.store();
     for attempt in 0..CREATE_LOCK_ATTEMPTS {
         if attempt > 0 {
             let backoff = rand::rng().random_range(CREATE_LOCK_RETRY_MS);
@@ -225,7 +204,15 @@ where
             let guard = ZaUidLeaseGuard::new(store.clone(), lease);
             match guard.lease().is_current(store).await {
                 Ok(true) => {
-                    let err = match path_exists().await {
+                    let err = match keyed_event_path_exists(
+                        server,
+                        access_token,
+                        account_id,
+                        calendar_id,
+                        name,
+                    )
+                    .await
+                    {
                         Ok(Some(false)) => return Ok(guard),
                         Ok(Some(true)) => created_concurrently(headers),
                         Ok(None) => DavError::Code(StatusCode::CONFLICT),
@@ -243,7 +230,9 @@ where
         }
     }
 
-    if path_exists().await? == Some(true) {
+    if keyed_event_path_exists(server, access_token, account_id, calendar_id, name).await?
+        == Some(true)
+    {
         Err(created_concurrently(headers))
     } else {
         Err(DavError::Code(StatusCode::SERVICE_UNAVAILABLE))
@@ -298,69 +287,31 @@ pub(crate) fn created_concurrently(headers: &RequestHeaders<'_>) -> DavError {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use common::DavName;
-    use groupware::calendar::CalendarEvent;
-    use store::{
-        Serialize, ValueKey,
-        backend::ephemeral::EphemeralStore,
-        write::{Archive, ArchiveBytes, Archiver},
-    };
-    use types::{collection::Collection, field::Field};
-
-    #[tokio::test]
-    async fn conditional_admission_rejects_an_occupied_keyed_path() {
-        let store = EphemeralStore::open();
-        let (account_id, calendar_id, event_id) = (7, 3, 42);
-        let name = "existing.ics";
-        let mut headers = RequestHeaders::new("/dav/cal/_7/calendar/existing.ics");
-        assert!(headers.parse("If-None-Match", "*"));
-
-        let event = CalendarEvent {
-            names: vec![DavName::new(name.to_string(), calendar_id)],
-            ..Default::default()
-        };
-        let mut batch = BatchBuilder::new();
-        batch
-            .with_account_id(account_id)
-            .with_collection(Collection::CalendarEvent)
-            .with_document(event_id)
-            .set(Field::ARCHIVE, Archiver::new(event).serialize().unwrap());
-        store.write_batch(&mut batch).await.unwrap();
-
-        let result =
-            reserve_keyed_event_path(&store, account_id, calendar_id, name, &headers, || async {
-                let archive = store
-                    .get_value_fresh::<Archive<ArchiveBytes>>(ValueKey::archive(
-                        account_id,
-                        Collection::CalendarEvent,
-                        event_id,
-                    ))
-                    .await?
-                    .expect("the test event stays present");
-                let event = archive.unarchive::<CalendarEvent>()?;
-                Ok(Some(event.names.iter().any(|stored| {
-                    stored.parent_id() == calendar_id && stored.name.as_str() == name
-                })))
-            })
-            .await;
-        assert!(matches!(
-            result,
-            Err(DavError::Code(StatusCode::PRECONDITION_FAILED))
-        ));
-
-        let lease = ZaUidLease::try_acquire_dav_path(
-            &store,
-            account_id,
-            calendar_id,
-            name,
-            CREATE_LOCK_EXPIRY_SECS,
-        )
-        .await
-        .unwrap()
-        .expect("conditional rejection released the path");
-        assert!(lease.release(&store).await);
+/// Exercise conditional admission against the stored resources of a test account.
+#[cfg(feature = "test_mode")]
+pub async fn za_test_conditional_event_create(
+    server: &Server,
+    access_token: &AccessToken,
+    calendar_id: u32,
+    name: &str,
+) -> Result<(), StatusCode> {
+    let mut headers = RequestHeaders::default();
+    assert!(headers.parse("If-None-Match", "*"));
+    match lock_keyed_event_create(
+        server,
+        access_token,
+        access_token.account_id(),
+        calendar_id,
+        name,
+        &headers,
+    )
+    .await
+    {
+        Ok(lease) => {
+            lease.release().await;
+            Ok(())
+        }
+        Err(DavError::Code(status)) => Err(status),
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
