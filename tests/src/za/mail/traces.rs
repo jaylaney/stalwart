@@ -917,6 +917,19 @@ fn is_position_reason(reason: &str) -> bool {
         .is_some_and(|(line, column)| line.parse::<u32>().is_ok() && column.parse::<u32>().is_ok())
 }
 
+/// The replacement trace in `managed_script_save` carries the undecodable
+/// script's error as its reason, rendered by `trc::Error`'s `Display`: the
+/// fixed event name, the inner reason and its `causedBy` location. Only the
+/// inner reason can carry script text, so it must be the position alone.
+fn is_wrapped_position_reason(reason: &str) -> bool {
+    reason
+        .strip_prefix("Unexpected store error (store.unexpected-error): reason = ")
+        .and_then(|rest| rest.split_once(", causedBy = "))
+        .is_some_and(|(inner, location)| {
+            is_position_reason(inner) && location.starts_with("crates/email/src/sieve/rules/")
+        })
+}
+
 /// Spec 10, issue #21: a managed (vacation) script that does not compile is
 /// traced with the error's position only, for every account.
 ///
@@ -924,7 +937,7 @@ fn is_position_reason(reason: &str) -> bool {
 /// `managed_script_save` (`crates/email/src/sieve/rules/managed.rs`). A text
 /// and an HTML body, each under the handler's 2048-byte limit, whose
 /// MIME-encoded body exceeds the untrusted compiler's string limit (4096
-/// bytes by default) fail that compile; the failure is answered as a
+/// bytes before v1.2.3, 8192 from it, so the case lowers it) fail that compile; the failure is answered as a
 /// `notUpdated` error and is not traced. The traced compile reason is the
 /// stored script's: a managed script whose bytecode does not decode is
 /// recompiled from its source, and a source that does not compile is traced
@@ -1024,7 +1037,10 @@ async fn vacation_compile_error_reason_is_fixed(
     );
     assert!(!reasons.is_empty(), "no compile error traced");
     for reason in reasons {
-        assert!(is_position_reason(&reason), "the traced reason: {reason:?}");
+        assert!(
+            is_wrapped_position_reason(&reason),
+            "the traced reason: {reason:?}"
+        );
     }
 
     // The managed script and the inactive copy of the replaced one.
