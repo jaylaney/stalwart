@@ -32,6 +32,7 @@ use common::{
         vault::{VaultRead, ZaVaultExtra, za_argon2_params, za_derive_root},
     },
     cache::invalidate::CacheInvalidationBuilder,
+    config::groupware::DISPLAY_NAME_ACCOUNT,
     ipc::CacheInvalidation,
     za::search::setup::za_setup_manifest,
 };
@@ -1143,16 +1144,15 @@ async fn za_has_user_calendars(server: &Server, account_id: u32) -> trc::Result<
             .za_has_documents(account_id, Collection::Calendar)
             .await;
     };
-    let expected_display = format!(
-        "{} ({})",
-        server
-            .core
-            .groupware
-            .default_calendar_display_name
-            .as_deref()
-            .unwrap_or(default_name),
-        account.name()
-    );
+    // The display name `create_default_calendar` writes (v1.2.3: the
+    // configured template with `{account}` replaced by the account name).
+    let expected_display = server
+        .core
+        .groupware
+        .default_calendar_display_name
+        .as_deref()
+        .unwrap_or(default_name)
+        .replace(DISPLAY_NAME_ACCOUNT, account.name());
     let mut count = 0u32;
     let mut user_data = false;
     let mut default_id = None;
