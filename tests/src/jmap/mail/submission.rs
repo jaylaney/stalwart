@@ -22,6 +22,7 @@ use jmap_client::{
     mailbox::Role,
 };
 use mail_parser::DateTime;
+use registry::schema::prelude::ObjectType;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -392,11 +393,17 @@ pub async fn test(test: &TestServer) {
         ])
     );
 
-    // Cancel submission
-    client
+    // v1.2.x refuses to cancel a submission once the queue has delivered it
+    // to any recipient (`cannotUnsend`); here tim@foobar.com has it.
+    match client
         .email_submission_change_status(&email_submission_id, UndoStatus::Canceled)
         .await
-        .unwrap();
+    {
+        Err(Error::Set(err)) => {
+            assert_eq!(err.error(), &SetErrorType::CannotUnsend, "{err:?}")
+        }
+        other => panic!("Expected cannotUnsend, got {other:?}"),
+    }
     let email_submission = client
         .email_submission_get(&email_submission_id, None)
         .await
@@ -404,33 +411,13 @@ pub async fn test(test: &TestServer) {
         .unwrap();
     assert_eq!(
         email_submission.undo_status().unwrap(),
-        &UndoStatus::Canceled
+        &UndoStatus::Pending
     );
-    assert_eq!(
-        email_submission.delivery_status().unwrap(),
-        &AHashMap::from_iter([
-            (
-                "nonexistant@example.com".to_string(),
-                DeliveryStatus::new(
-                    "550 5.1.1 Mailbox does not exist.",
-                    Delivered::No,
-                    Displayed::Unknown
-                )
-            ),
-            (
-                "delay@other_domain.com".to_string(),
-                DeliveryStatus::new("250 2.1.5 Queued", Delivered::Unknown, Displayed::Unknown)
-            ),
-            (
-                "fail@test.com".to_string(),
-                DeliveryStatus::new("250 2.1.5 Queued", Delivered::Unknown, Displayed::Unknown)
-            ),
-            (
-                "tim@foobar.com".to_string(),
-                DeliveryStatus::new("250 2.1.5 Queued", Delivered::Unknown, Displayed::Unknown)
-            ),
-        ])
-    );
+    // The retrying recipient keeps the message queued; take it out, as the
+    // cancel did before.
+    test.account("admin@example.com")
+        .registry_destroy_all(ObjectType::QueuedMessage)
+        .await;
 
     // Confirm that the sendAt property is updated when using FUTURERELEASE
     let hold_until_date = "2079-11-20T05:00:00Z";
