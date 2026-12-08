@@ -420,23 +420,51 @@ async fn starttls_keeps_keys(test: &TestServer, id: u32) {
     let line = plain_line(&mut plain, "s1 ").await;
     assert!(line.starts_with("s1 OK"), "{line}");
     assert_eq!(live_keys(id), base + 1);
+    // v1.2.3 accepts STARTTLS only in the Not Authenticated state (RFC
+    // 9051), for every account, so an authenticated session can no longer
+    // be upgraded: the refusal leaves the keyed session as it was.
     plain.get_mut().write_all(b"s2 STARTTLS\r\n").await.unwrap();
     let line = plain_line(&mut plain, "s2 ").await;
-    assert!(line.starts_with("s2 OK"), "{line}");
+    assert!(line.starts_with("s2 BAD"), "{line}");
+    assert_eq!(
+        live_keys(id),
+        base + 1,
+        "the refused STARTTLS kept the keys"
+    );
+    plain
+        .get_mut()
+        .write_all(b"s3 SELECT INBOX\r\n")
+        .await
+        .unwrap();
+    let line = plain_line(&mut plain, "s3 ").await;
+    assert!(line.starts_with("s3 OK"), "{line}");
+    plain.get_mut().write_all(b"s4 LOGOUT\r\n").await.unwrap();
+    let line = plain_line(&mut plain, "s4 ").await;
+    assert!(line.starts_with("s4 OK"), "{line}");
+    drop(plain);
+    assert_keys_within(id, base, LOGOUT_DROP, "LOGOUT drops the keys").await;
+
+    // Upgraded before login, the session authenticates over TLS and holds
+    // the keys there.
+    let mut plain = BufReader::new(TcpStream::connect(IMAP_PLAIN).await.unwrap());
+    plain_line(&mut plain, "* OK").await;
+    plain.get_mut().write_all(b"t1 STARTTLS\r\n").await.unwrap();
+    let line = plain_line(&mut plain, "t1 ").await;
+    assert!(line.starts_with("t1 OK"), "{line}");
     assert!(
         plain.buffer().is_empty(),
         "nothing read past the STARTTLS answer"
     );
-
     let mut tls = Conn::upgrade(plain.into_inner()).await;
-    tls.exchange("s3 SELECT INBOX\r\n", "s3 OK").await;
-    tls.exchange("s4 FETCH 1:* FLAGS\r\n", "s4 OK").await;
-    assert_eq!(
-        live_keys(id),
-        base + 1,
-        "the keys follow the session into TLS"
-    );
-    tls.exchange("s5 LOGOUT\r\n", "s5 OK").await;
+    tls.exchange(
+        &format!("t2 AUTHENTICATE PLAIN {}\r\n", plain_sasl(NAME, STRONG)),
+        "t2 OK",
+    )
+    .await;
+    tls.exchange("t3 SELECT INBOX\r\n", "t3 OK").await;
+    tls.exchange("t4 FETCH 1:* FLAGS\r\n", "t4 OK").await;
+    assert_eq!(live_keys(id), base + 1, "the TLS session holds the keys");
+    tls.exchange("t5 LOGOUT\r\n", "t5 OK").await;
     assert_keys_within(id, base, LOGOUT_DROP, "LOGOUT drops the keys").await;
 }
 
