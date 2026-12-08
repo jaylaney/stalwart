@@ -780,6 +780,10 @@ async fn case_publication_counts_and_modseq(test: &TestServer, key: &Account) {
     let w_uid = row(witness);
     let d_uid = row(d.document_id());
     let witness_modseq = raw_end + 1;
+    // v1.2.3 serves only messages the session has announced (a delivery
+    // enters the selected view at its EXISTS, after the command that synced
+    // it), for every account: NOOP announces the witness first.
+    imap.send_ok("NOOP").await;
     imap.send(&format!("UID FETCH {w_uid} (UID FLAGS MODSEQ)"))
         .await;
     let original = imap.assert_read(Type::Tagged, ResponseType::Ok).await;
