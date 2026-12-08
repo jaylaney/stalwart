@@ -1128,10 +1128,25 @@ async fn za_assert_no_data(server: &Server, account_id: u32) -> trc::Result<Opti
     Ok(None)
 }
 
+/// The display names `create_default_calendar` gives an account's default
+/// calendar from the configured template: v1.2.3's, the template with
+/// `{account}` replaced by the account name, and the released fork 0.4.0's
+/// (base 1.0.3), `"{template} ({account})"`, which an account created before
+/// the upgrade and still pending setup holds (Task 3 review C10). The two
+/// agree for the generated defaults (0.4.0's "Stalwart Calendar", v1.2.3's
+/// "Stalwart Calendar ({account})"), and differ for an operator's template
+/// or a template a 0.4.0 store persisted.
+fn za_default_display_names(template: &str, account: &str) -> [String; 2] {
+    [
+        template.replace(DISPLAY_NAME_ACCOUNT, account),
+        format!("{template} ({account})"),
+    ]
+}
+
 /// True when the account holds any calendar document other than a sole
 /// untouched default calendar: the name `create_default_calendar` gives it,
 /// no ACLs or dead properties, and at most the one preferences entry it
-/// writes (display name unchanged, no description, color, default alerts or
+/// writes (display name as v1.2.3 or 0.4.0 wrote it, no description, color, default alerts or
 /// time zone; a custom `calendar-timezone` is sealed material, spec 7.2).
 async fn za_has_user_calendars(server: &Server, account_id: u32) -> trc::Result<bool> {
     let Some(default_name) = server.core.groupware.default_calendar_name.as_deref() else {
@@ -1144,15 +1159,17 @@ async fn za_has_user_calendars(server: &Server, account_id: u32) -> trc::Result<
             .za_has_documents(account_id, Collection::Calendar)
             .await;
     };
-    // The display name `create_default_calendar` writes (v1.2.3: the
-    // configured template with `{account}` replaced by the account name).
-    let expected_display = server
-        .core
-        .groupware
-        .default_calendar_display_name
-        .as_deref()
-        .unwrap_or(default_name)
-        .replace(DISPLAY_NAME_ACCOUNT, account.name());
+    // The display names `create_default_calendar` writes, at v1.2.3 and at
+    // the released fork 0.4.0.
+    let expected_display = za_default_display_names(
+        server
+            .core
+            .groupware
+            .default_calendar_display_name
+            .as_deref()
+            .unwrap_or(default_name),
+        account.name(),
+    );
     let mut count = 0u32;
     let mut user_data = false;
     let mut default_id = None;
@@ -1170,7 +1187,9 @@ async fn za_has_user_calendars(server: &Server, account_id: u32) -> trc::Result<
                     && match calendar.preferences.as_slice() {
                         [] => true,
                         [prefs] => {
-                            prefs.name.as_str() == expected_display
+                            expected_display
+                                .iter()
+                                .any(|name| name.as_str() == prefs.name.as_str())
                                 && prefs.description.is_none()
                                 && prefs.color.is_none()
                                 && prefs.default_alerts.is_empty()
@@ -2043,5 +2062,40 @@ mod tests {
             Some(ORIGIN)
         );
         assert_eq!(header_of(&response, header::VARY), Some("Origin"));
+    }
+
+    /// Task 3 review C10: an untouched default calendar's display name is
+    /// either form `create_default_calendar` wrote, v1.2.3's or the released
+    /// fork 0.4.0's, and nothing else.
+    #[test]
+    fn default_calendar_display_names_cover_both_releases() {
+        // The generated defaults: 0.4.0's template and v1.2.3's agree.
+        let v040 = za_default_display_names("Stalwart Calendar", "alice");
+        let v123 = za_default_display_names("Stalwart Calendar ({account})", "alice");
+        assert!(v040.iter().any(|name| name == "Stalwart Calendar (alice)"));
+        assert!(v123.iter().any(|name| name == "Stalwart Calendar (alice)"));
+        // A template a 0.4.0 store persisted, or an operator's: v1.2.3 now
+        // writes the template as it stands, 0.4.0 wrote it with the account.
+        assert_eq!(
+            za_default_display_names("Team", "alice"),
+            ["Team".to_string(), "Team (alice)".to_string()]
+        );
+        // An operator's template naming the account.
+        assert_eq!(
+            za_default_display_names("{account}'s calendar", "alice"),
+            [
+                "alice's calendar".to_string(),
+                "{account}'s calendar (alice)".to_string()
+            ]
+        );
+        // Any other name is user data.
+        for name in ["Team (bob)", "Stalwart Calendar", "Work"] {
+            assert!(
+                !za_default_display_names("Team", "alice")
+                    .iter()
+                    .any(|candidate| candidate == name),
+                "{name}"
+            );
+        }
     }
 }
