@@ -799,7 +799,6 @@ struct Events<'x> {
     second: String,
 }
 
-const MODIFIED: &str = "Another process modified this calendar event, please try again.";
 const DRAFTS: &str = "Drafts are not available for zero-access accounts.";
 const UNAVAILABLE: &str = "This property is not available for zero-access accounts.";
 const ATTACHMENTS: &str = "Event attachments are not available for zero-access accounts.";
@@ -1374,14 +1373,23 @@ async fn create_holds_the_lease(events: &Events<'_>) {
         async move { account.jmap_create("CalendarEvent", [object], none()).await },
     )
     .await;
+    // The parked create holds the account's UID lease (spec 5.4).
+    assert!(
+        common::za::lease::ZaUidLease::acquire(events.test.server.store(), events.pair.key_id, UID)
+            .await
+            .unwrap()
+            .is_none(),
+        "the parked create does not hold the UID lease"
+    );
+    // v1.2.3 takes upstream's UID create lock around the whole
+    // `CalendarEvent/set` before any object is reached, so a competing
+    // create of the same UID now fails the method with upstream's answer
+    // (`serverUnavailable`, after the lock's retries) instead of reaching
+    // the lease and its per-object `forbidden`.
     let reply = events.create(vec![events.event(UID)]).await;
     let first = parked.finish().await;
 
-    assert_eq!(
-        set_error(reply.not_created(0)),
-        ("forbidden", Some(MODIFIED), Value::Null),
-        "{reply:?}"
-    );
+    assert_eq!(method_error(&reply), Some("serverUnavailable"), "{reply:?}");
     let document_id = Events::created_document(&first, 0);
     assert_eq!(uid_copies(events.test, events.pair.key_id, UID).await, 1);
     assert_eq!(za_uid_leases(events.test).await, 0);
