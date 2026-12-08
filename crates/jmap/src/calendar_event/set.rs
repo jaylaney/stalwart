@@ -201,6 +201,11 @@ impl CalendarEventSet for Server {
         using: CapabilityIds,
     ) -> trc::Result<SetResponse<calendar_event::CalendarEvent>> {
         let account_id = request.account_id.document_id();
+        // Release 6 spec 6.5: a key account's events are written by the pipeline,
+        // under the account's UID lease, so they skip upstream's create locks.
+        if self.za_is_key_account(account_id).await? {
+            return za::za_calendar_event_set(self, request, access_token, using).await;
+        }
         let locks = self
             .acquire_create_locks(
                 request
@@ -239,10 +244,6 @@ impl CalendarEventSet for Server {
         uids_locked: bool,
     ) -> trc::Result<SetResponse<calendar_event::CalendarEvent>> {
         let account_id = request.account_id.document_id();
-        // Release 6 spec 6.5: a key account's events are written by the pipeline.
-        if self.za_is_key_account(account_id).await? {
-            return za::za_calendar_event_set(self, request, access_token, using).await;
-        }
         let metadata = ObjectMetadata::new(self, access_token, using, MetadataType::CalendarEvent);
         let sampled = metadata.viewer_change_id(self, account_id).await?;
         let cache = if uids_locked {
