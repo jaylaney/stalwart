@@ -13,7 +13,12 @@ use jmap_client::{
     email, mailbox,
     sieve::query::{Comparator, Filter},
 };
-use registry::schema::{prelude::ObjectType, structs::SieveUserScript};
+use mail_auth::{dns::TxtRecordParser, spf::SpfRecord};
+use registry::schema::{
+    prelude::ObjectType,
+    properties::Property,
+    structs::{Expression, SenderAuth, SieveUserScript},
+};
 use std::{
     fs,
     path::PathBuf,
@@ -307,6 +312,32 @@ pub async fn test(test: &TestServer) {
         Instant::now() + Duration::from_secs(10),
     );
 
+    // v1.2.x mails a Sieve `reject` notice (an MDN with a null return path)
+    // only to a verified return path: an authenticated sender or an SPF pass
+    // for the MAIL FROM domain. The LMTP listener verifies no SPF by default,
+    // so the reject cases enable it, give remote.org a passing record and
+    // reconnect.
+    admin
+        .registry_update_setting(
+            SenderAuth {
+                spf_from_verify: Expression {
+                    else_: "relaxed".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &[Property::SpfFromVerify],
+        )
+        .await;
+    admin.reload_settings().await;
+    server.txt_add(
+        "remote.org",
+        SpfRecord::parse(b"v=spf1 ip4:127.0.0.1 -all").unwrap(),
+        Instant::now() + Duration::from_secs(120),
+    );
+    // A session evaluates its SPF strategy when it connects.
+    lmtp = SmtpConnection::connect().await;
+
     // Run reject and duplicate check tests
     lmtp.ingest(
         "bill@remote.org",
@@ -450,6 +481,13 @@ pub async fn test(test: &TestServer) {
         ),
     )
     .await;
+
+    // Back to the default SPF verification for the rest of the suite.
+    admin
+        .registry_update_setting(SenderAuth::default(), &[Property::SpfFromVerify])
+        .await;
+    admin.reload_settings().await;
+    lmtp = SmtpConnection::connect().await;
 
     // Run enclose + redirect tests
     client
