@@ -1309,6 +1309,11 @@ async fn unavailable_refusal(test: &TestServer, account: &Account) {
     let reply = account.jmap_method_call("Email/query", args).await;
     assert_eq!(reply.name_at(0), "Email/query", "{:?}", reply.0);
     assert_eq!(reply.ids().count(), 1, "{:?}", reply.0);
+    // v1.2.3 searches only the messages the session has announced (a
+    // message delivered while it was selected enters the view at its
+    // EXISTS, after the command that found it), for every account: the
+    // refused searches above announced nothing, so NOOP announces it.
+    imap.send_ok("NOOP").await;
     let result = served(&mut imap, &format!("SEARCH BODY {TERM}"), "* SEARCH").await;
     assert_eq!(result.split_whitespace().count(), 3, "{result}");
     imap.send_ok("LOGOUT").await;
