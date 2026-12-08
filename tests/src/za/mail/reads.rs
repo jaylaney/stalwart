@@ -580,8 +580,13 @@ async fn offsets_round_trip(key: &Account, plain: &Account) {
     assert_eq!(key_email, plain_email, "Email/get");
     assert_eq!(key_email["hasAttachment"], true, "{key_email}");
     assert_eq!(key_whole, plain_whole, "the whole-message download");
+    // v1.2.3 heads the delivered message with its Return-Path, then
+    // Delivered-To, for every account.
     assert!(
-        key_whole.starts_with(&format!("Delivered-To: {RCPT}\r\n")),
+        key_whole.starts_with("Return-Path: <")
+            && key_whole
+                .split_once("\r\n")
+                .is_some_and(|(_, rest)| rest.starts_with(&format!("Delivered-To: {RCPT}\r\n"))),
         "{key_whole}"
     );
 }

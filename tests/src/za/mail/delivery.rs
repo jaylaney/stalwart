@@ -339,8 +339,11 @@ async fn delivery_is_sealed_under_pk(test: &TestServer, id: u32) {
     assert_received_as(&raw, &message);
     let raw_headers = meta.raw_headers().unwrap();
     let meta = meta.unarchive().unwrap();
+    // v1.2.3 heads the delivered message with its Return-Path, then
+    // Delivered-To, for every account.
     assert!(
-        raw_headers.starts_with(format!("Delivered-To: {KEY}\r\n").as_bytes()),
+        raw_headers
+            .starts_with(format!("Return-Path: <{SENDER}>\r\nDelivered-To: {KEY}\r\n").as_bytes()),
         "{}",
         String::from_utf8_lossy(&raw_headers)
     );
