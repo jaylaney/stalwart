@@ -424,7 +424,9 @@ END:VCARD"#
         .next()
         .unwrap()
         .1
-        .assert_is_equal(json!({
+        // v1.2.x answers a list of cards per blob (a vCard stream can hold
+        // several), as RFC 9610 defines `parsed`.
+        .assert_is_equal(json!([{
           "name": {
             "full": "Jane Doe"
           },
@@ -454,7 +456,7 @@ END:VCARD"#
           },
           "@type": "Card",
           "kind": "individual"
-        }));
+        }]));
 
     // Deletion tests
     test.wait_for_tasks().await;
