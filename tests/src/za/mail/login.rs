@@ -468,10 +468,16 @@ async fn starttls_keeps_keys(test: &TestServer, id: u32) {
     assert_keys_within(id, base, LOGOUT_DROP, "LOGOUT drops the keys").await;
 }
 
-/// Mail spec 4 (RF-4): a password change ends no open session; the old
-/// password no longer logs in and the new one reads the same message.
+/// Mail spec 4 (RF-4): the old password no longer logs in and the new one
+/// reads the same message. v1.2.3 checks each IMAP command's access and
+/// ends a session whose credential changed, for every account (a key
+/// account's credential version is its binding, release 6 D19), so the
+/// open session now ends with `BYE` and its keys are dropped, where RF-4
+/// had it read on.
 async fn rf_4_password_change_mid_session(test: &TestServer) {
     println!("rf_4_password_change_mid_session");
+    let id = test.account(NAME).id().document_id();
+    let base = baseline(test, id);
     deliver(
         test,
         "sender@example.org",
@@ -493,9 +499,15 @@ async fn rf_4_password_change_mid_session(test: &TestServer) {
     .await
     .expect(200);
     first.send("FETCH 1 (BODY[])").await;
-    let before = body_literal(&first.assert_read(Type::Tagged, ResponseType::Ok).await);
-    assert!(before.contains(BODY_CANARY), "{before}");
-    assert_eq!(before, opened, "the open session reads the same bytes");
+    let bye = first.read(Type::Untagged).await;
+    assert!(
+        bye.last()
+            .is_some_and(|line| line.starts_with("* BYE Account access changed")),
+        "{bye:?}"
+    );
+    first.assert_disconnect().await;
+    assert_keys_within(id, base, LOGOUT_DROP, "the ended session drops the keys").await;
+    let before = opened;
 
     let mut second = ImapConnection::connect(b"_b ").await;
     let refused = imap_refused(&mut second, NAME, STRONG).await;
@@ -508,9 +520,9 @@ async fn rf_4_password_change_mid_session(test: &TestServer) {
     second.send("FETCH 1 (BODY[])").await;
     let after = body_literal(&second.assert_read(Type::Tagged, ResponseType::Ok).await);
     assert_eq!(after, before, "the new password reads the same bytes");
+    second.send_ok("LOGOUT").await;
     // The `pk`-sealed message opens with the new password's keys: the
     // private key is unchanged by the password change.
-    let id = test.account(NAME).id().document_id();
     let document_id = *message_ids(test, id).await.last().unwrap();
     let (_, raw) = open_message(test, id, NEW, document_id).await;
     assert!(
@@ -524,6 +536,4 @@ async fn rf_4_password_change_mid_session(test: &TestServer) {
     )
     .await
     .expect(200);
-    first.send_ok("LOGOUT").await;
-    second.send_ok("LOGOUT").await;
 }
