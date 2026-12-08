@@ -31,7 +31,7 @@ use sha2::{Digest, Sha256};
 use std::{sync::LazyLock, time::Duration};
 use store::{
     IterateParams, Store, Subspace, U64_LEN, ValueKey, ZA_UID_LEASE_PREFIX, rand,
-    write::{AnyClass, BatchBuilder, ValueClass, assert::AssertValue, now},
+    write::{AnyClass, BatchBuilder, ValueClass, assert::AssertValue, key::SystemKind, now},
 };
 use trc::AddContext;
 use xxhash_rust::xxh3::xxh3_64;
@@ -162,15 +162,29 @@ pub async fn sweep_expired_uid_leases(store: &Store) -> trc::Result<usize> {
 /// The subspace that holds every lease (ruling 24).
 pub const LEASE_SUBSPACE: Subspace = Subspace::System;
 
-/// The other first bytes of `Subspace::System`: upstream's `SystemKind`
-/// keys. The in-memory store's `KV_*` prefixes are a separate key space and
-/// cannot collide with a lease. A merge that adds a `SystemKind` variant
-/// adds its byte here.
+/// The first byte of each of upstream's `SystemKind` keys, the other keys
+/// of `Subspace::System`. The in-memory store's `KV_*` prefixes are a
+/// separate key space and cannot collide with a lease. The match is
+/// exhaustive, with no wildcard (Task 3 review C5): a variant a merge adds
+/// stops the build here until it is classified, its byte listed in
+/// `SYSTEM_KEY_PREFIXES` and checked against `ZA_UID_LEASE_PREFIX`. As in
+/// `za_has_tasks`, the enterprise-only variant follows this crate's
+/// `enterprise` feature, which enables the store's.
+const fn system_kind_byte(kind: SystemKind) -> u8 {
+    match kind {
+        SystemKind::SchemaVersion => SystemKind::SchemaVersion as u8,
+        SystemKind::NodeId => SystemKind::NodeId as u8,
+        #[cfg(feature = "enterprise")]
+        SystemKind::BlobMirrorRepair => SystemKind::BlobMirrorRepair as u8,
+    }
+}
+
+/// Every `SystemKind` byte, from `system_kind_byte`.
 const SYSTEM_KEY_PREFIXES: &[u8] = &[
-    store::write::key::SystemKind::SchemaVersion as u8,
-    store::write::key::SystemKind::NodeId as u8,
-    // `SystemKind::BlobMirrorRepair` (0x02) exists only with `enterprise`.
-    2,
+    system_kind_byte(SystemKind::SchemaVersion),
+    system_kind_byte(SystemKind::NodeId),
+    #[cfg(feature = "enterprise")]
+    system_kind_byte(SystemKind::BlobMirrorRepair),
 ];
 
 const _: () = {
