@@ -26,7 +26,7 @@ ar@example.org>' with code 550 (5.1.2) 'User does not exist')
 
 
 --mime_boundary
-Content-Type: message/delivery-status; charset="utf-8"
+Content-Type: message/delivery-status
 Content-Transfer-Encoding: 7bit
 
 Reporting-MTA: dns;mx.example.org
