@@ -10,8 +10,6 @@ use crate::{
 };
 use ::email::sieve::SeenIdHash;
 use jmap_client::{
-    Error,
-    core::set::{SetError, SetErrorType},
     email, mailbox,
     sieve::query::{Comparator, Filter},
 };
@@ -48,15 +46,28 @@ pub async fn test(test: &TestServer) {
         .sieve_script_validate(get_script("validate_ok"))
         .await
         .unwrap();
-    assert!(matches!(
-        client
-            .sieve_script_validate(get_script("validate_error"))
-            .await,
-        Err(Error::Set(SetError {
-            type_: SetErrorType::InvalidScript,
-            ..
-        }))
-    ));
+    // v1.2.1 names the errors as RFC 9661 does (`invalidSieve`,
+    // `sieveIsActive`), which jmap-client 0.4.3 cannot deserialize, so the
+    // two refusals are read from the raw responses.
+    let blob_id = client
+        .upload(None, get_script("validate_error"), None)
+        .await
+        .unwrap()
+        .take_blob_id();
+    let response = account
+        .jmap_method_call(
+            "SieveScript/validate",
+            serde_json::json!({
+                "accountId": account.id_string(),
+                "blobId": blob_id,
+            }),
+        )
+        .await;
+    assert_eq!(
+        response.pointer("/methodResponses/0/1/error/type"),
+        Some(&serde_json::Value::from("invalidSieve")),
+        "{response:?}"
+    );
 
     // Create 5 Sieve scripts, all deactivated.
     let mut script_ids = Vec::new();
@@ -121,15 +132,15 @@ pub async fn test(test: &TestServer) {
     );
 
     // Destroying an active script should not work
-    assert!(matches!(
-        client
-            .sieve_script_destroy(script_ids.first().unwrap())
-            .await,
-        Err(Error::Set(SetError {
-            type_: SetErrorType::ScriptIsActive,
-            ..
-        }))
-    ));
+    let first = script_ids.first().unwrap();
+    let response = account
+        .jmap_destroy("SieveScript", [first], Vec::<(&str, &str)>::new())
+        .await;
+    assert_eq!(
+        response.not_destroyed(first).get("type"),
+        Some(&serde_json::Value::from("sieveIsActive")),
+        "{response:?}"
+    );
 
     // Deactivate all scripts
     client.sieve_script_deactivate().await.unwrap();
