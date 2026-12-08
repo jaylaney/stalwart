@@ -190,6 +190,16 @@ impl ImapConnection {
         .await;
     }
 
+    pub async fn append_with_flags(&mut self, mailbox: &str, flags: &str, message: &str) {
+        self.send_ok(&format!(
+            "APPEND {:?} ({flags}) {{{}+}}\r\n{}",
+            mailbox,
+            message.len(),
+            message
+        ))
+        .await;
+    }
+
     pub async fn send_ok(&mut self, cmd: &str) {
         self.send(cmd).await;
         self.assert_read(Type::Tagged, ResponseType::Ok).await;

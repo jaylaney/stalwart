@@ -732,7 +732,10 @@ pub async fn antispam(test: &TestServer) {
     assert_eq!(admin.spam_training_samples().await, vec![]);
 
     // The key account's APPENDs, STORE and MOVE add no sample
-    imap.append("INBOX", HAM[0]).await;
+    // v1.2.0 trains the classifier from an IMAP APPEND only into Junk or with
+    // $Junk or $NotJunk (`crates/imap/src/op/append.rs`), so ham is appended
+    // to INBOX with $NotJunk.
+    imap.append_with_flags("INBOX", "$NotJunk", HAM[0]).await;
     imap.append("Junk Mail", SPAM[0]).await;
     imap.append("Drafts", SPAM[1]).await;
     imap.append("Drafts", SPAM[2]).await;
@@ -740,7 +743,7 @@ pub async fn antispam(test: &TestServer) {
     imap.send_ok("STORE 1 +FLAGS ($Junk)").await;
     imap.send_ok("MOVE 2 \"Junk Mail\"").await;
     for message in HAM.iter().skip(1) {
-        imap.append("INBOX", message).await;
+        imap.append_with_flags("INBOX", "$NotJunk", message).await;
     }
     for message in SPAM.iter().skip(3) {
         imap.append("Junk Mail", message).await;
@@ -749,7 +752,9 @@ pub async fn antispam(test: &TestServer) {
     assert_eq!(account.spam_training_samples().await, vec![]);
 
     // The admin trains the classifier with upstream's steps
-    imap_admin.append("INBOX", HAM[0]).await;
+    imap_admin
+        .append_with_flags("INBOX", "$NotJunk", HAM[0])
+        .await;
     imap_admin.append("Junk Mail", SPAM[0]).await;
     let samples = admin.spam_training_samples().await;
     assert_eq!(samples.iter().filter(|x| !x.1.is_spam).count(), 1);
@@ -763,7 +768,9 @@ pub async fn antispam(test: &TestServer) {
     assert_eq!(samples.iter().filter(|x| !x.1.is_spam).count(), 1);
     assert_eq!(samples.iter().filter(|x| x.1.is_spam).count(), 3);
     for message in HAM.iter().skip(1) {
-        imap_admin.append("INBOX", message).await;
+        imap_admin
+            .append_with_flags("INBOX", "$NotJunk", message)
+            .await;
     }
     for message in SPAM.iter().skip(3) {
         imap_admin.append("Junk Mail", message).await;
