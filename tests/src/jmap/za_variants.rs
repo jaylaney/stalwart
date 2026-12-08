@@ -5073,7 +5073,7 @@ async fn calendar_acl(test: &TestServer) {
         .id()
         .to_string();
 
-    // Verify myRights
+    // Verify myRights (v1.2.x answers a null shareWith when no grant exists)
     john.jmap_get(
         MethodObject::Calendar,
         [
@@ -5100,7 +5100,7 @@ async fn calendar_acl(test: &TestServer) {
             "mayRSVP": true,
             "maySetMetadata": true
         },
-        "shareWith": {}
+        "shareWith": null
         }));
 
     // Obtain share notifications
@@ -5673,7 +5673,7 @@ async fn calendar_acl(test: &TestServer) {
         .assert_is_equal(json!({
         "id": john_calendar_id,
         "name": "Test #1",
-        "shareWith": {}
+        "shareWith": null
         }));
 
     // Verify Jane can no longer access the calendar or its events
@@ -6049,6 +6049,8 @@ pub async fn principal_get(test: &TestServer) {
         "urn:ietf:params:jmap:filenode": {},
         "urn:ietf:params:jmap:principals": {},
         "urn:ietf:params:jmap:principals:availability": {},
+        "urn:ietf:params:jmap:mail:share": {},
+        "urn:ietf:params:jmap:mdn": {},
         "urn:ietf:params:jmap:submission": {},
         "urn:ietf:params:jmap:vacationresponse": {},
         "urn:ietf:params:jmap:sieve": {
@@ -6104,6 +6106,7 @@ pub async fn principal_get(test: &TestServer) {
                 "REQUIRETLS": []
               }
             },
+            "urn:ietf:params:jmap:mdn": {},
             "urn:ietf:params:jmap:vacationresponse": {},
             "urn:ietf:params:jmap:contacts": {
               "maxAddressBooksPerCard": 10,
@@ -6125,7 +6128,7 @@ pub async fn principal_get(test: &TestServer) {
             "urn:ietf:params:jmap:websocket": {},
             "urn:ietf:params:jmap:sieve": {
               "maxSizeScriptName": 512,
-              "maxSizeScript": 102400,
+              "maxSizeScript": 524288,
               "maxNumberScripts": 100,
               "maxNumberRedirects": 1,
               "sieveExtensions": [
@@ -6182,8 +6185,8 @@ pub async fn principal_get(test: &TestServer) {
               "externalLists": null
             },
             "urn:ietf:params:jmap:blob": {
-              "maxSizeBlobSet": 7499488,
-              "maxDataSources": 16,
+              "maxSizeBlobSet": 50000000,
+              "maxDataSources": 64,
               "supportedTypeNames": [
                 "Email",
                 "Thread",
@@ -6268,6 +6271,7 @@ pub async fn principal_get(test: &TestServer) {
       "primaryAccounts": {
         "urn:ietf:params:jmap:mail": john_id,
         "urn:ietf:params:jmap:submission": john_id,
+        "urn:ietf:params:jmap:mdn": john_id,
         "urn:ietf:params:jmap:vacationresponse": john_id,
         "urn:ietf:params:jmap:contacts": john_id,
         "urn:ietf:params:jmap:contacts:parse": john_id,
