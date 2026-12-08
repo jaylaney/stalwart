@@ -172,6 +172,13 @@ impl SpamFilterAnalyzeQr for Server {
                 }
                 Ok(_) => guard.insert(SpamLookup::None, self.core.spam.url_redirect.cache_ttl),
                 Err(err) => {
+                    // Mail spec 10: the request's error names a URL of the
+                    // message.
+                    let err = if ctx.input.za_redact {
+                        err.redact(&[trc::Key::Reason])
+                    } else {
+                        err
+                    };
                     trc::error!(err.span_id(span_id));
                     guard.insert(SpamLookup::None, self.inner.cache.negative_cache_ttl);
                 }

@@ -46,7 +46,7 @@ use registry::{
         structs::{
             Expression, ExpressionMatch, MemoryLookupKey, MtaMilter, MtaStageData,
             SieveSystemScript, SieveUserInterpreter, SpamClassifier, SpamDnsblServer,
-            SpamDnsblServerDomain, SpamRule, SpamRuleHeader, SpamTag, SpamTagScore,
+            SpamDnsblServerDomain, SpamRule, SpamRuleHeader, SpamSettings, SpamTag, SpamTagScore,
         },
     },
     types::{float::Float, list::List, map::Map},
@@ -110,6 +110,7 @@ pub async fn test(test: &mut TestServer) {
 
     delivery_leaves_no_content_in_events(test).await;
     delivery_sieve_runtime_error_is_redacted(test, &key, &plain).await;
+    qr_fetch_error_is_redacted(test, &admin, &key, &plain).await;
     trusted_script_include_name_is_redacted(test).await;
     smtp_submission_by_a_key_account_is_redacted(test, &key, &plain).await;
     pipelined_rcpt_and_bdat_are_redacted(test, &key).await;
@@ -443,6 +444,83 @@ async fn delivery_sieve_runtime_error_is_redacted(
         client.sieve_script_deactivate().await.unwrap();
         client.sieve_script_destroy(&script_id).await.unwrap();
     }
+}
+
+/// Mail spec 10 (Task 3 review B1): with the spam filter's remote QR-code
+/// fetch on, a delivery whose HTML references an image that cannot be
+/// fetched traces the fetch's error. The error's reason names the image's
+/// URL, which comes from the message, so a key account's delivery records
+/// the marker and no event carries the URL. The image's host refuses the
+/// connection at once (`127.0.0.1:1`; the test build admits loopback
+/// destinations). The ordinary account's same delivery is the control: its
+/// trace names the URL, so the QR path was reached. Each delivery's URL is
+/// unique, as the fetch's outcome is cached by URL.
+async fn qr_fetch_error_is_redacted(
+    test: &TestServer,
+    admin: &Account,
+    key: &Account,
+    plain: &Account,
+) {
+    println!("qr_fetch_error_is_redacted");
+    const QR_CANARY: &str = "qr-canary";
+    admin
+        .registry_update_setting(
+            SpamSettings {
+                qr_code_fetch_remote: true,
+                ..Default::default()
+            },
+            &[Property::QrCodeFetchRemote],
+        )
+        .await;
+    admin.reload_settings().await;
+    for account in [key, plain] {
+        let account_id = account.id().document_id();
+        let unique = store::rand::random::<u64>();
+        let url = format!("https://127.0.0.1:1/{unique:016x}.{QR_CANARY}.png");
+        let message = format!(
+            "From: Sender <sender@example.org>\r\n\
+             To: Recipient <recipient@example.com>\r\n\
+             Subject: QR fetch\r\n\
+             Message-ID: <{unique:016x}.qr@example.com>\r\n\
+             Date: Tue, 20 Oct 2026 10:00:00 +0000\r\n\
+             MIME-Version: 1.0\r\n\
+             Content-Type: text/html; charset=utf-8\r\n\
+             \r\n\
+             <html><body><p>Scan this code.</p><img src=\"{url}\"></body></html>\r\n"
+        );
+        let before = message_ids(test, account_id).await;
+        let traced = Traced::start(traced_types());
+        deliver(test, SENDER, account.name(), &message).await;
+        let events = traced.finish().await;
+        new_message(test, account_id, &before).await;
+        let carrying = events
+            .iter()
+            .filter(|event| content(event).contains(QR_CANARY))
+            .map(|event| event.text.as_str())
+            .collect::<Vec<_>>();
+        let fetch_errors = events
+            .iter()
+            .filter(|event| {
+                event.typ == EventType::Sieve(SieveEvent::RuntimeError)
+                    && (event.details == "Failed to send request"
+                        || event.details == "Outbound URL rejected")
+            })
+            .filter_map(|event| value(event, Key::Reason))
+            .collect::<Vec<_>>();
+        if account.name() == KEY {
+            assert!(
+                carrying.is_empty(),
+                "a key account's QR fetch error carries the image's URL: {carrying:?}"
+            );
+            assert_all_redacted(&fetch_errors, "a key account's QR fetch error");
+        } else {
+            assert_any_contains(&fetch_errors, QR_CANARY, "control: the QR fetch error");
+        }
+    }
+    admin
+        .registry_update_setting(SpamSettings::default(), &[Property::QrCodeFetchRemote])
+        .await;
+    admin.reload_settings().await;
 }
 
 /// Spec 10 (review F2): a delivery over LMTP to a key account leaves no
