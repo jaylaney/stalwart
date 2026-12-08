@@ -501,6 +501,9 @@ END:VCARD"#
         .lines()
         .map(String::from)
         .collect::<AHashSet<_>>();
+    // The vendored calcard of v1.2.x writes JSContact `pref` and `pgp`
+    // contexts as JSPROP lines instead of TYPE=PREF and TYPE=PGP (the
+    // fixture's line order no longer matters: the comparison is a set).
     let expected_vcard = TEST_VCARD_1
         .lines()
         .map(String::from)
@@ -1335,8 +1338,8 @@ LANG;TYPE=WORK;PREF=1;PROP-ID=k1:en
 LANG;TYPE=WORK;PREF=2;PROP-ID=k2:fr
 FN:Sarah O'Connor
 N;JSCOMPS=";0;1;2;3;4":O'Connor;Sarah;Marie;Dr.;Ph.D.;;
-KEY;TYPE=PGP;PROP-ID=k1:https://pgp.example.com/pks/lookup?op=get&search=sa
- rah.johnson@example.com
+KEY;PROP-ID=k1:https://pgp.example.com/pks/lookup?op=get&search=sarah.johns
+ on@example.com
 CATEGORIES:Work,Research,VIP
 BDAY;PROP-ID=k1:19850415
 ANNIVERSARY;PROP-ID=k2:20100610
@@ -1344,16 +1347,16 @@ URL;TYPE=WORK;PROP-ID=k1:https://www.example.com/staff/sjohnson
 URL;TYPE=HOME;PROP-ID=k2:https://www.sarahjohnson.example.com
 ORG;PROP-ID=k1:Acme Technologies Inc.;Research Department
 EMAIL;TYPE=WORK;PROP-ID=k1:sarah.johnson@example.com
-EMAIL;TYPE=HOME,PREF;PROP-ID=k2:sarahjpersonal@example.com
-TEL;TYPE=PREF,CELL,VOICE;PROP-ID=k1:+1-555-123-4567
+EMAIL;TYPE=HOME;PROP-ID=k2:sarahjpersonal@example.com
+TEL;TYPE=CELL,VOICE;PROP-ID=k1:+1-555-123-4567
 TEL;TYPE=WORK,VOICE;PROP-ID=k2:+1-555-987-6543
 TEL;TYPE=HOME,VOICE;PROP-ID=k3:+1-555-456-7890
 ADR;TYPE=WORK;LABEL="123 Business Ave^nSuite 400^nNew York, NY 10001^nUSA";
  TZ=Etc/GMT+5;GEO="40.7128;-74.0060";PROP-ID=k1;JSCOMPS=";11;3;4;5;6":;;123
   Business Ave;New York;NY;10001;USA;;;;;123 Business Ave;;;;;;
-ADR;TYPE=HOME,PREF;LABEL="456 Residential St^nApt 7B^nBrooklyn, NY 11201^nU
- SA";PROP-ID=k2;JSCOMPS=";11;3;4;5;6":;;456 Residential St;Brooklyn;NY;1120
- 1;USA;;;;;456 Residential St;;;;;;
+ADR;TYPE=HOME;LABEL="456 Residential St^nApt 7B^nBrooklyn, NY 11201^nUSA";
+ PROP-ID=k2;JSCOMPS=";11;3;4;5;6":;;456 Residential St;Brooklyn;NY;11201;US
+ A;;;;;456 Residential St;;;;;;
 TITLE;PROP-ID=k1:Senior Research Scientist
 JSPROP;JSPTR="titles/k2/organizationId":"k1"
 ROLE;PROP-ID=k2:Team Lead
@@ -1361,5 +1364,9 @@ NICKNAME;PROP-ID=k1:Sadie
 NOTE;PROP-ID=k1:Sarah prefers video calls over phone calls. Available Mon-T
  hu 9-5 EST.
 REV:20220315T133000Z
+JSPROP;JSPTR="addresses/k2/contexts/pref":true
+JSPROP;JSPTR="cryptoKeys/k1/contexts":{"pgp":true}
+JSPROP;JSPTR="emails/k2/contexts/pref":true
+JSPROP;JSPTR="phones/k1/contexts":{"pref":true}
 END:VCARD
 "#;
