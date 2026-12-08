@@ -1469,28 +1469,19 @@ async fn push_is_state_only(test: &TestServer, key: &Account, plain: &Account) {
                 .iter()
                 .find(|email| email["subject"] == subject)
                 .expect("the appended message");
-            // Search spec 6.3: this subscriber requests no ordinary state
-            // types. Its keyed EmailPush fallback carries the exact insert
-            // state, while a later Get also sees the search publication.
-            let append_push_state = if let Some(publication) = append_publication {
+            // Search spec 6.3: the keyed APPEND's search publication follows
+            // its insert, and a later Get sees the publication.
+            if let Some(publication) = append_publication {
                 let inserted =
                     message_insert_change(test, account, &appended["id"], before_append.state())
                         .await;
                 assert!(publication > inserted);
                 assert!(exact_change(after_append.state()) >= publication);
-                Some(State::Exact(inserted).to_string())
-            } else {
-                None
-            };
-            assert_message_push(
-                &mut rx,
-                account,
-                is_key,
-                &appended["id"],
-                subject,
-                append_push_state.as_deref().unwrap_or(after_append.state()),
-            )
-            .await;
+            }
+            // v1.2.3 announces an APPEND as a state change (Email, Mailbox,
+            // Thread) for every account, never as an EmailPush, and this
+            // subscriber requests no state types.
+            assert_no_message_push(&mut rx, account, &appended["id"]).await;
 
             let subject = "import push canary";
             let blob_id = account
@@ -1521,23 +1512,13 @@ async fn push_is_state_only(test: &TestServer, key: &Account, plain: &Account) {
                 .expect("the imported message");
             let import_state = imported.new_state();
             assert_ne!(import_state, after_append.state(), "import state");
-            let import_push_state = if is_key {
+            if is_key {
                 let inserted =
                     message_insert_change(test, account, imported_id, after_append.state()).await;
                 assert!(exact_change(import_state) >= inserted);
-                Some(State::Exact(inserted).to_string())
-            } else {
-                None
-            };
-            assert_message_push(
-                &mut rx,
-                account,
-                is_key,
-                imported_id,
-                subject,
-                import_push_state.as_deref().unwrap_or(import_state),
-            )
-            .await;
+            }
+            // v1.2.3 announces an import as a state change too.
+            assert_no_message_push(&mut rx, account, imported_id).await;
         }
 
         let destroyed = account
@@ -1632,38 +1613,19 @@ async fn message_insert_change(
         .expect("the message has an acknowledged insert record")
 }
 
-async fn assert_message_push(
+/// No push reaches the subscriber, which requests no state types: no
+/// EmailPush object for either account, and so nothing of the message.
+async fn assert_no_message_push(
     rx: &mut mpsc::Receiver<Value>,
     account: &Account,
-    is_key: bool,
     email_id: &Value,
-    subject: &str,
-    expected_state: &str,
 ) {
     let pushes = pushes_within(rx, Duration::from_secs(5)).await;
-    if is_key {
-        assert_state_only(&pushes, account, &["Email", "Mailbox"]);
-        assert!(
-            pushes.iter().any(|push| {
-                let changed = &push["changed"][account.id_string()];
-                changed["Email"] == expected_state && changed.get("Mailbox").is_some()
-            }),
-            "no Email state {expected_state} for {email_id}: {pushes:?}"
-        );
-    } else {
-        assert!(
-            pushes.iter().any(|push| {
-                push["@type"] == "EmailPush"
-                    && push["accountId"] == account.id_string()
-                    && push["emails"].as_array().is_some_and(|emails| {
-                        emails
-                            .iter()
-                            .any(|email| email["id"] == *email_id && email["subject"] == subject)
-                    })
-            }),
-            "the control received no EmailPush for {email_id}: {pushes:?}"
-        );
-    }
+    assert!(
+        pushes.is_empty(),
+        "{}: a push for {email_id} reached a subscriber of no state types: {pushes:?}",
+        account.name()
+    );
 }
 
 /// Review focus 1: a message delivered while a session idles is announced
