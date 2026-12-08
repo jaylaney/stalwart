@@ -5073,7 +5073,7 @@ async fn calendar_acl(test: &TestServer) {
         .id()
         .to_string();
 
-    // Verify myRights
+    // Verify myRights (v1.2.x answers a null shareWith when no grant exists)
     john.jmap_get(
         MethodObject::Calendar,
         [
@@ -5100,7 +5100,7 @@ async fn calendar_acl(test: &TestServer) {
             "mayRSVP": true,
             "maySetMetadata": true
         },
-        "shareWith": {}
+        "shareWith": null
         }));
 
     // Obtain share notifications
@@ -5673,7 +5673,7 @@ async fn calendar_acl(test: &TestServer) {
         .assert_is_equal(json!({
         "id": john_calendar_id,
         "name": "Test #1",
-        "shareWith": {}
+        "shareWith": null
         }));
 
     // Verify Jane can no longer access the calendar or its events
