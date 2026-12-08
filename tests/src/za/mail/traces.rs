@@ -45,8 +45,8 @@ use registry::{
         prelude::{ObjectType, Property},
         structs::{
             Expression, ExpressionMatch, MemoryLookupKey, MtaMilter, MtaStageData,
-            SieveSystemScript, SpamClassifier, SpamDnsblServer, SpamDnsblServerDomain, SpamRule,
-            SpamRuleHeader, SpamTag, SpamTagScore,
+            SieveSystemScript, SieveUserInterpreter, SpamClassifier, SpamDnsblServer,
+            SpamDnsblServerDomain, SpamRule, SpamRuleHeader, SpamTag, SpamTagScore,
         },
     },
     types::{float::Float, list::List, map::Map},
@@ -116,7 +116,7 @@ pub async fn test(test: &mut TestServer) {
     key_rcpt_after_a_chunk_is_refused(test, &key, &plain).await;
     imap_session_is_redacted(&key, &plain).await;
     pop3_session_is_redacted(&key, &plain).await;
-    vacation_compile_error_reason_is_fixed(test, &plain).await;
+    vacation_compile_error_reason_is_fixed(test, &admin, &plain).await;
     autolearn_skips_key_transactions(test, &key).await;
     late_recipients_are_classified(test, &key).await;
 
@@ -930,10 +930,30 @@ fn is_position_reason(reason: &str) -> bool {
 /// recompiled from its source, and a source that does not compile is traced
 /// as the reason the script was replaced. The unit test of the same name in
 /// `managed.rs` pins a compiler message that quotes the script.
-async fn vacation_compile_error_reason_is_fixed(test: &TestServer, plain: &Account) {
+async fn vacation_compile_error_reason_is_fixed(
+    test: &TestServer,
+    admin: &Account,
+    plain: &Account,
+) {
     println!("vacation_compile_error_reason_is_fixed");
 
-    // The live compile: refused, nothing traced carries the text.
+    // The live compile: refused, nothing traced carries the text. v1.2.3
+    // raised the untrusted interpreter's default string limit from 4096 to
+    // 8192 bytes, which the bounded vacation fields cannot exceed, so the
+    // case restores the earlier limit for the compile and the default after.
+    let set_string_limit = |max_string_length| async move {
+        admin
+            .registry_update_setting(
+                SieveUserInterpreter {
+                    max_string_length,
+                    ..Default::default()
+                },
+                &[Property::MaxStringLength],
+            )
+            .await;
+        admin.reload_settings().await;
+    };
+    set_string_limit(4096).await;
     let traced = Traced::start(traced_types());
     let reply = plain
         .jmap_method_call(
@@ -969,6 +989,7 @@ async fn vacation_compile_error_reason_is_fixed(test: &TestServer, plain: &Accou
     ) {
         assert!(is_position_reason(&reason), "the traced reason: {reason:?}");
     }
+    set_string_limit(SieveUserInterpreter::default().max_string_length).await;
 
     // The stored script: a managed script whose bytecode does not decode and
     // whose source does not compile, replaced by the next update.
