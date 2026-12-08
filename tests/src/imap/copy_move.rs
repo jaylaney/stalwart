@@ -162,6 +162,14 @@ pub async fn test(imap: &mut ImapConnection, imap_check: &mut ImapConnection) {
         .await
         .assert_contains("COPYUID");
 
+    // v1.2.x announces a message that arrived in the selected mailbox with
+    // EXISTS at the end of the command, so the first FETCH reports it and
+    // the next one returns it.
+    imap_check.send("UID FETCH 1:* (UID)").await;
+    imap_check
+        .assert_read(Type::Tagged, ResponseType::Ok)
+        .await
+        .assert_contains("* 1 EXISTS");
     imap_check.send("UID FETCH 1:* (UID)").await;
     imap_check
         .assert_read(Type::Tagged, ResponseType::Ok)
