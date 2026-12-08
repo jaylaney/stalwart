@@ -970,8 +970,10 @@ pub async fn assert_message_delivery(
     assert_eq!(message.rcpt_to, expected_message.rcpt_to);
 
     if let Some(needle) = expected_message.message.strip_prefix('@') {
+        // v1.2.x may transfer-encode generated text parts (a vacation reply
+        // is base64), so the needle is also looked for in the decoded parts.
         assert!(
-            message.message.contains(needle),
+            message.message.contains(needle) || decoded_text(&message.message).contains(needle),
             "[{}] needle = {:?}",
             message.message,
             needle
@@ -984,6 +986,18 @@ pub async fn assert_message_delivery(
             expected_message.message
         );
     }
+}
+
+fn decoded_text(raw: &str) -> String {
+    let mut text = String::new();
+    if let Some(message) = mail_parser::MessageParser::new().parse(raw.as_bytes()) {
+        for part in message.parts() {
+            if part.text_into(&mut text) {
+                text.push('\n');
+            }
+        }
+    }
+    text
 }
 
 pub async fn expect_nothing(event_rx: &mut mpsc::Receiver<MockMessage>) {
