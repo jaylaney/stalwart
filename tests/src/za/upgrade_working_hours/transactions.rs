@@ -13,11 +13,9 @@
 use super::{
     ADMIN, HOURS_CONFLICT, assert_conflict, assert_refused, assert_updated, passwordless,
     private_hours, set_hours, setup_token_response, stored_hours,
-    writes::{Ns, VAVAILABILITY, inbox, set_body},
+    writes::{Ns, VAVAILABILITY, inbox, master_client, set_body},
 };
-use crate::utils::{
-    account::Account, server::TestServer, webdav::DummyWebDavClient, za::HookParked,
-};
+use crate::utils::{server::TestServer, za::HookParked};
 use common::za::test_hooks::{set_setup_token_pause, set_working_hours_commit_pause};
 use hyper::StatusCode;
 use registry::schema::structs::WorkingHours;
@@ -86,18 +84,6 @@ pub(super) async fn jmap_writer_and_setup_commit_orders(test: &TestServer) {
     assert_eq!(stored_hours(test, id).await, Some(WorkingHours::default()));
     assert_pending_unchanged(test, id, cas).await;
     admin.destroy_account(owner).await;
-}
-
-/// A DAV client for `account` through a master-user login (`account%admin`
-/// with the administrator's password): the account itself holds no
-/// credential, as issuance requires.
-fn master_client(account: &Account, login: &'static str, admin: &Account) -> DummyWebDavClient {
-    DummyWebDavClient::new(
-        account.id().document_id(),
-        login,
-        admin.secret(),
-        account.name(),
-    )
 }
 
 pub(super) async fn dav_writer_and_setup_commit_orders(test: &TestServer) {

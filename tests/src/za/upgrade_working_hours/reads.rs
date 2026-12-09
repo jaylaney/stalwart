@@ -7,20 +7,37 @@
 //! Design "Calendars, availability and side effects": no key principal's
 //! working hours or own busy periods appear through JMAP, DAV or scheduling,
 //! for the owner, a grantee, an unrelated caller or the administrator, under
-//! the server-wide `shareFreeBusy` and through group membership. A private
-//! record planted below every refusal shows each read path withholds it;
-//! the ordinary control and an ordinary group keep upstream's answers.
+//! the server-wide `shareFreeBusy` and through group and tenant membership.
+//! A private record planted below every refusal shows each read path
+//! withholds it; the ordinary control and an ordinary group keep upstream's
+//! answers.
+//!
+//! The groupware read funnel (`working_hours`, `working_schedule`,
+//! `working_hours_vavailability`) is called directly, since two of its
+//! protocol callers stop a key principal earlier, at older fork gates:
+//! `Principal/getAvailability` skips a key account before it reads the
+//! principal's schedule, and the outbox answers `3.7` before it builds a
+//! free-busy object. Those two protocol checks stay as end-to-end checks of
+//! the gates; only the PROPFIND and `x:CalendarSettings/get` checks reach
+//! the new withholding through a protocol.
 
 use super::{
-    ADMIN, assert_updated, plant_hours, private_hours, remove_hours_fixture, set_hours,
-    stored_hours,
+    ADMIN, assert_updated, passwordless, plant_hours, private_hours, remove_hours_fixture,
+    set_hours, setup_token_response, stored_hours,
 };
 use crate::{
     utils::{account::Account, server::TestServer, webdav::DummyWebDavClient},
     za::{STRONG, dav_seal::share_calendar, user_permissions},
 };
+use groupware::calendar::working_hours::{WorkingHoursHandler, za::za_working_hours_withheld};
 use hyper::StatusCode;
-use registry::schema::{prelude::Property, structs::Calendar};
+use registry::{
+    schema::{
+        prelude::{ObjectType, Property},
+        structs::{Calendar, Tenant},
+    },
+    types::datetime::UTCDateTime,
+};
 use serde_json::{Value, json};
 use store::write::now;
 
@@ -182,6 +199,51 @@ fn answer_for<'x>(answers: &'x [Answer], name: &str) -> &'x Answer {
         .unwrap_or_else(|| panic!("no schedule answer for {name}: {answers:?}"))
 }
 
+/// The groupware read funnel for `account_id`: what `working_hours`,
+/// `working_schedule` and `working_hours_vavailability` serve.
+struct Funnel {
+    hours: Option<registry::schema::structs::WorkingHours>,
+    schedule: bool,
+    vavailability: Option<String>,
+}
+
+async fn read_funnel(test: &TestServer, account_id: u32) -> Funnel {
+    let account = test.server.account(account_id).await.unwrap();
+    Funnel {
+        hours: test
+            .server
+            .working_hours(&account)
+            .await
+            .unwrap()
+            .map(|(hours, _)| hours),
+        schedule: test
+            .server
+            .working_schedule(&account)
+            .await
+            .unwrap()
+            .is_some(),
+        vavailability: test
+            .server
+            .working_hours_vavailability(&account)
+            .await
+            .unwrap(),
+    }
+}
+
+/// The funnel withholds a key account's stored, active schedule: every entry
+/// point answers nothing, though the record is the one an ordinary account's
+/// funnel serves (checked by the caller's control).
+async fn assert_funnel_withholds(test: &TestServer, account_id: u32) {
+    let account = test.server.account(account_id).await.unwrap();
+    assert!(account.is_key_account());
+    assert!(za_working_hours_withheld(&account));
+    assert_eq!(stored_hours(test, account_id).await, Some(private_hours()));
+    let funnel = read_funnel(test, account_id).await;
+    assert_eq!(funnel.hours, None);
+    assert!(!funnel.schedule);
+    assert_eq!(funnel.vavailability, None);
+}
+
 pub(super) async fn private_hours_are_withheld(test: &TestServer) {
     println!("private_hours_are_withheld");
     let admin = test.account(ADMIN);
@@ -285,6 +347,16 @@ pub(super) async fn private_hours_are_withheld(test: &TestServer) {
     assert_updated(&set_hours(&plain, plain.id(), &private_hours()).await);
     assert_eq!(stored_hours(test, owner_id).await, Some(private_hours()));
 
+    // The groupware read funnel, called directly: the key owner's planted
+    // schedule is withheld at every entry point; the control's identical
+    // record is served by each of them.
+    assert_funnel_withholds(test, owner_id).await;
+    let control = read_funnel(test, plain.id().document_id()).await;
+    assert_eq!(control.hours, Some(private_hours()));
+    assert!(control.schedule);
+    let vavailability = control.vavailability.unwrap_or_default();
+    assert!(vavailability.contains("T081500"), "{vavailability}");
+
     let grantee_client = grantee.webdav_client();
     let stranger_client = stranger.webdav_client();
 
@@ -312,6 +384,9 @@ pub(super) async fn private_hours_are_withheld(test: &TestServer) {
     // JMAP Principal/getAvailability of the key owner: nothing of its own,
     // for every caller; the ordinary group's period stays visible to a
     // caller upstream lets read it (the stranger, under `shareFreeBusy`).
+    // An end-to-end check: the key-account skip in getAvailability stops
+    // the owner before its schedule is read, so this does not reach the
+    // funnel's withholding (checked directly above).
     for actor in [&owner, &grantee, &stranger, admin] {
         let response = get_availability(actor, &owner).await;
         let text = response.to_string();
@@ -364,8 +439,41 @@ pub(super) async fn private_hours_are_withheld(test: &TestServer) {
         "{body}"
     );
     assert!(!body.contains("BUSY-UNAVAILABLE"), "{body}");
-    for client in [&grantee_client, &stranger_client] {
-        let response = client.request("REPORT", &path, report).await;
+    // The keyed grantee holds `view` on the shared calendar but not the
+    // owner's keys: ruling R6 withholds the owner's busy times, so the
+    // answer is 200 with an empty VFREEBUSY over the requested range (its
+    // DTSTAMP is the time of the request).
+    {
+        let body = grantee_client
+            .request("REPORT", &path, report)
+            .await
+            .with_status(StatusCode::OK)
+            .body
+            .clone()
+            .unwrap();
+        let lines: Vec<&str> = body
+            .split("\r\n")
+            .filter(|line| !line.starts_with("DTSTAMP:"))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "BEGIN:VCALENDAR",
+                "VERSION:2.0",
+                "PRODID:-//Stalwart Labs LLC//Stalwart Server//EN",
+                "BEGIN:VFREEBUSY",
+                "DTSTART:20060101T000000Z",
+                "DTEND:20060108T000000Z",
+                "END:VFREEBUSY",
+                "END:VCALENDAR",
+                "",
+            ],
+            "{body}"
+        );
+        assert_eq!(body.matches("DTSTAMP:").count(), 1, "{body}");
+    }
+    {
+        let response = stranger_client.request("REPORT", &path, report).await;
         let body = response.body.clone().unwrap_or_else(|err| err);
         assert!(!response.status.is_server_error(), "{body}");
         assert!(!body.contains("BUSY-UNAVAILABLE"), "{body}");
@@ -374,7 +482,9 @@ pub(super) async fn private_hours_are_withheld(test: &TestServer) {
 
     // Scheduling: the outbox answers 3.7 for the key owner, whoever asks
     // (the owner included); the ordinary control and group answer as
-    // upstream does.
+    // upstream does. An end-to-end check: the outbox's 3.7 for a key account
+    // comes before the free-busy object, so this does not reach the funnel's
+    // withholding (checked directly above).
     for (client, sender) in [
         (&owner_client, &owner),
         (&grantee_client, &grantee),
@@ -405,4 +515,162 @@ pub(super) async fn private_hours_are_withheld(test: &TestServer) {
     admin.destroy_account(plain).await;
     admin.destroy_account(stranger).await;
     admin.destroy_account(group).await;
+}
+
+/// A pending account (setup token issued, marker published) is a key account
+/// to the read funnel: a planted active schedule is withheld at every entry
+/// point. No protocol reaches this: the account has no keyed session.
+pub(super) async fn read_funnel_withholds_a_pending_account(test: &TestServer) {
+    println!("read_funnel_withholds_a_pending_account");
+    let admin = test.account(ADMIN);
+    let pending = passwordless(admin, "wh-funnel-pending@example.com").await;
+    let id = pending.id().document_id();
+    assert_eq!(setup_token_response(admin, &pending).await.status, 200);
+    plant_hours(test, id, private_hours()).await;
+    assert_funnel_withholds(test, id).await;
+    remove_hours_fixture(test, id).await;
+    admin.destroy_account(pending).await;
+}
+
+/// Tenant membership under `shareFreeBusy`: a caller in the key owner's
+/// tenant sees none of its working hours or own busy periods. The ordinary
+/// control in the same tenant shows that tenant scoping is in force: the
+/// same-tenant caller reads its hours, a caller outside the tenant does not.
+pub(super) async fn tenant_members_see_nothing(test: &TestServer) {
+    println!("tenant_members_see_nothing");
+    let admin = test.account(ADMIN);
+    let share_free_busy = test.server.core.groupware.share_free_busy;
+    set_share_free_busy(admin, true).await;
+
+    let tenant = admin
+        .registry_create_object(Tenant {
+            name: "wh-tenant".to_string(),
+            created_at: UTCDateTime::now(),
+            ..Default::default()
+        })
+        .await;
+    let domain = admin.create_domain("wh-tenant.test").await;
+    admin
+        .registry_update_object(
+            ObjectType::Domain,
+            domain,
+            json!({"memberTenantId": tenant}),
+        )
+        .await;
+
+    let owner = admin
+        .create_key_user_account(
+            "wh-tenant-key@wh-tenant.test",
+            STRONG,
+            "Working-hours tenant owner",
+            &["wh-tenant-key@wh-tenant.test"],
+            user_permissions(),
+        )
+        .await;
+    let peer = admin
+        .create_user_account(
+            "wh-tenant-peer@wh-tenant.test",
+            STRONG,
+            "Working-hours tenant peer",
+            &["wh-tenant-peer@wh-tenant.test"],
+            user_permissions(),
+        )
+        .await;
+    let control = admin
+        .create_user_account(
+            "wh-tenant-plain@wh-tenant.test",
+            STRONG,
+            "Working-hours tenant control",
+            &["wh-tenant-plain@wh-tenant.test"],
+            user_permissions(),
+        )
+        .await;
+    let outsider = admin
+        .create_user_account(
+            "wh-tenant-outsider@example.com",
+            STRONG,
+            "Working-hours tenant outsider",
+            &["wh-tenant-outsider@example.com"],
+            user_permissions(),
+        )
+        .await;
+    for member in [&owner, &peer, &control] {
+        admin
+            .registry_update_object(
+                ObjectType::Account,
+                member.id(),
+                json!({"memberTenantId": tenant}),
+            )
+            .await;
+        let cached = test
+            .server
+            .account(member.id().document_id())
+            .await
+            .unwrap();
+        assert_eq!(cached.id_tenant, Some(tenant.document_id()));
+    }
+    let owner_id = owner.id().document_id();
+
+    owner
+        .webdav_client()
+        .request_with_headers(
+            "PUT",
+            &format!("/dav/cal/{}/default/wh-tenant-owner.ics", owner.name()),
+            [CONTENT_TYPE],
+            event("wh-tenant-owner-event", 2),
+        )
+        .await
+        .with_status(StatusCode::CREATED);
+    control
+        .webdav_client()
+        .request_with_headers(
+            "PUT",
+            &format!("/dav/cal/{}/default/wh-tenant-plain.ics", control.name()),
+            [CONTENT_TYPE],
+            event("wh-tenant-plain-event", 4),
+        )
+        .await
+        .with_status(StatusCode::CREATED);
+    plant_hours(test, owner_id, private_hours()).await;
+    assert_updated(&set_hours(&control, control.id(), &private_hours()).await);
+    assert_funnel_withholds(test, owner_id).await;
+
+    // Tenant scoping is in force: the same-tenant peer reads the control's
+    // hours and busy period; the outsider reads neither.
+    let shared = get_availability(&peer, &control).await.to_string();
+    assert!(shared.contains("unavailable"), "{shared}");
+    assert!(shared.contains("2006-01-04T10:00:00Z"), "{shared}");
+    let outside = get_availability(&outsider, &control).await.to_string();
+    assert!(!outside.contains("unavailable"), "{outside}");
+    assert!(!outside.contains("2006-01-04T10:00:00Z"), "{outside}");
+
+    // The same-tenant peer reads nothing of the key owner's: no hours and
+    // no busy period through getAvailability, 3.7 from the outbox.
+    let response = get_availability(&peer, &owner).await.to_string();
+    assert_no_markers(&response, "Principal/getAvailability in the tenant");
+    assert!(!response.contains("unavailable"), "{response}");
+    assert!(!response.contains("2006-01-02T10:00:00Z"), "{response}");
+    let peer_client = peer.webdav_client();
+    let (body, answers) = outbox_free_busy(&peer_client, &peer, &[&owner, &control]).await;
+    let answer = answer_for(&answers, owner.name());
+    assert!(answer.status.starts_with("3.7"), "{body}");
+    assert!(answer.data.is_empty(), "{body}");
+    let answer = answer_for(&answers, control.name());
+    assert!(answer.status.starts_with("2.0"), "{body}");
+    assert!(answer.data.contains("BUSY-UNAVAILABLE"), "{body}");
+
+    // Cleanup.
+    remove_hours_fixture(test, owner_id).await;
+    set_share_free_busy(admin, share_free_busy).await;
+    for account in [owner, peer, control, outsider] {
+        admin.destroy_account(account).await;
+    }
+    admin
+        .registry_destroy(ObjectType::Domain, [domain])
+        .await
+        .assert_destroyed(&[domain]);
+    admin
+        .registry_destroy(ObjectType::Tenant, [tenant])
+        .await
+        .assert_destroyed(&[tenant]);
 }

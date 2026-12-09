@@ -53,6 +53,8 @@ pub(super) async fn upgrade_working_hours_setup_and_availability(test: &TestServ
     println!("Running the working-hours upgrade checks...");
     writes::key_account_writes_are_refused(test).await;
     reads::private_hours_are_withheld(test).await;
+    reads::read_funnel_withholds_a_pending_account(test).await;
+    reads::tenant_members_see_nothing(test).await;
     saved_hours_block_setup(test).await;
     saved_hours_block_redemption(test).await;
     transactions::jmap_writer_and_setup_commit_orders(test).await;

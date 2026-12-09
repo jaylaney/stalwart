@@ -7,18 +7,25 @@
 //! Design "Calendars, availability and side effects": a protected account's
 //! working hours are deferred. `x:CalendarSettings/set` answers `forbidden`
 //! and the DAV `calendar-availability` PROPPATCH answers 403, a no-op
-//! included; malformed and mixed requests keep upstream's answers.
+//! included; malformed and mixed requests, and a schedule upstream's
+//! validation rejects, keep upstream's answers.
 
 use super::{
-    ADMIN, assert_refused, assert_updated, passwordless, private_hours, set_hours, set_settings,
-    setup_token_response, singleton, stored_hours,
+    ADMIN, assert_refused, assert_updated, hours_value, passwordless, plant_hours, private_hours,
+    remove_hours_fixture, set_hours, set_settings, setup_token_response, singleton, stored_hours,
 };
 use crate::{
-    utils::{account::Account, server::TestServer, webdav::DummyWebDavClient},
+    utils::{account::Account, jmap::JmapResponse, server::TestServer, webdav::DummyWebDavClient},
     za::{STRONG, user_permissions},
 };
 use hyper::StatusCode;
-use registry::schema::structs::WorkingHours;
+use registry::{
+    schema::{
+        enums::Weekday,
+        structs::{WorkingHours, WorkingHoursSlot},
+    },
+    types::{list::List, localtime::LocalTime, map::Map},
+};
 use serde_json::json;
 
 /// Weekdays 08:15 to 16:45, floating time.
@@ -105,6 +112,68 @@ fn mixed_body(ns: Ns) -> String {
     )
 }
 
+/// A schedule `WorkingSchedule::parse` rejects: its one slot ends before it
+/// starts. The patch itself is well typed.
+fn unparsable_hours() -> WorkingHours {
+    WorkingHours {
+        slots: List::from(vec![WorkingHoursSlot {
+            days: Map::new(vec![Weekday::Monday]),
+            start: LocalTime::from_minutes(17 * 60),
+            end: LocalTime::from_minutes(9 * 60),
+        }]),
+        ..private_hours()
+    }
+}
+
+/// Upstream's schedule validation: `invalidProperties` on `workingHours`
+/// with the parse description, envelope and call id intact.
+fn assert_unparsable(response: &JmapResponse, call_id: &str) {
+    assert_eq!(
+        response.name_at(0),
+        "x:CalendarSettings/set",
+        "{response:?}"
+    );
+    assert_eq!(response.call_id_at(0), call_id, "{response:?}");
+    let refusal = response.not_updated(&singleton());
+    assert_eq!(refusal["type"], "invalidProperties", "{response:?}");
+    assert_eq!(
+        refusal["properties"],
+        json!(["workingHours"]),
+        "{response:?}"
+    );
+    assert_eq!(
+        refusal["description"],
+        "Working hours interval 0 must start before it ends, within one day.",
+        "{response:?}"
+    );
+}
+
+async fn set_unparsable(actor: &Account, target: &Account) -> JmapResponse {
+    set_settings(
+        actor,
+        target.id(),
+        json!({"workingHours": hours_value(&unparsable_hours())}),
+        "wh-schedule",
+    )
+    .await
+}
+
+/// A DAV client for `account` through a master-user login (`account%admin`
+/// with the administrator's password): the account itself holds no
+/// credential, as issuance requires. Its token holds no session keys.
+pub(super) fn master_client(
+    account: &Account,
+    login: &'static str,
+    admin: &Account,
+) -> DummyWebDavClient {
+    DummyWebDavClient::new(
+        account.id().document_id(),
+        login,
+        admin.secret(),
+        account.name(),
+    )
+}
+
 pub(super) fn inbox(account: &Account) -> String {
     format!("/dav/itip/{}/inbox/", account.name())
 }
@@ -145,10 +214,14 @@ pub(super) async fn key_account_writes_are_refused(test: &TestServer) {
         .await;
 
     // JMAP, as the owner and as the administrator, on the enrolled and the
-    // pending account: a change and a no-op are both refused, envelope and
-    // call id intact, and nothing is stored.
+    // pending account: a valid change and a no-op are both refused, envelope
+    // and call id intact, and nothing is stored. A schedule upstream's
+    // validation rejects answers `invalidProperties` first, as it does for
+    // an ordinary account and over DAV.
     for (actor, target) in [(&owner, &owner), (admin, &owner), (admin, &pending)] {
         let id = target.id().document_id();
+        assert_unparsable(&set_unparsable(actor, target).await, "wh-schedule");
+        assert!(stored_hours(test, id).await.is_none());
         assert_refused(&set_hours(actor, target.id(), &private_hours()).await, "0");
         assert_refused(
             &set_hours(actor, target.id(), &WorkingHours::default()).await,
@@ -216,9 +289,39 @@ pub(super) async fn key_account_writes_are_refused(test: &TestServer) {
         }
     }
 
+    // A pending account, through a keyless master-user session (the only
+    // DAV session a passwordless account has), in both namespaces: the
+    // whole-week set and the remove answer 403 and leave the stored record
+    // as it was, both with no record (each a no-op) and over planted
+    // private hours (each a change: the whole week maps to disable).
+    let pending_client = master_client(
+        &pending,
+        "wh-write-pending@example.com%admin@example.com",
+        admin,
+    );
+    let pending_id = pending.id().document_id();
+    for planted in [None, Some(private_hours())] {
+        if let Some(hours) = &planted {
+            plant_hours(test, pending_id, hours.clone()).await;
+        }
+        for ns in [Ns::CalDav, Ns::CalendarServer] {
+            for body in [set_body(ns, WHOLE_WEEK), remove_body(ns)] {
+                assert_eq!(
+                    proppatch(&pending_client, &pending, &body).await,
+                    StatusCode::FORBIDDEN,
+                    "{body}"
+                );
+                assert_eq!(stored_hours(test, pending_id).await, planted, "{body}");
+            }
+        }
+    }
+    remove_hours_fixture(test, pending_id).await;
+
     // The ordinary control takes upstream's paths, the same requests stored.
     let plain_client = plain.webdav_client();
     let plain_id = plain.id().document_id();
+    assert_unparsable(&set_unparsable(&plain, &plain).await, "wh-schedule");
+    assert!(stored_hours(test, plain_id).await.is_none());
     for ns in [Ns::CalDav, Ns::CalendarServer] {
         let before = stored_hours(test, plain_id).await;
         for body in [set_body(ns, INVALID_CALENDAR), mixed_body(ns)] {
