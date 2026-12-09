@@ -443,29 +443,68 @@ pub struct HttpAuthCache {
 const _: () = assert!(size_of::<HttpAuthCache>() <= 40);
 
 impl Caches {
-    /// Keyed BLAKE3 of the Authorization header value; usable only by this process.
-    pub fn za_fingerprint(&self, token: &str) -> [u8; 32] {
-        vault::keys::fingerprint(&self.za_fingerprint_key, token.as_bytes())
+    /// Upgrade design (Task 5, wave B): the keyed BLAKE3 fingerprint of an
+    /// HTTP credential, over the scheme in lowercase, a NUL and the exact
+    /// presented token (a Bearer token's `~` suffix included). Usable only by
+    /// this process; the input buffer holds the token and is zeroed.
+    pub fn za_http_fingerprint(&self, scheme: &str, token: &str) -> [u8; 32] {
+        let mut input = vault::Zeroizing::new(Vec::with_capacity(scheme.len() + 1 + token.len()));
+        input.extend(scheme.bytes().map(|byte| byte.to_ascii_lowercase()));
+        input.push(0);
+        input.extend_from_slice(token.as_bytes());
+        vault::keys::fingerprint(&self.za_fingerprint_key, &input)
     }
 
-    /// Upgrade design (Task 5, wave B): the fingerprint keyed fills use.
-    pub fn za_http_fingerprint(&self, _scheme: &str, token: &str) -> [u8; 32] {
-        self.za_fingerprint(token)
+    /// The `HttpAuthEntries` key of a keyed fill's HTTP half: a domain
+    /// separated keyed BLAKE3 over the fingerprint, the fill ID and the
+    /// sampled epochs, in hex after a NUL-led prefix that no header value
+    /// can carry, so it never collides with a raw token.
+    pub fn za_fill_lookup(&self, fp: &[u8; 32], fill: &vault::cache::ZaFill) -> String {
+        const DOMAIN: &[u8; 16] = b"za/v1/http-fill\0";
+        let mut input = [0u8; 16 + 32 + 24];
+        input[..16].copy_from_slice(DOMAIN);
+        input[16..48].copy_from_slice(fp);
+        input[48..56].copy_from_slice(&fill.id.to_be_bytes());
+        input[56..64].copy_from_slice(&fill.account_epoch.to_be_bytes());
+        input[64..72].copy_from_slice(&fill.grant_epoch.to_be_bytes());
+        let digest = vault::keys::fingerprint(&self.za_fingerprint_key, &input);
+        let mut lookup = String::with_capacity(9 + 64);
+        lookup.push_str("\0za-fill\0");
+        for byte in digest {
+            use std::fmt::Write;
+            let _ = write!(lookup, "{byte:02x}");
+        }
+        lookup
+    }
+
+    /// The account revocation epoch (`account_epoch`).
+    pub fn za_account_epoch(&self) -> u64 {
+        self.account_epoch.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The fill resident under the presented credential, if any.
-    pub fn za_resident_fill(&self, _scheme: &str, _token: &str) -> Option<vault::cache::ZaFill> {
-        None
+    pub fn za_resident_fill(&self, scheme: &str, token: &str) -> Option<vault::cache::ZaFill> {
+        self.za_keys
+            .resident(
+                &self.za_http_fingerprint(scheme, token),
+                std::time::Instant::now(),
+            )
+            .and_then(|resident| resident.fill)
     }
 
     /// The lookup key of the HTTP half paired with the resident fill.
-    pub fn za_keyed_lookup(&self, _scheme: &str, _token: &str) -> Option<String> {
-        None
+    pub fn za_keyed_lookup(&self, scheme: &str, token: &str) -> Option<String> {
+        let fp = self.za_http_fingerprint(scheme, token);
+        self.za_keys
+            .resident(&fp, std::time::Instant::now())
+            .and_then(|resident| resident.fill)
+            .map(|fill| self.za_fill_lookup(&fp, &fill))
     }
 
     /// The HTTP half paired with the presented credential's resident fill.
-    pub fn za_keyed_half(&self, _scheme: &str, token: &str) -> Option<HttpAuthCache> {
-        self.http_auth.get(token)
+    pub fn za_keyed_half(&self, scheme: &str, token: &str) -> Option<HttpAuthCache> {
+        self.za_keyed_lookup(scheme, token)
+            .and_then(|lookup| self.http_auth.get(&lookup))
     }
 
     /// Makes `keys` resident under `fp`. An entry evicted to stay within the

@@ -96,6 +96,15 @@ impl HttpAuthEntries {
     }
 }
 
+impl RevocationEpoch {
+    /// Zero-access fork (upgrade design, Task 5 wave B): the epoch's value,
+    /// part of a keyed HTTP fill's lookup key.
+    #[inline]
+    pub fn za_value(self) -> u64 {
+        self.0
+    }
+}
+
 impl GrantRevocations {
     #[inline]
     pub fn epoch(&self) -> RevocationEpoch {

@@ -453,14 +453,12 @@ async fn schemes(test: &mut TestServer) {
     let cache = &test.server.inner.cache;
     forget(test, id);
 
-    assert_ne!(
-        cache.za_http_fingerprint("Basic", token),
-        cache.za_http_fingerprint("Bearer", token),
+    assert!(
+        cache.za_http_fingerprint("Basic", token) != cache.za_http_fingerprint("Bearer", token),
         "Basic and Bearer share a fingerprint"
     );
-    assert_eq!(
-        cache.za_http_fingerprint("basic", token),
-        cache.za_http_fingerprint("BASIC", token),
+    assert!(
+        cache.za_http_fingerprint("basic", token) == cache.za_http_fingerprint("BASIC", token),
         "the scheme's case changes the fingerprint"
     );
 
@@ -489,14 +487,13 @@ async fn schemes(test: &mut TestServer) {
     let (grant_id, keyed, _) = za_keyed_grant(test, SCHEME, id, STRONG, OAuthScopes::ALL).await;
     let (upstream, secret) = keyed.split_once('~').expect("a keyed token");
     let other = format!("{upstream}~{}", secret.chars().rev().collect::<String>());
-    assert_ne!(
-        cache.za_http_fingerprint("Bearer", &keyed),
-        cache.za_http_fingerprint("Bearer", &other),
+    assert!(
+        cache.za_http_fingerprint("Bearer", &keyed) != cache.za_http_fingerprint("Bearer", &other),
         "the suffix leaves the fingerprint unchanged"
     );
-    assert_ne!(
-        cache.za_http_fingerprint("Bearer", &keyed),
-        cache.za_http_fingerprint("Bearer", upstream),
+    assert!(
+        cache.za_http_fingerprint("Bearer", &keyed)
+            != cache.za_http_fingerprint("Bearer", upstream),
         "the suffix leaves the fingerprint unchanged"
     );
     let bearer = format!("Bearer {keyed}");
