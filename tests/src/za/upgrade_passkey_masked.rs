@@ -34,8 +34,8 @@ mod passkey;
 mod passkey_state;
 mod transactions;
 
-const CREDENTIALS_CONFLICT: &str = "account already has credentials";
-const MASKED_CONFLICT: &str = "account already holds masked addresses";
+pub(super) const CREDENTIALS_CONFLICT: &str = "account already has credentials";
+pub(super) const MASKED_CONFLICT: &str = "account already holds masked addresses";
 
 pub(super) async fn upgrade_passkey_and_masked_setup(test: &TestServer) {
     masked::masked_catch_all_preserves_direct_address_precedence(test).await;
@@ -156,7 +156,7 @@ async fn plant_orphaned_calendar_terms(test: &TestServer, account_id: u32) {
     );
 }
 
-async fn insert_masked_fixture(
+pub(super) async fn insert_masked_fixture(
     test: &TestServer,
     owner: &Account,
     enable: bool,
@@ -187,7 +187,7 @@ async fn insert_masked_fixture(
     inserted
 }
 
-async fn delete_masked_fixture(test: &TestServer, id: Id) {
+pub(super) async fn delete_masked_fixture(test: &TestServer, id: Id) {
     assert_eq!(
         test.server
             .registry()
@@ -207,7 +207,7 @@ async fn delete_masked_fixture(test: &TestServer, id: Id) {
 /// public paths refuse to create: a passkey row on an account (the public
 /// paths refuse an admin insertion and a registration on a protected
 /// account) and the removal of passkey rows.
-async fn edit_account_fixture(
+pub(super) async fn edit_account_fixture(
     test: &TestServer,
     owner: &Account,
     edit: impl FnOnce(&mut UserAccount),
@@ -235,11 +235,11 @@ async fn edit_account_fixture(
     );
 }
 
-async fn setup_token_response(admin: &Account, owner: &Account) -> VaultReply {
+pub(super) async fn setup_token_response(admin: &Account, owner: &Account) -> VaultReply {
     za_post_as(admin, "setup-token", &json!({"account": owner.name()})).await
 }
 
-fn assert_conflict(response: VaultReply, reason: &str) {
+pub(super) fn assert_conflict(response: VaultReply, reason: &str) {
     assert_eq!(response.status, 409, "setup should refuse: {reason}");
     assert_eq!(response.body, json!({"error": reason}));
 }

@@ -147,6 +147,10 @@
 //!   validated and before its revision-checked Account write.
 //! - `MASKED_REGISTRY_COMMIT_PAUSE`: immediately before a masked registry
 //!   mutation's fenced write, keyed by the target owner.
+//! - `WORKING_HOURS_COMMIT_PAUSE`: immediately before the fenced registry
+//!   commit of an account's working hours (`CalendarSettings`), shared by the
+//!   DAV `calendar-availability` PROPPATCH and `x:CalendarSettings/set`, keyed
+//!   by the owner (`groupware::calendar::working_hours::za`).
 //! - `PASSKEY_LOGIN_PAUSE`: in OAuth passkey sign-in after the passkey was
 //!   authenticated and before the login handler's own protected-account
 //!   check, keyed by the account (`http::auth::oauth::auth`).
@@ -345,6 +349,7 @@ static SETUP_TOKEN_WITHDRAW_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 static SETUP_TOKEN_MARKER_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 static PASSKEY_REGISTRATION_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 static MASKED_REGISTRY_COMMIT_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+static WORKING_HOURS_COMMIT_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 static PASSKEY_LOGIN_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 
 pub static INDEX_WRITE_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
@@ -560,6 +565,10 @@ pub fn set_masked_registry_commit_pause(pause: Option<Arc<Pause>>) {
     set_slot(&MASKED_REGISTRY_COMMIT_PAUSE, pause);
 }
 
+pub fn set_working_hours_commit_pause(pause: Option<Arc<Pause>>) {
+    set_slot(&WORKING_HOURS_COMMIT_PAUSE, pause);
+}
+
 pub fn set_passkey_login_pause(pause: Option<Arc<Pause>>) {
     set_slot(&PASSKEY_LOGIN_PAUSE, pause);
 }
@@ -755,6 +764,10 @@ pub async fn passkey_registration_pause_point(account_id: u32) {
 
 pub async fn masked_registry_commit_pause_point(owner_id: u32) {
     wait(take_for(&MASKED_REGISTRY_COMMIT_PAUSE, owner_id)).await;
+}
+
+pub async fn working_hours_commit_pause_point(owner_id: u32) {
+    wait(take_for(&WORKING_HOURS_COMMIT_PAUSE, owner_id)).await;
 }
 
 pub async fn passkey_login_pause_point(account_id: u32) {
