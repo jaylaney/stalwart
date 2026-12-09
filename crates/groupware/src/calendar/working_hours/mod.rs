@@ -5,6 +5,7 @@
  */
 
 pub mod ical;
+pub mod za;
 
 use calcard::common::timezone::Tz;
 use common::{Server, auth::AccountCache};
@@ -147,20 +148,26 @@ impl WorkingHoursHandler for Server {
         let object = Object::new(settings.into());
         if let Some(revision) = current.revision {
             let old_object = Object::with_revision(current.settings.into(), revision);
-            self.registry()
-                .write(RegistryWrite::Update {
+            za::za_commit_working_hours(
+                self,
+                account_id,
+                RegistryWrite::Update {
                     object: &object,
                     id,
                     old_object: &old_object,
-                })
-                .await
+                },
+            )
+            .await
         } else {
-            self.registry()
-                .write(RegistryWrite::Insert {
+            za::za_commit_working_hours(
+                self,
+                account_id,
+                RegistryWrite::Insert {
                     object: &object,
                     id: Some(id),
-                })
-                .await
+                },
+            )
+            .await
         }
         .caused_by(trc::location!())
     }
@@ -184,7 +191,7 @@ impl WorkingHoursHandler for Server {
         &self,
         account: &AccountCache,
     ) -> trc::Result<Option<(WorkingHours, Option<TimeZone>)>> {
-        if account.is_group_account() {
+        if account.is_group_account() || za::za_working_hours_withheld(account) {
             return Ok(None);
         }
         let hours = self
@@ -239,6 +246,9 @@ impl WorkingHoursHandler for Server {
         {
             return Ok(WorkingHoursUpdate::NotSupported);
         }
+        if za::za_working_hours_refused(self, account_id).await? {
+            return Ok(WorkingHoursUpdate::NotSupported);
+        }
         let current = self.calendar_settings(account_id).await?;
         let old_hours = &current.settings.working_hours;
         let mut settings = current.settings.clone();
@@ -268,6 +278,7 @@ impl WorkingHoursHandler for Server {
             .await?
         {
             RegistryWriteResult::Success(_) => Ok(WorkingHoursUpdate::Updated),
+            RegistryWriteResult::NotSupported => Ok(WorkingHoursUpdate::NotSupported),
             _ => Ok(WorkingHoursUpdate::Rejected),
         }
     }

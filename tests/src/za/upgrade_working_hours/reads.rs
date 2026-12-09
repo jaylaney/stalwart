@@ -381,7 +381,8 @@ pub(super) async fn private_hours_are_withheld(test: &TestServer) {
         (&stranger_client, &stranger),
     ] {
         let (body, answers) = outbox_free_busy(client, sender, &[&owner, &plain, &group]).await;
-        assert_no_markers(&body, "outbox free-busy");
+        // The ordinary control's answer carries its own hours (the same
+        // schedule), so the markers are checked per answer.
         let answer = answer_for(&answers, owner.name());
         assert!(answer.status.starts_with("3.7"), "{body}");
         assert!(answer.data.is_empty(), "{body}");
@@ -390,10 +391,10 @@ pub(super) async fn private_hours_are_withheld(test: &TestServer) {
             assert!(answer.status.starts_with("2.0"), "{body}");
             assert!(answer.data.contains("BUSY-UNAVAILABLE"), "{body}");
         }
-        assert!(
-            !answer_for(&answers, group.name()).status.is_empty(),
-            "{body}"
-        );
+        let answer = answer_for(&answers, group.name());
+        assert!(!answer.status.is_empty(), "{body}");
+        assert!(!answer.data.contains("BUSY-UNAVAILABLE"), "{body}");
+        assert_no_markers(&answer.data, "outbox free-busy of the group");
     }
 
     // Cleanup.

@@ -9,7 +9,10 @@ use crate::registry::{
     set::map_write_error,
 };
 use common::Server;
-use groupware::calendar::working_hours::{WorkingHoursHandler, WorkingSchedule};
+use groupware::calendar::working_hours::{
+    WorkingHoursHandler, WorkingSchedule,
+    za::{ZA_WORKING_HOURS_REFUSED, za_working_hours_refused, za_working_hours_withheld_id},
+};
 use jmap_proto::{error::set::SetError, request::MaybeInvalid};
 use jmap_tools::{JsonPointer, JsonPointerItem, Key};
 use registry::{
@@ -34,12 +37,16 @@ pub(crate) async fn calendar_settings_get(
 
     for id in ids.by_ref() {
         if id == Id::singleton() {
-            let settings = get
-                .server
-                .calendar_settings(get.account_id)
-                .await
-                .caused_by(trc::location!())?
-                .settings;
+            // Zero-access: a key account's saved hours are withheld.
+            let settings = if za_working_hours_withheld_id(get.server, get.account_id).await? {
+                Default::default()
+            } else {
+                get.server
+                    .calendar_settings(get.account_id)
+                    .await
+                    .caused_by(trc::location!())?
+                    .settings
+            };
             get.insert(id, settings.into_value());
             break;
         } else {
@@ -107,6 +114,15 @@ pub(crate) async fn calendar_settings_set(
         }
     }
 
+    // Zero-access: a protected owner's working hours are deferred, a no-op
+    // included.
+    if za_working_hours_refused(set.server, set.account_id).await? {
+        set.response
+            .not_updated
+            .append(id, za_working_hours_forbidden());
+        return Ok(set);
+    }
+
     if settings != current.settings {
         if settings.working_hours != current.settings.working_hours
             && let Err(err) = WorkingSchedule::parse(&settings.working_hours, None)
@@ -124,7 +140,13 @@ pub(crate) async fn calendar_settings_set(
             .server
             .write_calendar_settings(set.account_id, settings, current)
             .await?;
-        if !matches!(result, RegistryWriteResult::Success(_)) {
+        if result == RegistryWriteResult::NotSupported {
+            // The fenced commit lost to a protected owner.
+            set.response
+                .not_updated
+                .append(id, za_working_hours_forbidden());
+            return Ok(set);
+        } else if !matches!(result, RegistryWriteResult::Success(_)) {
             set.response.not_updated.append(id, map_write_error(result));
             return Ok(set);
         }
@@ -132,6 +154,10 @@ pub(crate) async fn calendar_settings_set(
     set.response.updated.append(id, None);
 
     Ok(set)
+}
+
+fn za_working_hours_forbidden() -> SetError<Property> {
+    SetError::forbidden().with_description(ZA_WORKING_HOURS_REFUSED)
 }
 
 async fn has_calendar_settings(server: &Server, account_id: u32) -> trc::Result<bool> {

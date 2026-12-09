@@ -1125,6 +1125,10 @@ async fn za_assert_no_data(server: &Server, account_id: u32) -> trc::Result<Opti
     {
         return Ok(Some(conflict("account already holds masked addresses")));
     }
+    // Saved private working hours (Task 4), read fresh: a default record passes.
+    if groupware::calendar::working_hours::za::za_has_working_hours(server, account_id).await? {
+        return Ok(Some(conflict("account already holds working hours")));
+    }
     Ok(None)
 }
 

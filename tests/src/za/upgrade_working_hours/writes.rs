@@ -220,13 +220,14 @@ pub(super) async fn key_account_writes_are_refused(test: &TestServer) {
     let plain_client = plain.webdav_client();
     let plain_id = plain.id().document_id();
     for ns in [Ns::CalDav, Ns::CalendarServer] {
+        let before = stored_hours(test, plain_id).await;
         for body in [set_body(ns, INVALID_CALENDAR), mixed_body(ns)] {
             let response = plain_client
                 .request("PROPPATCH", &inbox(&plain), &body)
                 .await;
             assert_eq!(response.status, StatusCode::MULTI_STATUS, "{body}");
         }
-        assert!(stored_hours(test, plain_id).await.is_none());
+        assert_eq!(stored_hours(test, plain_id).await, before);
         assert_eq!(
             proppatch(&plain_client, &plain, &set_body(ns, VAVAILABILITY)).await,
             StatusCode::MULTI_STATUS
