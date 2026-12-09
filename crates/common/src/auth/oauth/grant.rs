@@ -232,14 +232,16 @@ impl Server {
             }
             token_scope => token_scope,
         };
-        access_token
+        let renewed = access_token
             .renew_session(inner, token_scope, remote_ip)
             .map(|token| {
                 // Ruling 11: a renewal keeps R35's impersonation marker.
                 token
                     .with_revocation_epoch(epoch)
                     .za_carry_impersonation(access_token)
-            })
+            })?;
+        // Upgrade design: renewal from the verifying credential.
+        self.za_renewal_check(renewed).await
     }
 
     pub async fn refresh_access_token(
@@ -256,14 +258,19 @@ impl Server {
                 .map(Some);
         }
         let inner = self.access_token(access_token.account_id()).await?;
-        if access_token.is_built_from(&inner) && !access_token.has_expired() {
+        if access_token.is_built_from(&inner)
+            && !access_token.has_expired()
+            && access_token.za_fast_path_allowed()
+        {
             Ok(None)
         } else {
             #[cfg(stalwart_tests)]
             SESSION_TOKEN_RENEWALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            access_token
-                .renew_session(inner, access_token.token_scope(), remote_ip)
-                .map(|renewed| Some(renewed.za_carry_impersonation(access_token)))
+            let renewed = access_token
+                .renew_session(inner, access_token.token_scope(), remote_ip)?
+                .za_carry_impersonation(access_token);
+            // Upgrade design: renewal from the verifying credential.
+            self.za_renewal_check(renewed).await.map(Some)
         }
     }
 

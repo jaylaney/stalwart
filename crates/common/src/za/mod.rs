@@ -17,6 +17,7 @@ pub mod imip;
 pub mod lease;
 pub mod mail;
 pub mod metadata;
+pub mod renewal;
 pub mod search;
 pub mod tokens;
 

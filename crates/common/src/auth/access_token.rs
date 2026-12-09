@@ -350,6 +350,7 @@ impl Server {
     pub fn is_access_token_current(&self, access_token: &AccessToken) -> bool {
         !access_token.is_grant_revocation_pending(&self.inner.cache.grant_revocations)
             && !access_token.has_expired()
+            && access_token.za_fast_path_allowed()
             && self
                 .inner
                 .cache
@@ -500,12 +501,14 @@ impl AccessToken {
     /// only the HTTP authentication layer (spec 5) and the IMAP and POP3
     /// logins, for the session's own token (mail spec 3.3), attach.
     pub(crate) fn from_parts(scope_idx: usize, inner: Arc<AccessTokenInner>) -> Self {
+        let za_session = crate::za::renewal::ZaSession::admitted(&inner);
         AccessToken {
             scope_idx,
             inner,
             token_scope: None,
             session_keys: None,
             za_impersonated: false,
+            za_session,
             revocation_epoch: RevocationEpoch::default(),
         }
     }
@@ -578,9 +581,11 @@ impl AccessToken {
     /// Ruling 11: a renewal of `from` keeps R35's impersonation marker. The
     /// marker only restricts, so carrying it fails safe. Session keys are
     /// never carried here; a protocol that holds them for a connection
-    /// carries them at its own renewal call site.
+    /// carries them at its own renewal call site. The login's provenance
+    /// (`za::renewal::ZaSession`) is carried too, to be checked again.
     pub fn za_carry_impersonation(mut self, from: &AccessToken) -> Self {
         self.za_impersonated |= from.za_impersonated;
+        self.za_session = from.za_session.carried();
         self
     }
 
@@ -608,7 +613,11 @@ impl AccessToken {
         }
         Self::renew(inner, self.credential_id(), token_scope, remote_ip)?
             .assert_has_permission(Permission::Authenticate)
-            .map(|token| token.with_revocation_epoch(self.revocation_epoch))
+            .map(|mut token| {
+                // The login's provenance, never the new inner's.
+                token.za_session = self.za_session.carried();
+                token.with_revocation_epoch(self.revocation_epoch)
+            })
     }
 
     pub fn is_built_from(&self, inner: &Arc<AccessTokenInner>) -> bool {
@@ -887,6 +896,7 @@ impl AccessToken {
                     token_scope: access_token.token_scope,
                     session_keys: access_token.session_keys.take(),
                     za_impersonated: access_token.za_impersonated,
+                    za_session: access_token.za_session,
                     revocation_epoch: access_token.revocation_epoch,
                 };
             }

@@ -435,7 +435,7 @@ pub async fn za_unlock(test: &TestServer, account_id: u32, password: &str) -> Ar
         .await
         .unwrap()
     {
-        ZaVerification::Valid(keys) => keys,
+        ZaVerification::Valid(keys, _) => keys,
         _ => panic!("the password does not unlock account {account_id}"),
     }
 }

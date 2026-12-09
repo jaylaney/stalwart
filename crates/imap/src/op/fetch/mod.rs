@@ -415,7 +415,9 @@ impl<T: SessionStream> SessionData<T> {
         let mut batch = BatchBuilder::new();
 
         // Mail spec 7, ruling R33: content reads use the account's keys.
-        // Cache-only metadata remains accessible to a stale owner session.
+        // Cache-only metadata stays keyless. A session admitted before the
+        // account's setup no longer reaches here: its renewal is refused
+        // (upgrade design, version zero; `za::renewal`).
         // OBJECTID is gated separately under search spec 6.2.
         let keys = if needs.structure {
             self.server

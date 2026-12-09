@@ -14,7 +14,7 @@ use ::vault::{
     },
     pins::{ZaPinRecord, open_pin_record, seal_pin_record},
     record::{VAULT_RECORD_VERSION, VaultRecord, VaultState, WrapState, za_session_binding},
-    session::SessionKeys,
+    session::{SessionKeys, VerifiedCredential},
 };
 use directory::core::secret::verify_totp_code;
 use registry::{
@@ -1201,7 +1201,9 @@ impl Server {
 pub const ZA_REASON_VAULT_MISSING: &str = "zero-access vault record missing";
 
 pub enum ZaVerification {
-    Valid(Arc<SessionKeys>),
+    /// The keys, and the credential as the verifying record stood (its D19
+    /// binding), which an open session renews from.
+    Valid(Arc<SessionKeys>, VerifiedCredential),
     Invalid,
     MissingMfaToken,
     NoRecord,
@@ -1501,21 +1503,22 @@ async fn za_check_password(
     let Ok(mk) = unwrap_key(&record.password_wrap, &kek, &aad(AAD_PASSWORD, account_id)) else {
         return Ok(unusable(account_id, "vault password wrap does not open"));
     };
-    Ok(ZaVerification::Valid(Arc::new(SessionKeys::new(
-        account_id,
-        record.revision,
-        mk,
-    ))))
+    let binding = za_session_binding(&record).max(1);
+    Ok(ZaVerification::Valid(
+        Arc::new(SessionKeys::new(account_id, record.revision, mk)),
+        VerifiedCredential::Primary { binding },
+    ))
 }
 
 /// Spec 4.3, app passwords: the wrap under this credential id must be
-/// Published. The generation is the record's revision.
+/// Published. The generation is the record's revision; the credential names
+/// this exact publication.
 fn za_open_app_record(
     account_id: u32,
     record: &VaultRecord,
     credential_id: u32,
     secret: &[u8],
-) -> trc::Result<Option<Arc<SessionKeys>>> {
+) -> trc::Result<Option<(Arc<SessionKeys>, VerifiedCredential)>> {
     let Some(wrap) = record
         .app_wrap(credential_id)
         .filter(|w| w.state == WrapState::Published)
@@ -1525,11 +1528,13 @@ fn za_open_app_record(
     let akek = derive_app_kek(secret, credential_id);
     let mk = unwrap_key(&wrap.wrap, &akek, &app_aad(account_id, credential_id))
         .map_err(|_| corrupt(account_id, "vault app-password wrap does not open"))?;
-    Ok(Some(Arc::new(SessionKeys::new(
-        account_id,
-        record.revision,
-        mk,
-    ))))
+    Ok(Some((
+        Arc::new(SessionKeys::new(account_id, record.revision, mk)),
+        VerifiedCredential::AppPassword {
+            credential_id,
+            publication_id: wrap.publication_id,
+        },
+    )))
 }
 
 impl Server {
@@ -1557,7 +1562,7 @@ impl Server {
         account_id: u32,
         credential_id: u32,
         secret: &[u8],
-    ) -> trc::Result<Option<Arc<SessionKeys>>> {
+    ) -> trc::Result<Option<(Arc<SessionKeys>, VerifiedCredential)>> {
         let Some(read) = vault_read_usable_store(self.store(), account_id).await? else {
             return Ok(None);
         };
@@ -2044,7 +2049,7 @@ mod tests {
 
     fn expect_valid(result: ZaVerification) -> Arc<SessionKeys> {
         match result {
-            ZaVerification::Valid(keys) => keys,
+            ZaVerification::Valid(keys, _) => keys,
             _ => panic!("expected a valid verification"),
         }
     }
@@ -2062,6 +2067,19 @@ mod tests {
         assert_eq!(keys.account_id, 1);
         assert_eq!(keys.generation, 7, "generation is the read's revision");
         assert_eq!(keys.mk().as_bytes(), mk.as_bytes());
+        match za_check_password(1, record.clone(), "correct horse", None)
+            .await
+            .unwrap()
+        {
+            ZaVerification::Valid(_, credential) => assert_eq!(
+                credential,
+                VerifiedCredential::Primary {
+                    binding: za_session_binding(&record).max(1)
+                },
+                "the credential names the verifying record's binding"
+            ),
+            _ => panic!("expected a valid verification"),
+        }
 
         for wrong in ["wrong horse", "", ::vault::ZA_MARKER] {
             assert!(matches!(
@@ -2207,7 +2225,14 @@ mod tests {
             publication_id: 1,
         });
 
-        let keys = za_open_app_record(1, &record, 4, secret).unwrap().unwrap();
+        let (keys, credential) = za_open_app_record(1, &record, 4, secret).unwrap().unwrap();
+        assert_eq!(
+            credential,
+            VerifiedCredential::AppPassword {
+                credential_id: 4,
+                publication_id: 1
+            }
+        );
         assert_eq!(keys.account_id, 1);
         assert_eq!(keys.generation, 9);
         assert_eq!(keys.mk().as_bytes(), mk.as_bytes());

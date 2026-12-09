@@ -32,7 +32,10 @@ use serde::Deserialize;
 use std::{borrow::Cow, net::IpAddr, sync::Arc};
 use store::write::now;
 use trc::AddContext;
-use vault::{ZA_MARKER, session::SessionKeys};
+use vault::{
+    ZA_MARKER,
+    session::{SessionKeys, VerifiedCredential},
+};
 
 pub struct Authenticated {
     pub access_token: AccessToken,
@@ -341,8 +344,8 @@ impl Server {
                         .za_verify_password(account_id, secret, mfa_token)
                         .await?
                     {
-                        ZaVerification::Valid(keys) => {
-                            (SecretVerificationResult::Valid, Some(keys))
+                        ZaVerification::Valid(keys, credential) => {
+                            (SecretVerificationResult::Valid, Some((keys, credential)))
                         }
                         ZaVerification::Invalid => (SecretVerificationResult::Invalid, None),
                         ZaVerification::MissingMfaToken => {
@@ -378,7 +381,9 @@ impl Server {
                             .await
                             .and_then(|token| AccessToken::new(token, req.remote_ip))
                             .map(|token| match session_keys {
-                                Some(keys) => token.with_session_keys(keys),
+                                Some((keys, credential)) => {
+                                    token.with_za_credential(credential).with_session_keys(keys)
+                                }
                                 None => token,
                             })
                     }
@@ -629,7 +634,22 @@ impl Server {
             .oauth_grant_scope(grant.id, token_info.account_id)
             .await?;
 
-        let access_token = AccessToken::renew(inner, None, Some(token_scope), req.remote_ip)?;
+        let mut access_token = AccessToken::renew(inner, None, Some(token_scope), req.remote_ip)?;
+        // Upgrade design: a key account's fork bearer renews from its grant,
+        // signed expiry and original version (keyed or not).
+        if token_info.credential_version != 0
+            && self
+                .account(token_info.account_id)
+                .await
+                .caused_by(trc::location!())?
+                .is_key_account()
+        {
+            access_token = access_token.with_za_credential(VerifiedCredential::Bearer {
+                grant_id: grant.id,
+                signed_expiry: token_info.expiry,
+                credential_version: token_info.credential_version,
+            });
+        }
         trc::event!(
             Auth(trc::AuthEvent::Success),
             AccountId = token_info.account_id,
@@ -767,7 +787,9 @@ impl Server {
 
                 AccessToken::new_scoped(token, credential_id, remote_ip)
                     .map(|token| match session_keys {
-                        Some(keys) => token.with_session_keys(keys),
+                        Some((keys, credential)) => {
+                            token.with_za_credential(credential).with_session_keys(keys)
+                        }
                         None => token,
                     })
                     .add_context(|ctx| ctx.span_id(span_id))

@@ -23,6 +23,32 @@ pub struct CollectionKeyId {
     pub generation: u32,
 }
 
+/// The credential that verified a login, as the vault record and published
+/// wrap that verified it stood (upgrade design, "Credentials and open
+/// sessions"). Nonsecret: identifiers, a binding digest and a time only. An
+/// open session renews from it: a primary-password session while its D19
+/// binding is current, an app-password session while this exact publication
+/// is, a fork bearer session until its signed expiry, its grant's
+/// revocation or a D19 change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifiedCredential {
+    /// The primary password: `za_session_binding` of the verifying record.
+    Primary { binding: u64 },
+    /// An app password: its registry credential id and the published wrap's
+    /// publication id.
+    AppPassword {
+        credential_id: u32,
+        publication_id: u64,
+    },
+    /// A fork bearer token: its grant, its signed expiry (absolute Unix
+    /// seconds) and the credential version it was issued under.
+    Bearer {
+        grant_id: u64,
+        signed_expiry: u64,
+        credential_version: u64,
+    },
+}
+
 /// Keys attached for one HTTP request (spec 5, "in-flight copies"; the HTTP
 /// key cache keeps them between requests under its idle and age limits,
 /// `ZA_KEY_IDLE_SECS` and `ZA_KEY_MAX_AGE_SECS`), or for the life of an

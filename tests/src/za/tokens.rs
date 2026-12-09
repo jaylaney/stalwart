@@ -1479,7 +1479,7 @@ async fn assert_password_opens(test: &TestServer, id: u32, totp: Option<&str>, s
                 .za_verify_password(id, STRONG, totp)
                 .await
                 .unwrap(),
-            ZaVerification::Valid(_)
+            ZaVerification::Valid(..)
         ),
         "the password no longer opens the keys after {step}"
     );

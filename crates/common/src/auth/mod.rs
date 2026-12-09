@@ -198,6 +198,10 @@ pub struct AccessToken {
     /// recovery admin's `%` form). Kept on this copy, as `session_keys` is,
     /// never in the shared inner: the account's own logins stay unmarked.
     za_impersonated: bool,
+    /// Upgrade design, "Credentials and open sessions": the provenance of
+    /// this login, carried by every renewal of it and never by the shared
+    /// inner (`crate::za::renewal`).
+    pub(crate) za_session: crate::za::renewal::ZaSession,
     revocation_epoch: RevocationEpoch,
 }
 
