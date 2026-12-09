@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
+use super::za::za_admit_socket;
 use crate::api::{
     ToRequestError, notifications_into_push_objects,
     request::{RequestHandler, za_jmap_untraced},
@@ -52,7 +53,7 @@ impl WebSocketHandler for Server {
     async fn handle_websocket_stream(
         &self,
         mut stream: WebSocketStream<TokioIo<Upgraded>>,
-        mut access_token: AccessToken,
+        access_token: AccessToken,
         epoch: RevocationEpoch,
         session: HttpSessionData,
     ) {
@@ -73,6 +74,12 @@ impl WebSocketHandler for Server {
 
         #[cfg(feature = "test_mode")]
         common::za::test_hooks::stream_subscribe_pause_point(access_token.account_id()).await;
+        // Task 5: checked again before subscribing (`za_stream_admit`).
+        let Some(admitted) = za_admit_socket(self, &mut stream, access_token, &session).await
+        else {
+            return;
+        };
+        let mut access_token = admitted;
         // Register with push manager
         let mut allowed_types = Bitmap::all();
         access_token.restrict_data_types(&mut allowed_types);
@@ -119,7 +126,7 @@ impl WebSocketHandler for Server {
                                                     }
                                                     Ok(())
                                                 }
-                                                Err(err) if matches!(err.as_ref(), trc::EventType::Auth(_) | trc::EventType::Security(_)) => {
+                                                Err(err) if access_token.za_stream_refused(&err) => {
                                                     trc::event!(
                                                         Jmap(JmapEvent::WebsocketStop),
                                                         SpanId = session.session_id,
@@ -342,12 +349,7 @@ impl WebSocketHandler for Server {
                         {
                             Ok(Some(renewed)) => access_token = renewed,
                             Ok(None) => {}
-                            Err(err)
-                                if matches!(
-                                    err.as_ref(),
-                                    trc::EventType::Auth(_) | trc::EventType::Security(_)
-                                ) =>
-                            {
+                            Err(err) if access_token.za_stream_refused(&err) => {
                                 trc::event!(
                                     Jmap(JmapEvent::WebsocketStop),
                                     SpanId = session.session_id,

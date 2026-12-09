@@ -163,6 +163,7 @@ impl<T: SessionStream> Session<T> {
             remote_addr: session.remote_ip,
             stream_rx: InflateReader::new(stream_rx),
             stream_tx: Arc::new(tokio::sync::Mutex::new(DeflateWriter::new(stream_tx))),
+            za_stale_read: false,
         })
     }
 
@@ -224,6 +225,7 @@ impl<T: SessionStream> Session<T> {
             remote_addr: self.remote_addr,
             stream_rx,
             stream_tx,
+            za_stale_read: false,
         })
     }
 }
@@ -253,12 +255,11 @@ impl<T: SessionStream> Session<T> {
             SpanId = self.session_id,
             Size = bytes.len(),
             // Mail spec 10: a key account's session is masked throughout.
-            Contents =
-                if matches!(self.state, State::NotAuthenticated { .. }) || self.za_key_session() {
-                    trc::Value::redacted()
-                } else {
-                    trc::Value::from_maybe_string(bytes)
-                },
+            Contents = if self.za_trace_masked() {
+                trc::Value::redacted()
+            } else {
+                trc::Value::from_maybe_string(bytes)
+            },
         );
 
         write_stream(stream_tx, bytes, self.timeout()).await
@@ -295,7 +296,7 @@ impl<T: SessionStream> Session<T> {
     /// input (a SASL response parsed as a tag), so its trace redacts it; mail
     /// spec 10: so does a key account's session, throughout.
     fn traced_error(&self, err: trc::Error) -> trc::Error {
-        if matches!(self.state, State::NotAuthenticated { .. }) || self.za_key_session() {
+        if self.za_trace_masked() {
             redact_bad(err)
         } else {
             err

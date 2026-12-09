@@ -141,6 +141,8 @@ impl<T: SessionStream> Session<T> {
                             window.rotate_left(1);
                             window[3] = byte[0];
                             if &window == b"DONE" {
+                                // Task 5: no deferred output or completion past a refused renewal.
+                                data.assert_session_access(idle_token.as_ref().unwrap_or(&data.access_token)).await.map_err(|err| err.id(request.tag.clone()))?;
                                 if schedule.is_deferred()
                                     && let Err(err) = data.write_changes(mailbox.as_ref(), true, ViewSync::Skip, use_vanished, is_condstore, is_uidonly, is_rev2, is_utf8, is_objectid).await
                                 {

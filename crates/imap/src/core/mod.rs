@@ -75,6 +75,8 @@ pub struct Session<T: SessionStream> {
     pub in_flight: InFlight,
     pub remote_addr: IpAddr,
     pub session_id: u64,
+    /// R48 (Task 5): the current read arrived while the token was stale.
+    pub za_stale_read: bool,
 }
 
 pub struct SessionData<T: SessionStream> {

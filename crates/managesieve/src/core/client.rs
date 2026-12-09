@@ -268,7 +268,7 @@ impl<T: AsyncWrite + AsyncRead + Unpin> Session<T> {
             ManageSieve(trc::ManageSieveEvent::RawOutput),
             SpanId = self.session_id,
             Size = bytes.len(),
-            Contents = if matches!(self.state, State::NotAuthenticated { .. }) {
+            Contents = if self.za_trace_masked() {
                 trc::Value::redacted()
             } else {
                 trc::Value::from_maybe_string(bytes)
@@ -306,7 +306,7 @@ impl<T: AsyncWrite + AsyncRead + Unpin> Session<T> {
         // input (a command name), so its trace redacts it. Those are the
         // receiver's BAD errors, IMAP events; static diagnostics stay
         // readable.
-        let error = if matches!(self.state, State::NotAuthenticated { .. })
+        let error = if self.za_trace_masked()
             && error.matches(trc::EventType::Imap(trc::ImapEvent::Error))
             && error.value_as_str(trc::Key::Type) == Some("BAD")
         {
@@ -327,11 +327,13 @@ impl<T: AsyncWrite + AsyncRead + Unpin> Session<T> {
                 .caused_by(trc::location!())
         })?;
 
+        // R48 (Task 5): an authenticated read is traced only while current.
+        self.za_note_read();
         trc::event!(
             ManageSieve(trc::ManageSieveEvent::RawInput),
             SpanId = self.session_id,
             Size = len,
-            Contents = if matches!(self.state, State::NotAuthenticated { .. }) {
+            Contents = if self.za_trace_masked() {
                 trc::Value::redacted()
             } else {
                 trc::Value::from_maybe_string(bytes.get(0..len).unwrap_or_default())

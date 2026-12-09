@@ -6,6 +6,7 @@
 
 pub mod client;
 pub mod session;
+mod za;
 
 use std::{borrow::Cow, net::IpAddr, sync::Arc};
 
@@ -28,6 +29,8 @@ pub struct Session<T: AsyncRead + AsyncWrite> {
     pub stream: T,
     pub session_id: u64,
     pub in_flight: InFlight,
+    /// R48 (Task 5): the current read arrived while the token was stale.
+    pub za_stale_read: bool,
 }
 
 pub enum State {

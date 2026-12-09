@@ -32,7 +32,7 @@ use crate::{
     Server,
     auth::{AccessToken, AccessTokenInner, vault::is_vault_unusable},
 };
-use std::sync::Arc;
+use std::{net::IpAddr, sync::Arc};
 use store::write::now;
 use vault::{
     record::{VaultState, WrapState, za_session_binding},
@@ -104,6 +104,18 @@ impl AccessToken {
     /// expiry.
     pub fn za_fast_path_allowed(&self) -> bool {
         self.za_session.fast_path_allowed()
+    }
+
+    /// Whether a long-lived stream (a JMAP WebSocket) ends on this renewal
+    /// error: upstream ends it on an `Auth` or `Security` error; a key
+    /// account's login, which carries its verifying credential, also on
+    /// any other error, so a renewal that could not be checked never lets
+    /// a dispatch or a push through (fail closed).
+    pub fn za_stream_refused(&self, err: &trc::Error) -> bool {
+        matches!(
+            err.as_ref(),
+            trc::EventType::Auth(_) | trc::EventType::Security(_)
+        ) || self.za_session.credential.is_some()
     }
 }
 
@@ -200,6 +212,37 @@ impl Server {
 
         renewed.za_session.checked = true;
         Ok(renewed)
+    }
+
+    /// Admission of a JMAP WebSocket or EventSource (Task 5, wave C), and
+    /// the WebSocket's check again before it subscribes: a token that
+    /// carries a verifying credential is served only once a renewal of it
+    /// passed `za_renewal_check` against the current vault record, so a
+    /// login crossed by a credential change (or a cached login whose
+    /// publication left the vault) is refused before the stream exists. A
+    /// token already current is returned as it is; one that carries no
+    /// credential takes upstream's path unchanged.
+    pub async fn za_stream_admit(
+        &self,
+        token: AccessToken,
+        remote_ip: IpAddr,
+    ) -> trc::Result<AccessToken> {
+        if token.za_credential().is_none() || self.is_access_token_current(&token) {
+            Ok(token)
+        } else {
+            self.renew_access_token(&token, remote_ip).await
+        }
+    }
+
+    /// R48 (Task 5, wave C): whether an authenticated session's raw read is
+    /// traced redacted because its token is not current: upstream's
+    /// currentness test (the account inner it was built from is still
+    /// cached, no grant revocation is pending, it has not expired) and the
+    /// fork's fast-path gate. Any invalidation or eviction of the account,
+    /// a provisioning commit's included, makes it stale until the session
+    /// renews it or the renewal closes the session.
+    pub fn za_trace_stale(&self, token: &AccessToken) -> bool {
+        !self.is_access_token_current(token)
     }
 }
 
@@ -305,6 +348,20 @@ mod tests {
         assert_eq!(renewed.za_session.admitted_version, 0);
         assert_eq!(renewed.za_credential(), None);
         assert!(renewed.za_is_impersonated());
+    }
+
+    #[test]
+    fn a_credential_stream_ends_on_any_renewal_error() {
+        let store = trc::StoreEvent::UnexpectedError.into_err();
+        let auth = trc::AuthEvent::Failed.into_err();
+        let security = trc::SecurityEvent::Unauthorized.into_err();
+        let ordinary = AccessToken::new(inner(5, 3), IP).unwrap();
+        assert!(ordinary.za_stream_refused(&auth));
+        assert!(ordinary.za_stream_refused(&security));
+        assert!(!ordinary.za_stream_refused(&store), "upstream's path");
+        let keyed = ordinary.with_za_credential(PRIMARY);
+        assert!(keyed.za_stream_refused(&auth));
+        assert!(keyed.za_stream_refused(&store), "fail closed");
     }
 
     #[test]

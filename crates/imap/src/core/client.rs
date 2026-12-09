@@ -21,17 +21,18 @@ const UNAUTHENTICATED_LITERAL_BYE: &[u8] =
 
 impl<T: SessionStream> Session<T> {
     pub async fn ingest(&mut self, bytes: &[u8]) -> SessionResult {
+        self.za_note_read();
         trc::event!(
             Imap(trc::ImapEvent::RawInput),
             SpanId = self.session_id,
             Size = bytes.len(),
-            // Mail spec 10: a key account's session is masked throughout.
-            Contents =
-                if matches!(self.state, State::NotAuthenticated { .. }) || self.za_key_session() {
-                    trc::Value::redacted()
-                } else {
-                    trc::Value::from_maybe_string(bytes)
-                },
+            // Mail spec 10: a key account's session is masked throughout;
+            // R48: so is any read while the session's token is stale.
+            Contents = if self.za_trace_masked() {
+                trc::Value::redacted()
+            } else {
+                trc::Value::from_maybe_string(bytes)
+            },
         );
 
         let mut bytes = bytes.iter();

@@ -9,7 +9,7 @@
 //! one routed through a group's grant, still names the account among its
 //! shared accounts; the session's list leaves it out at every sync.
 
-use super::{MailboxChange, MailboxSync, SessionData};
+use super::{MailboxChange, MailboxSync, Session, SessionData, State};
 use common::{auth::AccessToken, network::SessionStream};
 use imap_proto::protocol::MailboxObjectId;
 use trc::AddContext;
@@ -59,5 +59,33 @@ impl<T: SessionStream> SessionData<T> {
             }
         }
         Ok(())
+    }
+}
+
+/// Upgrade design, "Credentials and open sessions", ruling R48 (Task 5,
+/// wave C): an authenticated read is traced only while the session's token
+/// is current. After any invalidation or eviction the whole read (each
+/// fragment, every pipelined command, a decompressed COMPRESS read) and
+/// the raw output and parser diagnostics written while it is processed are
+/// traced redacted, until a command renews the token or the renewal closes
+/// the session.
+impl<T: SessionStream> Session<T> {
+    /// Notes, once per read, whether the session's token is stale.
+    pub(crate) fn za_note_read(&mut self) {
+        self.za_stale_read = match &self.state {
+            State::Authenticated { data } | State::Selected { data, .. } => {
+                self.server.za_trace_stale(&data.access_token)
+            }
+            State::NotAuthenticated { .. } => false,
+        };
+    }
+
+    /// Whether the session's traces are redacted: before authentication
+    /// (issue #20), throughout a key account's session (mail spec 10), and
+    /// for a read that arrived while the token was stale (R48).
+    pub(crate) fn za_trace_masked(&self) -> bool {
+        matches!(self.state, State::NotAuthenticated { .. })
+            || self.za_key_session()
+            || self.za_stale_read
     }
 }

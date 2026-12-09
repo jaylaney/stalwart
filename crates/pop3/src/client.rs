@@ -14,14 +14,14 @@ use trc::SecurityEvent;
 
 impl<T: SessionStream> Session<T> {
     pub async fn ingest(&mut self, bytes: &[u8]) -> SessionResult {
+        // R48 (Task 5): also masked while the session's token is stale.
+        let za_masked = self.state.za_trace_masked(&self.server);
         trc::event!(
             Pop3(trc::Pop3Event::RawInput),
             SpanId = self.session_id,
             Size = bytes.len(),
             // Mail spec 10: a key account's session is masked throughout.
-            Contents = if matches!(self.state, State::NotAuthenticated { .. })
-                || self.state.za_key_session()
-            {
+            Contents = if za_masked {
                 trc::Value::redacted()
             } else {
                 trc::Value::from_maybe_string(bytes)
@@ -99,15 +99,11 @@ impl<T: SessionStream> Session<T> {
                     // `write_err` masks a BAD error's traces. Mail spec 10: so
                     // is one in a key account's session.
                     let err = trc::Pop3Event::Error.into_err().details(err);
-                    requests.push(Err(
-                        if matches!(self.state, State::NotAuthenticated { .. })
-                            || self.state.za_key_session()
-                        {
-                            err.ctx(trc::Key::Type, "BAD")
-                        } else {
-                            err
-                        },
-                    ));
+                    requests.push(Err(if za_masked {
+                        err.ctx(trc::Key::Type, "BAD")
+                    } else {
+                        err
+                    }));
                 }
             }
         }

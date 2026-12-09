@@ -422,14 +422,13 @@ impl ParseHttp for Server {
                         let access_token =
                             access_token.assert_allows_oauth_scopes(OAuthScopes::INTEROPERABLE)?;
 
-                        // A stream outlives the key residency bound (spec 5).
+                        // A stream outlives the key residency bound (spec 5);
+                        // admitted from its verifying credential (Task 5).
+                        let access_token = self
+                            .za_stream_admit(access_token.without_session_keys(), session.remote_ip)
+                            .await?;
                         return self
-                            .handle_event_source(
-                                req,
-                                access_token.without_session_keys(),
-                                epoch,
-                                session.remote_ip,
-                            )
+                            .handle_event_source(req, access_token, epoch, session.remote_ip)
                             .await;
                     }
                     ("ws", &Method::GET) => {
@@ -442,14 +441,13 @@ impl ParseHttp for Server {
                         let access_token =
                             access_token.assert_allows_oauth_scopes(OAuthScopes::INTEROPERABLE)?;
 
-                        // A WebSocket outlives the key residency bound (spec 5).
+                        // A WebSocket outlives the key residency bound (spec 5);
+                        // admitted from its verifying credential (Task 5).
+                        let access_token = self
+                            .za_stream_admit(access_token.without_session_keys(), session.remote_ip)
+                            .await?;
                         return self
-                            .upgrade_websocket_connection(
-                                req,
-                                access_token.without_session_keys(),
-                                epoch,
-                                session,
-                            )
+                            .upgrade_websocket_connection(req, access_token, epoch, session)
                             .await;
                     }
                     ("session", &Method::GET) => {

@@ -681,7 +681,10 @@ impl<T: AsyncWrite + AsyncRead + Unpin> Session<T> {
                             &mut self.state,
                             bytes.get(0..len).unwrap_or_default(),
                             self.data.za_key_rcpt,
-                        ) {
+                        )
+                        // R48 (Task 5): masked while the session's token is stale.
+                        || self.data.access_token.as_ref().is_some_and(|token| self.server.za_trace_stale(token))
+                    {
                         trc::Value::redacted()
                     } else {
                         trc::Value::from(CompactString::from(String::from_utf8_lossy(
