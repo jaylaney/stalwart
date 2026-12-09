@@ -68,6 +68,12 @@
 //!   password was verified against its vault record (and published wrap)
 //!   and before the shared account token is loaded or built, keyed by the
 //!   account (`common::auth::authentication`).
+//! - `STREAM_SUBSCRIBE_PAUSE`, `STREAM_DISPATCH_PAUSE`, `STREAM_FLUSH_PAUSE`
+//!   and `STREAM_EMIT_PAUSE` (upgrade design, Task 5 wave C), keyed by the
+//!   account: in `handle_websocket_stream` after the upgrade and before the
+//!   push subscription, before a request's renewal and before a push
+//!   flush's currency test; in the EventSource stream after a wake and
+//!   before its renewal (`jmap::websocket::stream`, `jmap::api::event_source`).
 //! - `TOKEN_VERSION_CHECK_PAUSE`: at the head of `za_refuse_unversioned_token`,
 //!   keyed by the account (PR #90 review C4633314515: an authentication
 //!   slowed after the decode). That function runs for an access token's
@@ -261,6 +267,10 @@ pub static TOKEN_REFRESH_WRITE_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(Non
 pub static TOKEN_FORGET_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 pub static TOKEN_VERSION_CHECK_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 pub static VERIFIED_READ_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+pub static STREAM_SUBSCRIBE_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+pub static STREAM_DISPATCH_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+pub static STREAM_FLUSH_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+pub static STREAM_EMIT_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 pub static CALENDAR_DELETE_FENCE_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 pub static CALENDAR_DELETE_BUILT_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 
@@ -437,6 +447,22 @@ pub fn set_token_version_check_pause(pause: Option<Arc<Pause>>) {
 
 pub fn set_verified_read_pause(pause: Option<Arc<Pause>>) {
     set_slot(&VERIFIED_READ_PAUSE, pause);
+}
+
+pub fn set_stream_subscribe_pause(pause: Option<Arc<Pause>>) {
+    set_slot(&STREAM_SUBSCRIBE_PAUSE, pause);
+}
+
+pub fn set_stream_dispatch_pause(pause: Option<Arc<Pause>>) {
+    set_slot(&STREAM_DISPATCH_PAUSE, pause);
+}
+
+pub fn set_stream_flush_pause(pause: Option<Arc<Pause>>) {
+    set_slot(&STREAM_FLUSH_PAUSE, pause);
+}
+
+pub fn set_stream_emit_pause(pause: Option<Arc<Pause>>) {
+    set_slot(&STREAM_EMIT_PAUSE, pause);
 }
 
 pub fn set_task_consumer_pause(pause: Option<Arc<Pause>>) {
@@ -718,6 +744,22 @@ pub async fn token_version_check_pause_point(account_id: u32) {
 
 pub async fn verified_read_pause_point(account_id: u32) {
     wait(take_for(&VERIFIED_READ_PAUSE, account_id)).await;
+}
+
+pub async fn stream_subscribe_pause_point(account_id: u32) {
+    wait(take_for(&STREAM_SUBSCRIBE_PAUSE, account_id)).await;
+}
+
+pub async fn stream_dispatch_pause_point(account_id: u32) {
+    wait(take_for(&STREAM_DISPATCH_PAUSE, account_id)).await;
+}
+
+pub async fn stream_flush_pause_point(account_id: u32) {
+    wait(take_for(&STREAM_FLUSH_PAUSE, account_id)).await;
+}
+
+pub async fn stream_emit_pause_point(account_id: u32) {
+    wait(take_for(&STREAM_EMIT_PAUSE, account_id)).await;
 }
 
 pub async fn task_consumer_pause_point() {

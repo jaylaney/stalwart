@@ -2907,6 +2907,12 @@ impl Conn {
         }
     }
 
+    /// The buffered TLS stream, for a client that changes the framing (an
+    /// IMAP session past COMPRESS).
+    pub fn into_inner(self) -> BufReader<TlsStream<TcpStream>> {
+        self.0
+    }
+
     /// Sends `data` and expects a line starting with `expected`.
     pub async fn exchange(&mut self, data: &str, expected: &str) {
         self.send(data).await;

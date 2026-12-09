@@ -71,6 +71,8 @@ impl WebSocketHandler for Server {
         let mut last_heartbeat = Instant::now() - heartbeat;
         let mut next_event = heartbeat;
 
+        #[cfg(feature = "test_mode")]
+        common::za::test_hooks::stream_subscribe_pause_point(access_token.account_id()).await;
         // Register with push manager
         let mut allowed_types = Bitmap::all();
         access_token.restrict_data_types(&mut allowed_types);
@@ -94,6 +96,8 @@ impl WebSocketHandler for Server {
                                         self.core.jmap.request_max_size,
                                     ) {
                                         Ok(WebSocketMessage::Request(mut request)) => {
+                                            #[cfg(feature = "test_mode")]
+                                            common::za::test_hooks::stream_dispatch_pause_point(access_token.account_id()).await;
                                             let server = self.inner.build_server();
                                             let renewal = match access_token
                                                 .grant_id()
@@ -328,6 +332,9 @@ impl WebSocketHandler for Server {
                 // Send any queued changes
                 let elapsed = last_changes_sent.elapsed();
                 if elapsed >= throttle {
+                    #[cfg(feature = "test_mode")]
+                    common::za::test_hooks::stream_flush_pause_point(access_token.account_id())
+                        .await;
                     if !self.is_access_token_current(&access_token) {
                         match self
                             .refresh_access_token(&access_token, session.remote_ip)

@@ -125,6 +125,8 @@ impl EventSourceHandler for Server {
 
                 loop {
                     let received = tokio::time::timeout(timeout, push_rx.recv(&mut notifications)).await;
+                    #[cfg(feature = "test_mode")]
+                    common::za::test_hooks::stream_emit_pause_point(access_token.account_id()).await;
 
                     let server = inner.build_server();
                     let renewal = match access_token
