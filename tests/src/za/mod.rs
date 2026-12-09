@@ -52,6 +52,7 @@ pub mod tokens;
 pub mod totp;
 pub mod tracing;
 pub mod uid_lease;
+mod upgrade_open_session_renewal;
 mod upgrade_passkey_masked;
 mod upgrade_working_hours;
 pub mod websocket;
@@ -233,6 +234,7 @@ pub async fn za_tests() {
     index_task::test_index_retry(&mut test).await;
     index_task::test_mid_pass_provisioning(&mut test).await;
     mail::login::test(&mut test).await;
+    upgrade_open_session_renewal::test(&mut test).await;
     mail::delivery::test(&mut test).await;
     mail::writes::test(&mut test).await;
     mail::fence::test(&mut test).await;

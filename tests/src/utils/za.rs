@@ -2894,6 +2894,19 @@ impl Conn {
         }
     }
 
+    /// The next line, or `None` once the server has closed the connection
+    /// (a clean end or a TLS stream cut without `close_notify`).
+    pub async fn line(&mut self) -> Option<String> {
+        let mut line = String::new();
+        match tokio::time::timeout(Duration::from_secs(10), self.0.read_line(&mut line))
+            .await
+            .expect("timed out waiting for a line or the connection's end")
+        {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(line),
+        }
+    }
+
     /// Sends `data` and expects a line starting with `expected`.
     pub async fn exchange(&mut self, data: &str, expected: &str) {
         self.send(data).await;
