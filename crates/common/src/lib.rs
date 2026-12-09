@@ -448,6 +448,26 @@ impl Caches {
         vault::keys::fingerprint(&self.za_fingerprint_key, token.as_bytes())
     }
 
+    /// Upgrade design (Task 5, wave B): the fingerprint keyed fills use.
+    pub fn za_http_fingerprint(&self, _scheme: &str, token: &str) -> [u8; 32] {
+        self.za_fingerprint(token)
+    }
+
+    /// The fill resident under the presented credential, if any.
+    pub fn za_resident_fill(&self, _scheme: &str, _token: &str) -> Option<vault::cache::ZaFill> {
+        None
+    }
+
+    /// The lookup key of the HTTP half paired with the resident fill.
+    pub fn za_keyed_lookup(&self, _scheme: &str, _token: &str) -> Option<String> {
+        None
+    }
+
+    /// The HTTP half paired with the presented credential's resident fill.
+    pub fn za_keyed_half(&self, _scheme: &str, token: &str) -> Option<HttpAuthCache> {
+        self.http_auth.get(token)
+    }
+
     /// Makes `keys` resident under `fp`. An entry evicted to stay within the
     /// bound leaves its cached authentication behind, but a key account's
     /// cached authentication is served only while its keys are resident

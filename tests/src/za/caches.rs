@@ -132,7 +132,8 @@ async fn default_role_edit_reverifies_key_sessions(
         "control: the CalDAV login is cached"
     );
     let authorization = basic(name, STRONG);
-    let fingerprint = caches.za_fingerprint(authorization.strip_prefix("Basic ").unwrap());
+    let fingerprint =
+        caches.za_http_fingerprint("Basic", authorization.strip_prefix("Basic ").unwrap());
     let previous_keys = caches.za_keys.get(&fingerprint, Instant::now()).unwrap();
 
     admin
@@ -235,7 +236,7 @@ fn fingerprint_key_is_drawn(test: &TestServer) {
     );
     let token = basic(NAME, STRONG);
     assert_ne!(
-        caches.za_fingerprint(&token),
+        caches.za_http_fingerprint("Basic", &token),
         vault::keys::fingerprint(&[0u8; 32], token.as_bytes()),
         "a fingerprint computable without the process's key"
     );
@@ -374,8 +375,9 @@ fn fp(i: usize) -> [u8; 32] {
 /// (interface sheet 2: a key account's entry is served only with resident
 /// keys of its current generation), idle removal and invalidation.
 ///
-/// 1.0 keys `http_auth` on a keyed hash of the token, so an entry cannot be
-/// dropped by fingerprint when its keys go; the hit rule refuses it instead.
+/// A key account's HTTP half sits under a lookup key derived from its
+/// resident fill (upgrade design, Task 5 wave B), so it cannot be dropped by
+/// fingerprint when its keys go; without them it is unreachable.
 /// A full verification is observed as new resident keys (a new `Arc`): the
 /// entry's expiry has a one-second resolution at 1.0.
 async fn live_caches(test: &TestServer) {
@@ -383,7 +385,7 @@ async fn live_caches(test: &TestServer) {
     let client = DummyWebDavClient::new(id, NAME, STRONG, NAME);
     let token = client.credentials.strip_prefix("Basic ").unwrap();
     let caches = &test.server.inner.cache;
-    let fp = caches.za_fingerprint(token);
+    let fp = caches.za_http_fingerprint("Basic", token);
     let generation = test.server.account(id).await.unwrap().za_generation();
     assert_ne!(generation, 0, "a key account");
     caches.za_keys.clear();
@@ -393,7 +395,7 @@ async fn live_caches(test: &TestServer) {
     // fingerprint.
     propfind(&client).await;
     assert_holds_no_credential(caches, &[token]);
-    let entry = caches.http_auth.get(token).unwrap();
+    let entry = caches.za_keyed_half("Basic", token).unwrap();
     assert_eq!(entry.account_id, id);
     let keys = caches.za_keys.get(&fp, Instant::now()).unwrap();
     assert_eq!(keys.account_id, id);
@@ -405,7 +407,7 @@ async fn live_caches(test: &TestServer) {
     assert_eq!(http_auth_entries(caches).len(), 1);
     assert_eq!(caches.za_keys.len(), 1, "a hit does not add entries");
     assert_eq!(
-        caches.http_auth.get(token).unwrap().expires,
+        caches.za_keyed_half("Basic", token).unwrap().expires,
         entry.expires,
         "a hit does not re-verify"
     );
@@ -422,9 +424,14 @@ async fn live_caches(test: &TestServer) {
     let live = KeyCacheConfig::from_env();
     assert_eq!(caches.za_sweep_keys(Instant::now() + live.idle), 1);
     assert!(caches.za_keys.is_empty());
+    assert_eq!(
+        http_auth_entries(caches).len(),
+        1,
+        "1.0 keeps the HTTP half until its own expiry"
+    );
     assert!(
-        caches.http_auth.get(token).is_some(),
-        "1.0 keeps the entry; the hit rule refuses it"
+        caches.za_keyed_half("Basic", token).is_none(),
+        "the HTTP half is reachable only from its resident fill"
     );
     let keys = reverified(caches, &client, token, &keys).await;
     assert_eq!(keys.generation, generation);
@@ -484,11 +491,12 @@ async fn reverified(
     previous: &Arc<SessionKeys>,
 ) -> Arc<SessionKeys> {
     propfind(client).await;
-    assert_eq!(http_auth_entries(caches).len(), 1);
-    assert!(caches.http_auth.get(token).is_some());
+    // An orphaned HTTP half of the evicted fill may remain, unreachable,
+    // until upstream's expiry or capacity bound drops it.
+    assert!(caches.za_keyed_half("Basic", token).is_some());
     let keys = caches
         .za_keys
-        .get(&caches.za_fingerprint(token), Instant::now())
+        .get(&caches.za_http_fingerprint("Basic", token), Instant::now())
         .expect("the request re-verified and made its keys resident");
     assert!(!Arc::ptr_eq(&keys, previous), "the request re-verified");
     keys
@@ -534,7 +542,7 @@ fn assert_holds_no_credential(caches: &Caches, tokens: &[&str]) {
     }
 
     for token in tokens {
-        let fp = caches.za_fingerprint(token);
+        let fp = caches.za_http_fingerprint("Basic", token);
         for secret in &secrets {
             assert!(
                 !contains(secret, &fp) && !contains(&fp, secret),

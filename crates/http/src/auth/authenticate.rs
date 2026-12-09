@@ -138,6 +138,8 @@ async fn za_cache_hit(
 
     // Generation fence (spec 5): the resident keys must still be present and
     // belong to the account's current authentication generation.
+    #[cfg(feature = "test_mode")]
+    za_test::hit_pause_point(account_id).await;
     let generation = account.za_generation();
     Ok(cache
         .za_keys
@@ -317,7 +319,11 @@ async fn authenticate_uncached(
                 };
                 if let Some(entry) = entry.filter(|entry| cache.http_auth.is_live(entry)) {
                     revocations.insert(&cache.http_auth, token, entry, epoch);
+                    #[cfg(feature = "test_mode")]
+                    za_test::fill_staged_pause_point(account_id).await;
                     za_insert_keys_fenced(server, token, &keys, epoch);
+                    #[cfg(feature = "test_mode")]
+                    za_test::fill_published_pause_point(account_id).await;
                 }
             } else if keys_from_bearer {
                 return Err(za_bearer_refusal(
@@ -399,6 +405,11 @@ fn za_insert_keys_fenced(
 /// `PUBLISH_PAUSE` sits in `app-password` between the Pending wrap and the
 /// registry credential (interleaving tests); `REGISTERED_PAUSE` sits in
 /// `app-password` after the registry write, before the publication.
+/// Upgrade design, Task 5 wave B: `FILL_STAGED_PAUSE` sits in a keyed fill
+/// between staging the HTTP half and publishing the resident keys;
+/// `FILL_PUBLISHED_PAUSE` after the publication, before its recheck; and
+/// `HIT_PAUSE` in a keyed hit between reading the resident entry and reading
+/// its HTTP half.
 #[cfg(feature = "test_mode")]
 pub mod za_test {
     use std::sync::{Arc, Mutex};
@@ -428,6 +439,12 @@ pub mod za_test {
 
     pub static REGISTERED_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 
+    pub static FILL_STAGED_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+
+    pub static FILL_PUBLISHED_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+
+    pub static HIT_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+
     pub fn set(pause: Option<Arc<Pause>>) {
         *PAUSE.lock().unwrap_or_else(|e| e.into_inner()) = pause;
     }
@@ -442,6 +459,20 @@ pub mod za_test {
 
     pub fn set_registered(pause: Option<Arc<Pause>>) {
         *REGISTERED_PAUSE.lock().unwrap_or_else(|e| e.into_inner()) = pause;
+    }
+
+    pub fn set_fill_staged(pause: Option<Arc<Pause>>) {
+        *FILL_STAGED_PAUSE.lock().unwrap_or_else(|e| e.into_inner()) = pause;
+    }
+
+    pub fn set_fill_published(pause: Option<Arc<Pause>>) {
+        *FILL_PUBLISHED_PAUSE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = pause;
+    }
+
+    pub fn set_hit(pause: Option<Arc<Pause>>) {
+        *HIT_PAUSE.lock().unwrap_or_else(|e| e.into_inner()) = pause;
     }
 
     fn take_for(slot: &Mutex<Option<Arc<Pause>>>, account_id: u32) -> Option<Arc<Pause>> {
@@ -475,6 +506,18 @@ pub mod za_test {
 
     pub(crate) async fn registered_pause_point(account_id: u32) {
         wait_at(&REGISTERED_PAUSE, account_id).await;
+    }
+
+    pub(crate) async fn fill_staged_pause_point(account_id: u32) {
+        wait_at(&FILL_STAGED_PAUSE, account_id).await;
+    }
+
+    pub(crate) async fn fill_published_pause_point(account_id: u32) {
+        wait_at(&FILL_PUBLISHED_PAUSE, account_id).await;
+    }
+
+    pub(crate) async fn hit_pause_point(account_id: u32) {
+        wait_at(&HIT_PAUSE, account_id).await;
     }
 
     #[cfg(test)]

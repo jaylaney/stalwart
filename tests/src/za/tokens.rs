@@ -311,7 +311,7 @@ async fn keyed_bearer_reads_sealed_data(test: &TestServer, owner: &Account) {
     assert_eq!(za_bearer_session(&keyed).await.0, 200);
     let cache = &test.server.inner.cache;
     assert!(cache.za_keys.contains_account(id));
-    assert!(cache.http_auth.get(&keyed).is_some());
+    assert!(cache.za_keyed_half("Bearer", &keyed).is_some());
 
     let basic = DummyWebDavClient::new(id, OWNER, STRONG, OWNER);
     assert_eq!(
@@ -331,7 +331,13 @@ async fn tampered_or_foreign_secret_is_401(test: &TestServer, owner: &Account) {
     let id = owner.id().document_id();
     let (grant, keyed, issued) = keyed_grant(test, id).await;
     assert_eq!(za_bearer_session(&keyed).await.0, 200);
-    assert!(test.server.inner.cache.http_auth.get(&keyed).is_some());
+    assert!(
+        test.server
+            .inner
+            .cache
+            .za_keyed_half("Bearer", &keyed)
+            .is_some()
+    );
 
     let upstream = za_split_token(&keyed).0;
     let (other_grant, other_issued, _, _) = issued_for(test, OWNER, id).await;
@@ -575,13 +581,16 @@ async fn keyed_entry_bounded_by_token_expiry(test: &TestServer, id: u32) {
     );
     let cache = &test.server.inner.cache;
     assert!(
-        cache.http_auth.get(&keyed).is_none(),
+        cache.za_keyed_half("Bearer", &keyed).is_none(),
         "an expired token's entry was published"
     );
     assert!(
         cache
             .za_keys
-            .get(&cache.za_fingerprint(&keyed), std::time::Instant::now())
+            .get(
+                &cache.za_http_fingerprint("Bearer", &keyed),
+                std::time::Instant::now()
+            )
             .is_none(),
         "an expired token's keys were made resident"
     );
@@ -629,7 +638,7 @@ async fn keyed_entry_ends_before_signed_expiry(test: &TestServer, id: u32) {
     );
     let cache = &test.server.inner.cache;
     assert!(
-        cache.http_auth.get(&keyed).is_some(),
+        cache.za_keyed_half("Bearer", &keyed).is_some(),
         "no entry was published before the signed expiry, so the lowering was not tested"
     );
     tokio::time::sleep_until(sealed + Duration::from_millis(16_200)).await;
@@ -639,13 +648,16 @@ async fn keyed_entry_ends_before_signed_expiry(test: &TestServer, id: u32) {
         "a cache entry outlived its token's signed expiry"
     );
     assert!(
-        cache.http_auth.get(&keyed).is_none(),
+        cache.za_keyed_half("Bearer", &keyed).is_none(),
         "an expired token's entry stayed cached"
     );
     assert!(
         cache
             .za_keys
-            .get(&cache.za_fingerprint(&keyed), std::time::Instant::now())
+            .get(
+                &cache.za_http_fingerprint("Bearer", &keyed),
+                std::time::Instant::now()
+            )
             .is_none(),
         "an expired token's keys stayed resident"
     );
@@ -695,13 +707,16 @@ async fn expired_second_decode_publishes_nothing(test: &TestServer, id: u32) {
     za_test::set(None);
     let cache = &test.server.inner.cache;
     assert!(
-        cache.http_auth.get(&keyed).is_none(),
+        cache.za_keyed_half("Bearer", &keyed).is_none(),
         "an entry was published after the signed expiry"
     );
     assert!(
         cache
             .za_keys
-            .get(&cache.za_fingerprint(&keyed), std::time::Instant::now())
+            .get(
+                &cache.za_http_fingerprint("Bearer", &keyed),
+                std::time::Instant::now()
+            )
             .is_none(),
         "keys were made resident after the signed expiry"
     );
@@ -1417,7 +1432,7 @@ async fn deleted_grant_evicted_before_cleanup(test: &TestServer, app: &Arc<ZaOAu
     let id = test.account(OWNER).id().document_id();
     let cache = &test.server.inner.cache;
     assert_eq!(za_bearer_session(&tokens.access).await.0, 200);
-    assert!(cache.http_auth.get(&tokens.access).is_some());
+    assert!(cache.za_keyed_half("Bearer", &tokens.access).is_some());
     assert!(cache.za_keys.contains_account(id));
 
     let parked = HookParked::start(id, test_hooks::set_token_forget_pause, {
@@ -1446,7 +1461,7 @@ async fn deleted_grant_evicted_before_cleanup(test: &TestServer, app: &Arc<ZaOAu
         "a deleted grant's token was served while its cleanup was parked"
     );
     assert!(
-        cache.http_auth.get(&tokens.access).is_none(),
+        cache.za_keyed_half("Bearer", &tokens.access).is_none(),
         "a deleted grant's session stayed cached while its cleanup was parked"
     );
     assert!(

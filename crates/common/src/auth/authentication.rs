@@ -374,6 +374,11 @@ impl Server {
                     )
                 };
 
+                #[cfg(feature = "test_mode")]
+                if session_keys.is_some() {
+                    crate::za::test_hooks::verified_read_pause_point(account_id).await;
+                }
+
                 match result {
                     SecretVerificationResult::Valid => {
                         is_alias_login = account.name != auth_as_local;
@@ -781,6 +786,10 @@ impl Server {
                 } else {
                     None
                 };
+                #[cfg(feature = "test_mode")]
+                if session_keys.is_some() {
+                    crate::za::test_hooks::verified_read_pause_point(account_id).await;
+                }
                 let token = self
                     .access_token_from_account(account_id, structs::Account::User(account))
                     .await?;

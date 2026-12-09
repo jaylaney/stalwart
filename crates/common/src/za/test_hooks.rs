@@ -63,6 +63,11 @@
 //!   check and seal, immediately before storing the hand-off (release 6, D6).
 //! - `TOKEN_EXCHANGE_PAUSE`: in `za_token_issue` after the binding check
 //!   and before the batch, keyed by the account.
+//! - `VERIFIED_READ_PAUSE` (upgrade design, Task 5 wave B): in
+//!   `authenticate_basic`, after a key account's primary password or app
+//!   password was verified against its vault record (and published wrap)
+//!   and before the shared account token is loaded or built, keyed by the
+//!   account (`common::auth::authentication`).
 //! - `TOKEN_VERSION_CHECK_PAUSE`: at the head of `za_refuse_unversioned_token`,
 //!   keyed by the account (PR #90 review C4633314515: an authentication
 //!   slowed after the decode). That function runs for an access token's
@@ -255,6 +260,7 @@ pub static TOKEN_REFRESH_READ_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None
 pub static TOKEN_REFRESH_WRITE_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 pub static TOKEN_FORGET_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 pub static TOKEN_VERSION_CHECK_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+pub static VERIFIED_READ_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 pub static CALENDAR_DELETE_FENCE_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 pub static CALENDAR_DELETE_BUILT_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 
@@ -427,6 +433,10 @@ pub fn set_token_forget_pause(pause: Option<Arc<Pause>>) {
 
 pub fn set_token_version_check_pause(pause: Option<Arc<Pause>>) {
     set_slot(&TOKEN_VERSION_CHECK_PAUSE, pause);
+}
+
+pub fn set_verified_read_pause(pause: Option<Arc<Pause>>) {
+    set_slot(&VERIFIED_READ_PAUSE, pause);
 }
 
 pub fn set_task_consumer_pause(pause: Option<Arc<Pause>>) {
@@ -704,6 +714,10 @@ pub async fn token_forget_pause_point(account_id: u32) {
 
 pub async fn token_version_check_pause_point(account_id: u32) {
     wait(take_for(&TOKEN_VERSION_CHECK_PAUSE, account_id)).await;
+}
+
+pub async fn verified_read_pause_point(account_id: u32) {
+    wait(take_for(&VERIFIED_READ_PAUSE, account_id)).await;
 }
 
 pub async fn task_consumer_pause_point() {

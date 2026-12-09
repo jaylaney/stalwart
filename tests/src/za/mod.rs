@@ -52,6 +52,7 @@ pub mod tokens;
 pub mod totp;
 pub mod tracing;
 pub mod uid_lease;
+mod upgrade_http_auth_cache;
 mod upgrade_open_session_renewal;
 mod upgrade_passkey_masked;
 mod upgrade_working_hours;
@@ -156,6 +157,7 @@ pub async fn za_tests() {
     #[cfg(feature = "sqlite")]
     external_directory::test(&mut test).await;
     cors::test(&mut test).await;
+    upgrade_http_auth_cache::test(&mut test).await;
     caches::test(&mut test).await;
     dav_gate::test(&mut test).await;
     dav_seal::test(&mut test).await;

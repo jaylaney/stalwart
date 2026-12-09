@@ -4,10 +4,13 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
-use crate::session::SessionKeys;
+use crate::session::{SessionKeys, VerifiedCredential};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -53,8 +56,44 @@ impl KeyCacheConfig {
     }
 }
 
+/// One keyed HTTP publication into the two bounded caches (upgrade design,
+/// "Credentials and open sessions"): its process-local fill ID, the account
+/// and grant revocation epochs sampled before its verification, and the
+/// credential that verified the login. Nonsecret: identifiers, counters and
+/// `VerifiedCredential`. The HTTP half (upstream's entry) is staged under a
+/// lookup key derived from the token's fingerprint, the fill ID and the
+/// epochs, so only this entry finds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZaFill {
+    pub id: u64,
+    pub account_epoch: u64,
+    pub grant_epoch: u64,
+    pub credential: VerifiedCredential,
+}
+
+/// A resident entry as a lookup sees it.
+#[derive(Clone)]
+pub struct Resident {
+    pub keys: Arc<SessionKeys>,
+    /// `None` for keys inserted outside a keyed fill (`insert`), which no
+    /// HTTP half pairs with.
+    pub fill: Option<ZaFill>,
+}
+
+/// The outcome of `KeyCache::publish`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Publication {
+    /// The entry is resident under the fingerprint.
+    Published,
+    /// A fill with a later ID is already resident; nothing changed.
+    Superseded,
+    /// The admission check, run under the lock, refused; nothing changed.
+    Refused,
+}
+
 struct Entry {
     keys: Arc<SessionKeys>,
+    fill: Option<ZaFill>,
     inserted: Instant,
     last_used: Instant,
 }
@@ -71,6 +110,7 @@ impl Entry {
 pub struct KeyCache {
     config: KeyCacheConfig,
     inner: Mutex<HashMap<[u8; 32], Entry>>,
+    fill_ids: AtomicU64,
 }
 
 impl KeyCache {
@@ -78,7 +118,96 @@ impl KeyCache {
         KeyCache {
             config,
             inner: Mutex::new(HashMap::new()),
+            fill_ids: AtomicU64::new(0),
         }
+    }
+
+    /// A process-local fill ID, strictly greater than every earlier one
+    /// (never 0): a fill reserved later wins over an earlier one.
+    pub fn reserve_fill_id(&self) -> u64 {
+        self.fill_ids.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// As `get`, with the entry's fill.
+    pub fn resident(&self, fp: &[u8; 32], now: Instant) -> Option<Resident> {
+        let mut map = self.inner.lock().unwrap();
+        let expired = map.get(fp).is_some_and(|e| e.is_expired(now, &self.config));
+        if expired {
+            map.remove(fp);
+            return None;
+        }
+        let entry = map.get_mut(fp)?;
+        entry.last_used = now;
+        Some(Resident {
+            keys: entry.keys.clone(),
+            fill: entry.fill,
+        })
+    }
+
+    /// Makes `keys` resident under `fp` for `fill`, holding the lock across
+    /// `admit` and the insert: nothing is published unless `admit` returns
+    /// true under the lock, and an entry of a later fill is never replaced.
+    /// An invalidation that removes the account's keys after changing what
+    /// `admit` reads therefore removes this entry too, or `admit` refuses.
+    pub fn publish(
+        &self,
+        fp: [u8; 32],
+        keys: Arc<SessionKeys>,
+        fill: ZaFill,
+        now: Instant,
+        admit: impl FnOnce() -> bool,
+    ) -> Publication {
+        let mut map = self.inner.lock().unwrap();
+        if map.get(&fp).is_some_and(|e| {
+            !e.is_expired(now, &self.config) && e.fill.is_some_and(|f| f.id > fill.id)
+        }) {
+            return Publication::Superseded;
+        }
+        if !admit() {
+            return Publication::Refused;
+        }
+        if !map.contains_key(&fp)
+            && map.len() >= self.config.max_entries
+            && let Some(victim) = map.iter().min_by_key(|(_, e)| e.last_used).map(|(k, _)| *k)
+        {
+            // Least recently used eviction (spec 5).
+            map.remove(&victim);
+        }
+        map.insert(
+            fp,
+            Entry {
+                keys,
+                fill: Some(fill),
+                inserted: now,
+                last_used: now,
+            },
+        );
+        Publication::Published
+    }
+
+    /// Removes the entry under `fp` only while it is `fill_id`'s: a failed
+    /// fill withdraws its own half, never a later fill's.
+    pub fn withdraw(&self, fp: &[u8; 32], fill_id: u64) -> bool {
+        let mut map = self.inner.lock().unwrap();
+        if map
+            .get(fp)
+            .is_some_and(|e| e.fill.is_some_and(|f| f.id == fill_id))
+        {
+            map.remove(fp);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether `fill_id`'s entry is still resident under `fp` (expired or
+    /// not; a lookup refuses an expired one). Does not refresh it.
+    pub fn holds_fill(&self, fp: &[u8; 32], fill_id: u64) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .get(fp)
+            .is_some_and(|e| e.fill.is_some_and(|f| f.id == fill_id))
     }
 
     /// Deadline-driven expiry: an expired entry is refused and removed here.
@@ -114,6 +243,7 @@ impl KeyCache {
             fp,
             Entry {
                 keys,
+                fill: None,
                 inserted: now,
                 last_used: now,
             },
@@ -295,6 +425,63 @@ mod tests {
             1,
             "the cache held exactly one reference"
         );
+    }
+
+    fn fill(id: u64) -> ZaFill {
+        ZaFill {
+            id,
+            account_epoch: 0,
+            grant_epoch: 0,
+            credential: VerifiedCredential::Primary { binding: 1 },
+        }
+    }
+
+    /// A later fill wins, a failed fill withdraws only its own entry, and a
+    /// refused admission publishes nothing.
+    #[test]
+    fn a_later_fill_wins_and_withdrawal_is_by_id() {
+        let cache = KeyCache::new(cfg());
+        let t0 = Instant::now();
+        let (a, b) = (cache.reserve_fill_id(), cache.reserve_fill_id());
+        assert!(b > a && a > 0, "fill IDs increase and are never 0");
+        assert_eq!(
+            cache.publish([1; 32], keys(1, 1), fill(b), t0, || true),
+            Publication::Published
+        );
+        assert_eq!(
+            cache.publish([1; 32], keys(1, 1), fill(a), t0, || panic!("admitted")),
+            Publication::Superseded,
+            "an earlier fill never replaces a later one"
+        );
+        assert_eq!(cache.resident(&[1; 32], t0).unwrap().fill.unwrap().id, b);
+        assert!(!cache.withdraw(&[1; 32], a), "withdrawal is by fill ID");
+        assert!(cache.holds_fill(&[1; 32], b));
+        assert!(cache.withdraw(&[1; 32], b));
+        assert!(cache.resident(&[1; 32], t0).is_none());
+
+        assert_eq!(
+            cache.publish([2; 32], keys(2, 1), fill(a), t0, || false),
+            Publication::Refused
+        );
+        assert!(cache.resident(&[2; 32], t0).is_none());
+
+        // Keys inserted outside a fill have none, and a fill replaces them.
+        assert_eq!(cache.insert([3; 32], keys(3, 1), t0), None);
+        assert!(cache.resident(&[3; 32], t0).unwrap().fill.is_none());
+        assert_eq!(
+            cache.publish([3; 32], keys(3, 1), fill(a), t0, || true),
+            Publication::Published
+        );
+        assert_eq!(cache.resident(&[3; 32], t0).unwrap().fill, Some(fill(a)));
+
+        // Publication keeps the bound (three entries here).
+        for fp in [4, 5, 6] {
+            assert_eq!(
+                cache.publish([fp; 32], keys(u32::from(fp), 1), fill(b), t0, || true),
+                Publication::Published
+            );
+        }
+        assert_eq!(cache.len(), 3);
     }
 
     #[test]
