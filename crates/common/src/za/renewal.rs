@@ -82,6 +82,17 @@ impl ZaSession {
             Some(_) => self.checked,
         }
     }
+
+    /// Whether this login's own provenance lets R48 trace its reads: a
+    /// login just verified counts as fresh (a renewal check is not needed
+    /// for tracing, only for upstream's fast path); a bearer only before
+    /// its signed expiry.
+    fn trace_fresh(&self) -> bool {
+        match self.credential {
+            Some(VerifiedCredential::Bearer { signed_expiry, .. }) => now() < signed_expiry,
+            _ => true,
+        }
+    }
 }
 
 impl AccessToken {
@@ -237,12 +248,22 @@ impl Server {
     /// R48 (Task 5, wave C): whether an authenticated session's raw read is
     /// traced redacted because its token is not current: upstream's
     /// currentness test (the account inner it was built from is still
-    /// cached, no grant revocation is pending, it has not expired) and the
-    /// fork's fast-path gate. Any invalidation or eviction of the account,
-    /// a provisioning commit's included, makes it stale until the session
-    /// renews it or the renewal closes the session.
+    /// cached, no grant revocation is pending, it has not expired) and, for
+    /// a bearer, its signed expiry. Unlike `is_access_token_current` it does
+    /// not require a renewal check: a freshly verified login is fresh. Any
+    /// invalidation or eviction of the account, a provisioning commit's
+    /// included, makes it stale until the session renews it or the renewal
+    /// closes the session.
     pub fn za_trace_stale(&self, token: &AccessToken) -> bool {
-        !self.is_access_token_current(token)
+        token.is_grant_revocation_pending(&self.inner.cache.grant_revocations)
+            || token.has_expired()
+            || !token.za_session.trace_fresh()
+            || !self
+                .inner
+                .cache
+                .access_tokens
+                .get(&token.account_id())
+                .is_some_and(|inner| token.is_built_from(&inner))
     }
 }
 
@@ -291,6 +312,10 @@ mod tests {
                 Secret::from_bytes([1; 32]),
             )));
         assert!(!login.za_fast_path_allowed(), "a fresh login renews once");
+        assert!(
+            login.za_session.trace_fresh(),
+            "a fresh login is traced (R48) before its first renewal"
+        );
 
         // Stripping the keys (`authenticate`) keeps the provenance.
         let keyless = login.clone().without_session_keys();
@@ -382,5 +407,7 @@ mod tests {
         });
         assert!(live.za_fast_path_allowed());
         assert!(!expired.za_fast_path_allowed());
+        assert!(live.za_session.trace_fresh());
+        assert!(!expired.za_session.trace_fresh(), "R48 masks past it");
     }
 }
