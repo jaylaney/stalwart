@@ -74,7 +74,7 @@ pub trait WorkingHoursHandler: Sync + Send {
         account_id: u32,
         settings: CalendarSettings,
         current: StoredCalendarSettings,
-    ) -> impl Future<Output = trc::Result<RegistryWriteResult>> + Send;
+    ) -> impl Future<Output = trc::Result<za::ZaWorkingHoursWrite>> + Send;
 
     fn account_time_zone(
         &self,
@@ -143,7 +143,7 @@ impl WorkingHoursHandler for Server {
         account_id: u32,
         settings: CalendarSettings,
         current: StoredCalendarSettings,
-    ) -> trc::Result<RegistryWriteResult> {
+    ) -> trc::Result<za::ZaWorkingHoursWrite> {
         let id = Id::from(account_id);
         let object = Object::new(settings.into());
         if let Some(revision) = current.revision {
@@ -246,7 +246,12 @@ impl WorkingHoursHandler for Server {
         {
             return Ok(WorkingHoursUpdate::NotSupported);
         }
-        if za::za_working_hours_refused(self, account_id).await? {
+        // Zero-access: a protected owner's hours are deferred, a no-op
+        // included (the classification's cost: `za_working_hours_refused`).
+        if za::za_working_hours_refused(self, account_id)
+            .await
+            .caused_by(trc::location!())?
+        {
             return Ok(WorkingHoursUpdate::NotSupported);
         }
         let current = self.calendar_settings(account_id).await?;
@@ -277,8 +282,8 @@ impl WorkingHoursHandler for Server {
             .write_calendar_settings(account_id, settings, current)
             .await?
         {
-            RegistryWriteResult::Success(_) => Ok(WorkingHoursUpdate::Updated),
-            RegistryWriteResult::NotSupported => Ok(WorkingHoursUpdate::NotSupported),
+            Ok(RegistryWriteResult::Success(_)) => Ok(WorkingHoursUpdate::Updated),
+            Err(za::ZaWorkingHoursRefused) => Ok(WorkingHoursUpdate::NotSupported),
             _ => Ok(WorkingHoursUpdate::Rejected),
         }
     }

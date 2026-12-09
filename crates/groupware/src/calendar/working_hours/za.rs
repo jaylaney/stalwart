@@ -10,9 +10,10 @@
 //! saved hours are withheld from every read.
 
 use common::{Server, auth::AccountCache};
+use jmap_proto::error::set::SetError;
 use registry::{
     schema::{
-        prelude::{Object, ObjectInner, ObjectType},
+        prelude::{Object, ObjectInner, ObjectType, Property},
         structs::WorkingHours,
     },
     types::id::ObjectId,
@@ -26,8 +27,32 @@ use types::{collection::Collection, field::PrincipalField, id::Id};
 pub const ZA_WORKING_HOURS_REFUSED: &str =
     "Working hours are unavailable for zero-access accounts.";
 
+/// The policy outcome of the shared working-hours commit: the fenced write
+/// lost its vault-absence assertion and the owner reads protected (setup
+/// won). It travels beside upstream's `RegistryWriteResult`, never inside
+/// it, so every upstream result keeps upstream's meaning on both writers
+/// (the shape of Task 2's `save_registry_object`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZaWorkingHoursRefused;
+
+/// What `WorkingHoursHandler::write_calendar_settings` answers: upstream's
+/// registry result, or the policy refusal.
+pub type ZaWorkingHoursWrite = Result<RegistryWriteResult, ZaWorkingHoursRefused>;
+
+/// The JMAP form of the refusal: `forbidden` with `ZA_WORKING_HOURS_REFUSED`.
+pub fn za_working_hours_forbidden() -> SetError<Property> {
+    SetError::forbidden().with_description(ZA_WORKING_HOURS_REFUSED)
+}
+
 /// Whether `account_id`'s working hours are deferred: an enrolled or pending
 /// key account, read fresh (`za_is_protected_account`).
+///
+/// Invariant 9 cost, for every account: both writers call this on every
+/// write and every no-op that reaches it (`x:CalendarSettings/set` after its
+/// patch and schedule validation, the DAV `calendar-availability` PROPPATCH
+/// after the handler's validation). It is a fresh read of the owner's vault
+/// key and, when no vault record exists (every ordinary account), an
+/// uncached Account registry read.
 pub async fn za_working_hours_refused(server: &Server, account_id: u32) -> trc::Result<bool> {
     server.za_is_protected_account(account_id).await
 }
@@ -42,20 +67,33 @@ pub fn za_working_hours_withheld(account: &AccountCache) -> bool {
 /// The working-hours registry commit of `account_id`, shared by the DAV
 /// `calendar-availability` PROPPATCH and `x:CalendarSettings/set`. The batch
 /// asserts the owner's vault record is absent, so a write that classified the
-/// owner as ordinary loses to setup-token issuance. On a lost assertion the
-/// protected state is read again: a protected owner answers `NotSupported`
-/// (which a stored `CalendarSettings` write never otherwise produces, and
-/// both writers map to the policy refusal); otherwise the error is upstream's
-/// own revision conflict and propagates unchanged.
+/// owner as ordinary loses to setup-token issuance.
 ///
-/// Invariant 9 exception: this applies to every account, ordinary ones
-/// included, at the cost of one assertion read per commit chunk of the
-/// working-hours writer.
+/// On a lost assertion the protected state is read again, and the write ends
+/// one of three ways:
+/// - the owner now reads protected (a vault record, pending or enrolled, or
+///   the marker): `Err(ZaWorkingHoursRefused)`, which JMAP answers
+///   `forbidden` and DAV 403, with nothing stored;
+/// - the owner reads ordinary: the assertion error propagates unchanged. It
+///   is either upstream's own revision conflict (a stale revision on update,
+///   or a concurrent first insert), or a vault assertion lost to a pending
+///   record that was withdrawn before the re-read (issuance aborted on
+///   another blocker, `za_abort_written_issuance`). Both take upstream's
+///   revision-conflict surface: DAV replays the whole request within its
+///   retry limit, and JMAP fails the method with a server error;
+/// - the re-read itself fails: its store error replaces the assertion error,
+///   so DAV does not replay and JMAP fails the method.
+///
+/// Invariant 9 exception, for every account, ordinary ones included: one
+/// vault-absence assertion read per commit chunk of the working-hours
+/// registry write (it is one chunk), plus the classification above on a lost
+/// assertion. Each write and no-op also pays `za_working_hours_refused`
+/// before it gets here.
 pub(super) async fn za_commit_working_hours(
     server: &Server,
     account_id: u32,
     write: RegistryWrite<'_>,
-) -> trc::Result<RegistryWriteResult> {
+) -> trc::Result<ZaWorkingHoursWrite> {
     let vault_absence = (
         account_id,
         Collection::Principal,
@@ -66,11 +104,15 @@ pub(super) async fn za_commit_working_hours(
     common::za::test_hooks::working_hours_commit_pause_point(account_id).await;
     match server.registry().write_fenced(write, &vault_absence).await {
         Err(err)
-            if err.is_assertion_failure() && server.za_is_protected_account(account_id).await? =>
+            if err.is_assertion_failure()
+                && server
+                    .za_is_protected_account(account_id)
+                    .await
+                    .caused_by(trc::location!())? =>
         {
-            Ok(RegistryWriteResult::NotSupported)
+            Ok(Err(ZaWorkingHoursRefused))
         }
-        result => result,
+        result => result.map(Ok),
     }
 }
 

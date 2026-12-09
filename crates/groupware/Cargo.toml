@@ -17,6 +17,7 @@ subtle = "2.6"
 zeroize = "1.9"
 calcard = { path = "../calcard", features = ["rkyv"] }
 jmap-tools = { path = "../jmap-tools" }
+jmap_proto = { path = "../jmap-proto" }
 hashify = "0.3"
 text-extract = { path = "../text-extract" }
 tokio = { version = "1.54", features = ["net", "macros", "sync", "time"] }
