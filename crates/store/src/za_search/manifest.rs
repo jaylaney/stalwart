@@ -230,6 +230,21 @@ impl ManifestValue {
         }
     }
 
+    /// The released fork's version 1 wire of this value (fork 0.4.0-beta.1):
+    /// the same layout under version byte 1, an index tag computed over it.
+    /// Upgrade fixtures only.
+    #[cfg(any(test, feature = "test_mode"))]
+    pub fn encode_v1(&self, key: &ZaSearchKey) -> Vec<u8> {
+        let mut bytes = self.encode(key);
+        bytes[0] = SEARCH_FORMAT_V1;
+        if let Self::Index(_) = self {
+            let body = bytes.len() - TAG_LEN;
+            let tag = blake3::keyed_hash(key.as_bytes(), &bytes[..body]);
+            bytes[body..].copy_from_slice(tag.as_bytes());
+        }
+        bytes
+    }
+
     pub fn encode_destroying(inventory: &Inventory) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(
             HEADER_LEN + inventory_len(inventory.thread_blobs.len(), inventory.content.is_some()),
