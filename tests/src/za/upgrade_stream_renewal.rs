@@ -135,7 +135,7 @@ fn credential_id(app_password: &str) -> u32 {
 /// next login verifies its credential (a cache miss).
 fn forget(test: &TestServer, account_id: u32) {
     let cache = &test.server.inner.cache;
-    cache.za_keys.remove_account(account_id);
+    cache.za_remove_account_keys(account_id);
     cache
         .http_auth
         .retain(|entry| entry.account_id != account_id);
@@ -937,7 +937,7 @@ async fn stream_vault_errors(test: &mut TestServer) {
 async fn assert_keys_dropped(test: &TestServer, account_id: u32, what: &str) {
     for _ in 0..100 {
         let caches = &test.server.inner.cache;
-        caches.za_keys.remove_account(account_id);
+        caches.za_remove_account_keys(account_id);
         caches.grant_revocations.clear(&caches.http_auth);
         if live_keys(account_id) == 0 {
             return;

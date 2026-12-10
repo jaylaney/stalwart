@@ -297,28 +297,32 @@ fn residency_rules() {
     // a lookup once past the timeout, and removed by the next sweep.
     assert_eq!(cache.insert(fp(1), keys.clone(), t0), None);
     assert_eq!(cache.insert(fp(2), keys.clone(), t0), None);
-    assert_eq!(
-        cache.sweep(t0 + config.idle - second),
-        Vec::<[u8; 32]>::new(),
-        "nothing idle yet"
-    );
+    let _ = cache.sweep(t0 + config.idle - second);
+    assert_eq!(cache.len(), 2, "nothing idle yet");
     assert!(
         cache.get(&fp(1), t0 + config.idle).is_none(),
         "an idle entry is refused at lookup"
     );
     assert_eq!(cache.len(), 1, "a refused entry is removed");
-    assert_eq!(
-        cache.sweep(t0 + config.idle),
-        vec![fp(2)],
-        "the sweep removes the idle entry never looked up, and names it"
+    // Keys inserted outside a fill have no HTTP half: the sweep returns
+    // only fills (task 5 fix wave 2, F4).
+    assert!(
+        cache.sweep(t0 + config.idle).is_empty(),
+        "no fill was swept"
     );
-    assert!(cache.is_empty());
+    assert!(
+        cache.is_empty(),
+        "the sweep removes the idle entry never looked up"
+    );
 
     // Sliding idle timeout, hard cap from insertion: an entry used just
     // within every idle period outlives the idle timeout but not the cap,
     // both at lookup and at sweep.
     let refused: fn(&KeyCache, Instant) -> bool = |cache, now| cache.get(&fp(3), now).is_none();
-    let swept: fn(&KeyCache, Instant) -> bool = |cache, now| cache.sweep(now) == vec![fp(3)];
+    let swept: fn(&KeyCache, Instant) -> bool = |cache, now| {
+        let _ = cache.sweep(now);
+        cache.is_empty()
+    };
     for at_cap in [refused, swept] {
         assert_eq!(cache.insert(fp(3), keys.clone(), t0), None);
         let step = config.idle - second;
@@ -417,17 +421,17 @@ async fn live_caches(test: &TestServer) {
     );
 
     // Idle keys: a sweep once the server's idle timeout has passed removes
-    // them. The authentication entry stays (1.0 cannot remove it by
-    // fingerprint), but the hit rule refuses it without its keys: the next
-    // request re-verifies and is served with fresh keys (spec 5: a
-    // fingerprint authenticates no longer than its keys).
+    // them and withdraws the swept fill's HTTP half (task 5 fix wave 2,
+    // F4), which no resident fill reaches any more: the next request
+    // re-verifies and is served with fresh keys (spec 5: a fingerprint
+    // authenticates no longer than its keys).
     let live = KeyCacheConfig::from_env();
     assert_eq!(caches.za_sweep_keys(Instant::now() + live.idle), 1);
     assert!(caches.za_keys.is_empty());
     assert_eq!(
         http_auth_entries(caches).len(),
-        1,
-        "1.0 keeps the HTTP half until its own expiry"
+        0,
+        "the swept fill's HTTP half is withdrawn"
     );
     assert!(
         caches.za_keyed_half("Basic", token).is_none(),

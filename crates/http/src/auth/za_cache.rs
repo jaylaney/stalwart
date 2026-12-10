@@ -31,7 +31,11 @@
 //! The epochs (task 5 fix wave, review R2) are the account's own: the key
 //! cache's per-account epoch (`KeyCache::bump_account_epoch`, advanced by
 //! every invalidation arm that advances `Caches::account_epoch`, per account
-//! or for all), so another account's invalidation crosses no fill or hit.
+//! or for all). Epochs are sharded by `account_id % 1024`
+//! (`ACCOUNT_EPOCH_SHARDS`), so another account's invalidation crosses a fill
+//! or hit only when the two accounts share a shard, which costs that fill or
+//! hit a full login and nothing else; an invalidation of every account
+//! crosses them all.
 //! Only a Bearer fill, whose half holds a grant scope, is also fenced by
 //! upstream's grant revocation epoch, staged through upstream's grant-fenced
 //! insert; a Basic half has no grant and is staged plainly. A fill that
@@ -68,8 +72,10 @@ impl ZaEpochs {
         }
     }
 
-    /// Whether no invalidation of `account_id` began since the sample and,
-    /// for a Bearer credential, upstream's grant epoch has not moved.
+    /// Whether no invalidation of `account_id`'s epoch shard, nor of every
+    /// account, began since the sample (an invalidation of an account that
+    /// shares the shard counts too: a full login, task 5 fix wave 2, F5)
+    /// and, for a Bearer credential, upstream's grant epoch has not moved.
     fn current(self, server: &Server, account_id: u32, credential: &VerifiedCredential) -> bool {
         let cache = &server.inner.cache;
         cache

@@ -192,7 +192,7 @@ fn halves(test: &TestServer, account_id: u32) -> usize {
 /// revocation epochs.
 fn forget(test: &TestServer, account_id: u32) {
     let cache = &test.server.inner.cache;
-    cache.za_keys.remove_account(account_id);
+    cache.za_remove_account_keys(account_id);
     cache
         .http_auth
         .retain(|entry| entry.account_id != account_id);

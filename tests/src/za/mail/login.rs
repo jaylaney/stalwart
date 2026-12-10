@@ -87,7 +87,7 @@ pub async fn test(test: &mut TestServer) {
 /// and counts relative to what is left.
 fn baseline(test: &TestServer, id: u32) -> usize {
     let caches = &test.server.inner.cache;
-    caches.za_keys.remove_account(id);
+    caches.za_remove_account_keys(id);
     caches.grant_revocations.clear(&caches.http_auth);
     live_keys(id)
 }

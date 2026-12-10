@@ -710,7 +710,7 @@ impl Server {
                     cache.za_keys.bump_account_epoch(*id);
                     cache.access_tokens.remove(id);
                     http_auth_accounts.insert(*id);
-                    cache.za_keys.remove_account(*id);
+                    cache.za_remove_account_keys(*id);
                     cache
                         .za_search
                         .remove_account(*id, EvictReason::Invalidation);
@@ -743,7 +743,7 @@ impl Server {
                     // Kept apart from `http_auth_accounts`, which also drives
                     // upstream's push access re-check.
                     za_auth_accounts.insert(*id);
-                    cache.za_keys.remove_account(*id);
+                    cache.za_remove_account_keys(*id);
                     cache
                         .za_search
                         .remove_account(*id, EvictReason::Invalidation);
@@ -860,7 +860,7 @@ impl Server {
                 .grant_revocations
                 .evict(&cache.http_auth, &revoked_grants);
             for account_id in revoked_key_accounts {
-                cache.za_keys.remove_account(account_id);
+                cache.za_remove_account_keys(account_id);
             }
         }
 

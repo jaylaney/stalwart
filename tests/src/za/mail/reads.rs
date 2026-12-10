@@ -837,7 +837,7 @@ async fn content_free_reads_open_nothing(test: &TestServer, key: &Account) {
     // HTTP logins share cached keys; a fresh set has not unwrapped the
     // private key yet.
     let fresh_keys = || {
-        test.server.inner.cache.za_keys.remove_account(key_id);
+        test.server.inner.cache.za_remove_account_keys(key_id);
         test.server
             .inner
             .cache

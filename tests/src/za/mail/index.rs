@@ -3694,7 +3694,7 @@ async fn case_invalidation_between_commit_and_swap(test: &TestServer, key: &Acco
         .cache
         .za_search
         .remove_account(id, EvictReason::Invalidation);
-    test.server.inner.cache.za_keys.remove_account(id);
+    test.server.inner.cache.za_remove_account_keys(id);
     assert!(matches!(
         parked.finish().await,
         PassOutcome::Advanced {

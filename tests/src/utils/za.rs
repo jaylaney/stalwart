@@ -501,7 +501,7 @@ pub async fn simulate_restart(test: &TestServer, account_id: u32) {
         .cache
         .za_search
         .remove_account(account_id, EvictReason::Invalidation);
-    test.server.inner.cache.za_keys.remove_account(account_id);
+    test.server.inner.cache.za_remove_account_keys(account_id);
     let mut changes = CacheInvalidationBuilder::default();
     changes.invalidate(CacheInvalidation::MessageCache(account_id));
     test.server.invalidate_caches(changes).await.unwrap();

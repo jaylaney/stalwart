@@ -530,11 +530,20 @@ impl Caches {
         let _ = self.za_keys.insert(fp, keys, now);
     }
 
-    /// Sweep of expired resident keys. A cached authentication whose keys
-    /// are swept is refused on its next hit: its HTTP half is reached only
-    /// through its resident fill. Returns the number of entries removed.
+    /// Sweep of expired resident keys. The swept fills' HTTP halves are
+    /// withdrawn (task 5 fix wave 2, F4), since only a resident fill reaches
+    /// them. Returns the number of fills removed.
     pub fn za_sweep_keys(&self, now: std::time::Instant) -> usize {
-        self.za_keys.sweep(now).len()
+        let displaced = self.za_keys.sweep(now);
+        let swept = displaced.len();
+        self.za_withdraw_displaced(displaced);
+        swept
+    }
+
+    /// Removes every resident entry of `account_id` and withdraws its fills'
+    /// HTTP halves (task 5 fix wave 2, F4).
+    pub fn za_remove_account_keys(&self, account_id: u32) {
+        self.za_withdraw_displaced(self.za_keys.remove_account(account_id));
     }
 
     pub fn za_account_page_origin(&self) -> Option<Arc<hyper::header::HeaderValue>> {

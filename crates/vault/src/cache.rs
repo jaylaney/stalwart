@@ -375,11 +375,19 @@ impl KeyCache {
         self.inner.lock().unwrap().remove(fp);
     }
 
-    pub fn remove_account(&self, account_id: u32) {
-        self.inner
-            .lock()
-            .unwrap()
-            .retain(|_, e| e.keys.account_id != account_id);
+    /// Removes every entry of `account_id`; returns the fills among them,
+    /// whose HTTP halves the caller withdraws (task 5 fix wave 2, F4).
+    #[must_use = "the removed fills' HTTP halves must be withdrawn"]
+    pub fn remove_account(&self, account_id: u32) -> Vec<Displaced> {
+        let mut displaced = Vec::new();
+        self.inner.lock().unwrap().retain(|fp, e| {
+            let removed = e.keys.account_id == account_id;
+            if removed && let Some(fill) = e.fill {
+                displaced.push(Displaced { fp: *fp, fill });
+            }
+            !removed
+        });
+        displaced
     }
 
     /// Whether any entry holds keys of `account_id`, expired or not.
@@ -391,20 +399,23 @@ impl KeyCache {
             .any(|e| e.keys.account_id == account_id)
     }
 
-    /// Sweep-driven removal; returns the fingerprints removed, so the caller
-    /// drops what it cached under them.
-    #[must_use = "the removed fingerprints' cached authentication must be dropped"]
-    pub fn sweep(&self, now: Instant) -> Vec<[u8; 32]> {
+    /// Sweep-driven removal of expired entries; returns the fills among
+    /// them, whose HTTP halves the caller withdraws (task 5 fix wave 2, F4:
+    /// a half is found only through its fill, so a fingerprint alone cannot
+    /// name it). Keys inserted outside a fill have no half and are not
+    /// returned.
+    #[must_use = "the removed fills' HTTP halves must be withdrawn"]
+    pub fn sweep(&self, now: Instant) -> Vec<Displaced> {
         let mut map = self.inner.lock().unwrap();
-        let mut removed = Vec::new();
+        let mut displaced = Vec::new();
         map.retain(|fp, e| {
             let expired = e.is_expired(now, &self.config);
-            if expired {
-                removed.push(*fp);
+            if expired && let Some(fill) = e.fill {
+                displaced.push(Displaced { fp: *fp, fill });
             }
             !expired
         });
-        removed
+        displaced
     }
 
     /// The effective configuration (logged once at startup, no secrets).
@@ -469,8 +480,9 @@ mod tests {
         assert_eq!(cache.insert([2; 32], keys(2, 1), t0), None);
         assert_eq!(
             cache.sweep(t0 + Duration::from_secs(901)),
-            vec![[2; 32]],
-            "sweep removes idle entries never looked up, and names them"
+            Vec::new(),
+            "sweep removes idle entries never looked up; keys inserted \
+             outside a fill displace no half"
         );
         assert_eq!(cache.len(), 0);
     }
@@ -526,7 +538,7 @@ mod tests {
             cache.get(&[4; 32], at(8)).is_none(),
             "4 was least recently used"
         );
-        cache.remove_account(1);
+        assert_eq!(cache.remove_account(1), Vec::new(), "no fill, no half");
         assert!(cache.get(&[1; 32], at(9)).is_none());
         assert!(cache.get(&[5; 32], at(9)).is_none());
         assert!(cache.get(&[3; 32], at(9)).is_some());
@@ -674,6 +686,54 @@ mod tests {
             })
         );
         assert!(cache.resident(&[3; 32], at(3)).expired.is_none());
+
+        // Task 5 fix wave 2, F4: a sweep and an account's removal return
+        // the fills they removed, and only those.
+        let cache = KeyCache::new(cfg());
+        let (f, g, h) = (
+            cache.reserve_fill_id(),
+            cache.reserve_fill_id(),
+            cache.reserve_fill_id(),
+        );
+        assert_eq!(
+            cache.publish([1; 32], keys(1, 1), fill(f), t0, || true),
+            published()
+        );
+        assert_eq!(cache.insert([2; 32], keys(1, 1), t0), None);
+        assert_eq!(
+            cache.publish([3; 32], keys(3, 1), fill(g), at(600), || true),
+            published()
+        );
+        assert_eq!(
+            cache.sweep(t0 + cfg().idle),
+            vec![Displaced {
+                fp: [1; 32],
+                fill: fill(f)
+            }],
+            "the swept fill is returned; the entry outside a fill is removed silently"
+        );
+        assert_eq!(cache.len(), 1);
+        assert_eq!(
+            cache.publish([4; 32], keys(3, 1), fill(h), at(600), || true),
+            published()
+        );
+        let mut removed = cache.remove_account(3);
+        removed.sort_by_key(|displaced| displaced.fp);
+        assert_eq!(
+            removed,
+            vec![
+                Displaced {
+                    fp: [3; 32],
+                    fill: fill(g)
+                },
+                Displaced {
+                    fp: [4; 32],
+                    fill: fill(h)
+                }
+            ],
+            "an account's removal returns each of its fills"
+        );
+        assert!(cache.is_empty());
     }
 
     /// Task 5 review R2: an account's epoch moves with its own shard's bump
