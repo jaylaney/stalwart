@@ -55,8 +55,9 @@ whole identifier.
   before the upgrade the sent-date rule differs by account type. An ordinary account's sent date
   is stored at delivery, so its old mail keeps the date the old release stored, even after
   reindexing.
-  A key account's sent date is derived when its index is rebuilt, so its old mail takes the
-  arrival-time fallback once the rebuild has run.
+  A key account's sent date is derived when its index is rebuilt, so once the rebuild has run,
+  its old mail whose Date header is impossible (such as 31 February) takes the arrival-time
+  fallback; old mail with a valid Date keeps its sent date.
 - **Rollback.** Once the candidate has started, rollback means restoring the completed
   pre-upgrade snapshot together with the matching 0.4.0-beta.1 binary and configuration. Running
   a 0.4.0-beta.1 binary on a store that 1.2.3 has written is not a rollback:
