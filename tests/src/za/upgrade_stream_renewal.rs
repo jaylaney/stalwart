@@ -23,7 +23,7 @@
 
 use super::{
     STRONG,
-    mail::{Traced, live_keys},
+    mail::{Traced, deliver, live_keys, message_with},
     raw_input::SUBMISSION_PORT,
     tracing::{WsStream, ws_recv, ws_send},
     user_permissions,
@@ -32,6 +32,7 @@ use super::{
 use crate::utils::{
     account::Account,
     server::TestServer,
+    smtp::SmtpConnection,
     tls::fixture_https_client_builder,
     za::{
         AcceptAnyCert, Conn, HookParked, SERVER_URL, za_app_password, za_grant_token, za_post,
@@ -43,7 +44,7 @@ use common::{
     BuildServer,
     auth::{credential::AppPassword, oauth::scope::OAuthScopes},
     ipc::CacheInvalidation,
-    za::test_hooks,
+    za::test_hooks::{self, VaultReadFailOnce},
 };
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress};
 use registry::schema::enums::Permission;
@@ -66,8 +67,11 @@ const STREAM_BEARER: &str = "upgrade-auth-streambearer-key@example.com";
 const IDLE_KEY: &str = "upgrade-auth-idle-key@example.com";
 const TRACE_PLAIN: &str = "upgrade-auth-trace-plain@example.com";
 const TRACE_ZERO: &str = "upgrade-auth-tracezero-target@example.com";
+const STREAM_VAULT: &str = "upgrade-auth-streamvault-key@example.com";
 
 const NEW: &str = "upgrade auth stream passphrase 2 dunlin";
+const NEW2: &str = "upgrade auth stream passphrase 4 godwit";
+const NEW3: &str = "upgrade auth stream passphrase 5 plover";
 const PLAIN_SECRET: &str = "upgrade auth trace secret 3 avocet";
 const SHORT_TOKEN_SECS: u64 = 3;
 
@@ -418,6 +422,7 @@ pub async fn test(test: &mut TestServer) {
     println!("Running the upgrade's stream and trace renewal tests (Task 5, wave C)...");
     streams(test).await;
     bearer_streams(test).await;
+    stream_vault_errors(test).await;
     idle(test).await;
     traces(test).await;
     let mismatches = std::mem::take(&mut *MISMATCHES.lock().unwrap());
@@ -728,9 +733,9 @@ async fn idle_refused(conn: &mut Conn, what: &str) {
         lines
             .first()
             .is_some_and(|line| line.starts_with("* BYE Account access changed"))
-            && !lines
-                .iter()
-                .any(|line| line.starts_with("a3 OK") || line.contains("EXISTS")),
+            && !lines.iter().any(|line| {
+                line.starts_with("a3 OK") || line.contains("EXISTS") || line.contains("FETCH")
+            }),
         format!("{what}: the IDLE session wrote {lines:?}"),
     );
 }
@@ -770,6 +775,129 @@ async fn idle(test: &mut TestServer) {
     writer.exchange("w2 LOGOUT\r\n", "* BYE").await;
     drop(writer);
     assert_keys_dropped(test, id, "a wake after a revoked publication").await;
+
+    // Task 5 fix wave, review R8: a change buffered across a credential
+    // change. DONE's renewal is parked before its vault read (the account
+    // invalidated, so DONE renews); a message is delivered meanwhile, which
+    // IDLE, busy with DONE, never wakes for; the password changes; released,
+    // DONE is refused: a BYE, no update and no completion.
+    let mut conn = imap_login(IDLE_KEY, NEW).await;
+    idle_on(&mut conn).await;
+    invalidate(test, id);
+    let parked = HookParked::start(id, test_hooks::set_renewal_check_pause, async move {
+        conn.send("DONE\r\n").await;
+        conn
+    })
+    .await;
+    deliver(
+        test,
+        "sender@example.org",
+        IDLE_KEY,
+        &message_with("idle buffered", "buffered before DONE"),
+    )
+    .await;
+    change_password(IDLE_KEY, NEW, NEW2).await;
+    let mut conn = parked.finish().await;
+    idle_refused(
+        &mut conn,
+        "DONE after a buffered change and a password change",
+    )
+    .await;
+    drop(conn);
+    assert_keys_dropped(test, id, "DONE after a buffered change").await;
+
+    // The same change waking IDLE: the wake's renewal is parked before its
+    // vault read, holding the delivered message's notification; the
+    // password changes and DONE is sent; released, the wake is refused
+    // before it writes the change.
+    let mut conn = imap_login(IDLE_KEY, NEW2).await;
+    idle_on(&mut conn).await;
+    invalidate(test, id);
+    let message = message_with("idle wake", "buffered at the wake");
+    let parked = HookParked::start(id, test_hooks::set_renewal_check_pause, async move {
+        SmtpConnection::connect()
+            .await
+            .ingest("sender@example.org", &[IDLE_KEY], &message)
+            .await;
+    })
+    .await;
+    change_password(IDLE_KEY, NEW2, NEW3).await;
+    conn.send("DONE\r\n").await;
+    parked.finish().await;
+    idle_refused(
+        &mut conn,
+        "a wake holding a change across a password change",
+    )
+    .await;
+    drop(conn);
+    assert_keys_dropped(test, id, "a wake holding a buffered change").await;
+}
+
+/// Task 5 fix wave, review R10: a transient vault error at a stream's
+/// renewal (its account token's load, the inner evicted by an invalidation)
+/// ends a WebSocket at its next request and an EventSource at its next
+/// wake, fail closed.
+async fn stream_vault_errors(test: &mut TestServer) {
+    println!("  stream_vault_errors");
+    let account = key_account(test, STREAM_VAULT).await;
+    let id = account.id().document_id();
+    let account_id = account.id_string().to_string();
+    let ip = "10.0.71.7";
+
+    let mut conn = admit(
+        Stream::WebSocket,
+        basic(STREAM_VAULT, STRONG),
+        ip,
+        "vault error",
+    )
+    .await;
+    check(
+        ws_served(&mut conn, "WebSocket before the vault error").await,
+        "a WebSocket refused before the vault error",
+    );
+    invalidate(test, id);
+    let fault = VaultReadFailOnce::new(id);
+    check(
+        !ws_served(&mut conn, "WebSocket request at a vault error").await,
+        "a WebSocket request served across a vault error",
+    );
+    check(
+        !fault.is_armed(),
+        "the WebSocket's renewal read no vault record",
+    );
+    drop(fault);
+    drop(conn);
+
+    let mut conn = admit(
+        Stream::EventSource,
+        basic(STREAM_VAULT, STRONG),
+        ip,
+        "vault error",
+    )
+    .await;
+    let parked = HookParked::start(
+        id,
+        test_hooks::set_stream_emit_pause,
+        touch(
+            basic(STREAM_VAULT, STRONG),
+            account_id,
+            "vault-error".into(),
+        ),
+    )
+    .await;
+    invalidate(test, id);
+    let fault = VaultReadFailOnce::new(id);
+    assert_eq!(parked.finish().await, 200);
+    expect_closed(
+        Stream::EventSource,
+        &mut conn,
+        "an EventSource wake at a vault error",
+    )
+    .await;
+    check(
+        !fault.is_armed(),
+        "the EventSource's renewal read no vault record",
+    );
 }
 
 async fn assert_keys_dropped(test: &TestServer, account_id: u32, what: &str) {

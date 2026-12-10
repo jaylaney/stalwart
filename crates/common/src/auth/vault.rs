@@ -580,6 +580,13 @@ impl Server {
     }
 
     pub async fn za_vault_record(&self, account_id: u32) -> trc::Result<Option<VaultRead>> {
+        #[cfg(feature = "test_mode")]
+        if crate::za::test_hooks::take_vault_read_fail(account_id) {
+            return Err(trc::StoreEvent::UnexpectedError
+                .into_err()
+                .details("zero-access test hook: vault record read failure")
+                .caused_by(trc::location!()));
+        }
         vault_read_store(self.store(), account_id).await
     }
 

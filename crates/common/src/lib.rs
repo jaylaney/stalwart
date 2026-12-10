@@ -465,7 +465,7 @@ impl Caches {
         input[..16].copy_from_slice(DOMAIN);
         input[16..48].copy_from_slice(fp);
         input[48..56].copy_from_slice(&fill.id.to_be_bytes());
-        input[56..64].copy_from_slice(&fill.account_epoch.to_be_bytes());
+        input[56..64].copy_from_slice(&fill.epoch.to_be_bytes());
         input[64..72].copy_from_slice(&fill.grant_epoch.to_be_bytes());
         let digest = vault::keys::fingerprint(&self.za_fingerprint_key, &input);
         let mut lookup = String::with_capacity(9 + 64);
@@ -489,6 +489,7 @@ impl Caches {
                 &self.za_http_fingerprint(scheme, token),
                 std::time::Instant::now(),
             )
+            .resident
             .and_then(|resident| resident.fill)
     }
 
@@ -497,6 +498,7 @@ impl Caches {
         let fp = self.za_http_fingerprint(scheme, token);
         self.za_keys
             .resident(&fp, std::time::Instant::now())
+            .resident
             .and_then(|resident| resident.fill)
             .map(|fill| self.za_fill_lookup(&fp, &fill))
     }

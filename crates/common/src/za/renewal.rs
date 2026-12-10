@@ -167,6 +167,9 @@ impl Server {
             return Err(refusal(account_id, "bearer token expired"));
         }
 
+        #[cfg(feature = "test_mode")]
+        crate::za::test_hooks::renewal_check_pause_point(account_id).await;
+
         // One read of the vault record, the sole login authority.
         let record = match self.za_vault_record(account_id).await {
             Ok(Some(read)) if read.record.state == VaultState::Active => read.record,

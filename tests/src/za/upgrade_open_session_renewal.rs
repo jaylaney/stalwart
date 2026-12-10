@@ -28,6 +28,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use common::{
     BuildServer,
     auth::{credential::AppPassword, oauth::scope::OAuthScopes},
+    ipc::CacheInvalidation,
+    za::test_hooks::VaultReadFailOnce,
 };
 use registry::{
     schema::{
@@ -64,6 +66,8 @@ const KEY_LIMITS: &str = "upgrade-auth-limits-key@example.com";
 const PLAIN_LIMITS: &str = "upgrade-auth-limits-plain@example.com";
 const ZERO_TARGET: &str = "upgrade-auth-zero-target@example.com";
 const ZERO_PLAIN: &str = "upgrade-auth-zero-plain@example.com";
+const KEY_VAULT_ERROR: &str = "upgrade-auth-vaulterr-key@example.com";
+const PLAIN_VAULT_ERROR: &str = "upgrade-auth-vaulterr-plain@example.com";
 
 const NEW: &str = "upgrade auth renewal passphrase 2 kestrel";
 const NEW2: &str = "upgrade auth renewal passphrase 3 heron";
@@ -443,6 +447,21 @@ async fn withdraw_publication(test: &TestServer, account_id: u32, credential_id:
         .unwrap();
 }
 
+/// The local invalidation an unrelated edit of the account sends: the
+/// account token's inner is evicted, so the next renewal loads it again.
+fn invalidate(test: &TestServer, account_id: u32) {
+    test.server
+        .invalidate_local_caches(&[CacheInvalidation::AccessToken(account_id)]);
+}
+
+/// Records a mismatch when `ok` is false.
+fn check(ok: bool, what: String) {
+    if !ok {
+        println!("    MISMATCH {what}");
+        MISMATCHES.lock().unwrap().push(what);
+    }
+}
+
 async fn revoke_grant_if_present(test: &TestServer, grant_id: u64) {
     if test.server.oauth_grant(grant_id).await.unwrap().is_some() {
         za_revoke_grant(&test.server, grant_id).await;
@@ -456,6 +475,7 @@ pub async fn test(test: &mut TestServer) {
     fork_bearer(test).await;
     restrictions(test).await;
     version_zero(test).await;
+    transient_vault(test).await;
     let mismatches = std::mem::take(&mut *MISMATCHES.lock().unwrap());
     assert!(mismatches.is_empty(), "{mismatches:#?}");
 }
@@ -934,4 +954,95 @@ async fn version_zero(test: &mut TestServer) {
     drop(sessions);
 
     admin.destroy_account(plain).await;
+}
+
+/// Task 5 fix wave, review R1 and R10 (owner decision A4, outcome-note item
+/// 1059): a transient vault error during a key account's renewal ends the
+/// session, fail closed, on IMAP, POP3, ManageSieve and SMTP submission, and
+/// the IMAP and POP3 sessions' keys drop. The fault is one-shot, so each
+/// session meets its own: once at the account token's load (the inner
+/// evicted by an invalidation), once at the renewal check's own read (a
+/// fresh login's first command, its inner still cached). The ordinary
+/// control: an ordinary account's renewal reads no vault record, so the
+/// armed fault stays unread and its sessions stay open (upstream's path).
+async fn transient_vault(test: &mut TestServer) {
+    println!("  transient_vault");
+    let account = key_account(test, KEY_VAULT_ERROR).await;
+    let id = account.id().document_id();
+    let plain = plain_account(test, PLAIN_VAULT_ERROR).await;
+    let plain_id = plain.id().document_id();
+    let login = Login::Basic(KEY_VAULT_ERROR, STRONG);
+
+    for protocol in ALL {
+        // At the account token's load, after an invalidation.
+        let mut session = Session::open(protocol, &login, KEY_VAULT_ERROR, "vault error").await;
+        expect(
+            std::slice::from_mut(&mut session),
+            true,
+            "before the vault error",
+        )
+        .await;
+        invalidate(test, id);
+        let fault = VaultReadFailOnce::new(id);
+        expect(
+            std::slice::from_mut(&mut session),
+            false,
+            "a vault error at the account token's load",
+        )
+        .await;
+        check(
+            !fault.is_armed(),
+            format!("{protocol:?}: the renewal after an invalidation read no vault record"),
+        );
+        drop(fault);
+        drop(session);
+        if matches!(protocol, Imap | Pop3) {
+            assert_keys_dropped(test, id, "a vault error at the token's load").await;
+        }
+
+        // At the renewal check's read: a fresh login renews once on its
+        // first command, while its inner is still cached.
+        let mut session = Session::open(protocol, &login, KEY_VAULT_ERROR, "vault error").await;
+        let fault = VaultReadFailOnce::new(id);
+        expect(
+            std::slice::from_mut(&mut session),
+            false,
+            "a vault error at the renewal check's read",
+        )
+        .await;
+        check(
+            !fault.is_armed(),
+            format!("{protocol:?}: a fresh login's first command read no vault record"),
+        );
+        drop(fault);
+        drop(session);
+        if matches!(protocol, Imap | Pop3) {
+            assert_keys_dropped(test, id, "a vault error at the check's read").await;
+        }
+    }
+
+    // The ordinary control.
+    let mut sessions = open_all(
+        &ALL,
+        &Login::Basic(PLAIN_VAULT_ERROR, PLAIN_SECRET),
+        PLAIN_VAULT_ERROR,
+        "ordinary vault error",
+    )
+    .await;
+    expect(&mut sessions, true, "an ordinary login").await;
+    invalidate(test, plain_id);
+    let fault = VaultReadFailOnce::new(plain_id);
+    expect(
+        &mut sessions,
+        true,
+        "an ordinary renewal with a vault fault armed (upstream)",
+    )
+    .await;
+    check(
+        fault.is_armed(),
+        "an ordinary account's renewal read a vault record".to_string(),
+    );
+    drop(fault);
+    drop(sessions);
+    test.account(MASTER).destroy_account(plain).await;
 }

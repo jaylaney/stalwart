@@ -74,6 +74,14 @@
 //!   push subscription, before a request's renewal and before a push
 //!   flush's currency test; in the EventSource stream after a wake and
 //!   before its renewal (`jmap::websocket::stream`, `jmap::api::event_source`).
+//! - `VAULT_READ_FAIL_ONCE` (task 5 fix wave, review R10): the account's
+//!   next vault record read (`Server::za_vault_record`) fails once with a
+//!   store error, keyed by the account; set it through the restoring guard
+//!   `VaultReadFailOnce`. A renewal then meets a transient vault error,
+//!   whether at the account token's load or at the renewal check's read.
+//! - `RENEWAL_CHECK_PAUSE` (task 5 fix wave, review R8): in
+//!   `Server::za_renewal_check`, after upstream's renewal and before the
+//!   vault record is read, keyed by the account.
 //! - `TOKEN_VERSION_CHECK_PAUSE`: at the head of `za_refuse_unversioned_token`,
 //!   keyed by the account (PR #90 review C4633314515: an authentication
 //!   slowed after the decode). That function runs for an access token's
@@ -271,6 +279,7 @@ pub static STREAM_SUBSCRIBE_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 pub static STREAM_DISPATCH_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 pub static STREAM_FLUSH_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 pub static STREAM_EMIT_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+pub static RENEWAL_CHECK_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 pub static CALENDAR_DELETE_FENCE_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 pub static CALENDAR_DELETE_BUILT_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 
@@ -324,6 +333,43 @@ pub static IMIP_SUBMIT_FAIL_ONCE: Mutex<Option<u32>> = Mutex::new(None);
 
 /// The account whose next pin-state read fails.
 pub static PIN_READ_FAIL_ONCE: Mutex<Option<u32>> = Mutex::new(None);
+
+/// The account whose next vault record read fails.
+pub static VAULT_READ_FAIL_ONCE: Mutex<Option<u32>> = Mutex::new(None);
+
+/// Arms `VAULT_READ_FAIL_ONCE` for `account_id` for the guard's lifetime:
+/// the account's next vault record read fails once; the drop disarms it if
+/// no read took it, also when the test panics.
+#[must_use = "dropping the guard disarms VAULT_READ_FAIL_ONCE"]
+pub struct VaultReadFailOnce(u32);
+
+impl VaultReadFailOnce {
+    pub fn new(account_id: u32) -> Self {
+        *VAULT_READ_FAIL_ONCE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(account_id);
+        VaultReadFailOnce(account_id)
+    }
+
+    /// Whether the armed failure is still waiting for a read.
+    pub fn is_armed(&self) -> bool {
+        *VAULT_READ_FAIL_ONCE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            == Some(self.0)
+    }
+}
+
+impl Drop for VaultReadFailOnce {
+    fn drop(&mut self) {
+        let mut slot = VAULT_READ_FAIL_ONCE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *slot == Some(self.0) {
+            *slot = None;
+        }
+    }
+}
 
 /// The account whose next token-record removal fails before reading the record.
 pub static TOKEN_FORGET_FAIL_ONCE: Mutex<Option<u32>> = Mutex::new(None);
@@ -463,6 +509,10 @@ pub fn set_stream_flush_pause(pause: Option<Arc<Pause>>) {
 
 pub fn set_stream_emit_pause(pause: Option<Arc<Pause>>) {
     set_slot(&STREAM_EMIT_PAUSE, pause);
+}
+
+pub fn set_renewal_check_pause(pause: Option<Arc<Pause>>) {
+    set_slot(&RENEWAL_CHECK_PAUSE, pause);
 }
 
 pub fn set_task_consumer_pause(pause: Option<Arc<Pause>>) {
@@ -762,6 +812,10 @@ pub async fn stream_emit_pause_point(account_id: u32) {
     wait(take_for(&STREAM_EMIT_PAUSE, account_id)).await;
 }
 
+pub async fn renewal_check_pause_point(account_id: u32) {
+    wait(take_for(&RENEWAL_CHECK_PAUSE, account_id)).await;
+}
+
 pub async fn task_consumer_pause_point() {
     let pause = TASK_CONSUMER_PAUSE
         .lock()
@@ -873,6 +927,11 @@ pub fn take_imip_submit_fail(account_id: u32) -> bool {
 /// Whether the account's pin-state read must fail now; clears the flag.
 pub fn take_pin_read_fail(account_id: u32) -> bool {
     take_flag(&PIN_READ_FAIL_ONCE, account_id)
+}
+
+/// Whether the account's vault record read must fail now; clears the flag.
+pub fn take_vault_read_fail(account_id: u32) -> bool {
+    take_flag(&VAULT_READ_FAIL_ONCE, account_id)
 }
 
 /// Whether the next token-record removal for this account must fail.

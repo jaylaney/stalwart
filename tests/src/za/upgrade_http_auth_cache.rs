@@ -32,8 +32,14 @@ use futures::FutureExt;
 use http::auth::authenticate::za_test;
 use registry::schema::enums::Permission;
 use serde_json::{Value, json};
-use std::{panic::AssertUnwindSafe, time::Duration};
-use vault::{cache::ZaFill, session::VerifiedCredential};
+use std::{
+    panic::AssertUnwindSafe,
+    time::{Duration, Instant},
+};
+use vault::{
+    cache::{Publication, ZaFill},
+    session::VerifiedCredential,
+};
 
 const MASTER: &str = "admin@example.com";
 const IMAP_PORT: u16 = 9992;
@@ -198,6 +204,19 @@ fn bump_grant_epoch(test: &TestServer) {
     cache.grant_revocations.evict(&cache.http_auth, &[u64::MAX]);
 }
 
+/// An account whose epoch shard differs from `account_id`'s (its
+/// invalidation is another account's: task 5 fix wave, review R2).
+fn other_account(account_id: u32) -> u32 {
+    account_id + 1
+}
+
+/// The fill of `header` is resident with its HTTP half.
+fn assert_published(test: &TestServer, header: &str, account_id: u32, what: &str) {
+    assert!(fill_of(test, header).is_some(), "{what}: no resident fill");
+    let half = half_of(test, header).unwrap_or_else(|| panic!("{what}: no HTTP half"));
+    assert_eq!(half.account_id, account_id, "{what}: the half's account");
+}
+
 /// The local invalidation a credential edit of the account sends.
 fn invalidate_account(test: &TestServer, account_id: u32) {
     test.server
@@ -252,32 +271,57 @@ async fn fills(test: &mut TestServer) {
     assert_eq!(parked.finish().await, 200, "staged: served");
     assert_nothing_cached(test, id);
 
-    // The same, the grant epoch advanced across the gap.
+    // Task 5 fix wave, review R2: the fence is the account's own epoch. A
+    // Basic fill holds no grant scope, so the grant epoch advanced across
+    // the gap does not refuse it; neither does another account's
+    // invalidation.
     let parked = Parked::start(id, za_test::set_fill_staged, session(header.clone())).await;
     bump_grant_epoch(test);
     assert_eq!(parked.finish().await, 200, "staged, grant epoch: served");
-    assert_nothing_cached(test, id);
+    assert_published(test, &header, id, "staged, grant epoch");
+    forget(test, id);
+    let parked = Parked::start(id, za_test::set_fill_staged, session(header.clone())).await;
+    invalidate_account(test, other_account(id));
+    assert_eq!(
+        parked.finish().await,
+        200,
+        "staged, another account: served"
+    );
+    assert_published(test, &header, id, "staged, another account");
+    forget(test, id);
 
-    // A fill parked after its publication, before its recheck: an epoch
-    // that moved in between withdraws both of its halves.
+    // A fill parked after its publication, before its recheck: the
+    // account's own epoch moved in between withdraws both of its halves;
+    // the grant epoch or another account's epoch does not.
     let parked = Parked::start(id, za_test::set_fill_published, session(header.clone())).await;
     assert!(fill_of(test, &header).is_some(), "published: resident");
-    bump_grant_epoch(test);
-    assert_eq!(parked.finish().await, 200, "published, grant epoch: served");
-    assert_nothing_cached(test, id);
-
-    let parked = Parked::start(id, za_test::set_fill_published, session(header.clone())).await;
-    test.server
-        .inner
-        .cache
-        .account_epoch
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    test.server.inner.cache.za_keys.bump_account_epoch(id);
     assert_eq!(
         parked.finish().await,
         200,
         "published, account epoch: served"
     );
     assert_nothing_cached(test, id);
+
+    let parked = Parked::start(id, za_test::set_fill_published, session(header.clone())).await;
+    bump_grant_epoch(test);
+    test.server
+        .inner
+        .cache
+        .za_keys
+        .bump_account_epoch(other_account(id));
+    assert_eq!(
+        parked.finish().await,
+        200,
+        "published, grant and another account's epoch: served"
+    );
+    assert_published(
+        test,
+        &header,
+        id,
+        "published, grant and another account's epoch",
+    );
+    forget(test, id);
 
     // Overlapping fills with equal upstream metadata: the earlier one,
     // parked with its half staged, loses to the later one, which completes;
@@ -310,7 +354,7 @@ async fn fills(test: &mut TestServer) {
     forget(test, id);
     let parked = Parked::start(id, za_test::set_fill_published, session(header.clone())).await;
     let earlier = fill_of(test, &header).expect("rollback: the earlier fill resident");
-    bump_grant_epoch(test);
+    test.server.inner.cache.za_keys.bump_account_epoch(id);
     test.server.inner.cache.za_keys.remove(
         &test
             .server
@@ -371,12 +415,75 @@ async fn hits(test: &mut TestServer) {
         "hit, account invalidated: a full login"
     );
 
-    // The grant epoch advanced across the hit's reads.
+    // Task 5 fix wave, review R2 and R9: the hit's final recheck is of the
+    // account's own epoch. A Basic hit holds no grant scope, so the grant
+    // epoch advanced across its reads serves the same fill.
     let parked = Parked::start(id, za_test::set_hit, session(header.clone())).await;
     bump_grant_epoch(test);
     assert_eq!(parked.finish().await, 200, "hit, grant epoch: served");
-    let fourth = fill_of(test, &header).expect("hit, grant epoch: refilled");
-    assert!(fourth.id > third.id, "hit, grant epoch: a full login");
+    assert_eq!(
+        fill_of(test, &header).map(|fill| fill.id),
+        Some(third.id),
+        "hit, grant epoch: served from the cache"
+    );
+
+    // The account's own epoch moved alone (no half removed) while the hit
+    // is parked after its checks: a full login, whose fill replaces the
+    // earlier one and withdraws its orphaned HTTP half (review R5).
+    let parked = Parked::start(id, za_test::set_hit_checked, session(header.clone())).await;
+    test.server.inner.cache.za_keys.bump_account_epoch(id);
+    assert_eq!(parked.finish().await, 200, "hit, own epoch: served");
+    let own = fill_of(test, &header).expect("hit, own epoch: refilled");
+    assert!(own.id > third.id, "hit, own epoch: a full login");
+    assert_eq!(
+        halves(test, id),
+        1,
+        "hit, own epoch: the replaced fill's half withdrawn"
+    );
+
+    // Another account's invalidation while the hit is parked after its
+    // checks: served from the same fill.
+    let parked = Parked::start(id, za_test::set_hit_checked, session(header.clone())).await;
+    invalidate_account(test, other_account(id));
+    assert_eq!(parked.finish().await, 200, "hit, another account: served");
+    assert_eq!(
+        fill_of(test, &header).map(|fill| fill.id),
+        Some(own.id),
+        "hit, another account: served from the cache"
+    );
+
+    // The resident fill replaced by a later fill while the hit is parked
+    // after its checks: a full login.
+    let parked = Parked::start(id, za_test::set_hit_checked, session(header.clone())).await;
+    let replacement = {
+        let cache = &test.server.inner.cache;
+        let fp = cache.za_http_fingerprint("Basic", split(&header).1);
+        let keys = cache
+            .za_keys
+            .resident(&fp, Instant::now())
+            .resident
+            .expect("hit, replaced: resident")
+            .keys;
+        let replacement = ZaFill {
+            id: cache.za_keys.reserve_fill_id(),
+            ..own
+        };
+        assert!(matches!(
+            cache
+                .za_keys
+                .publish(fp, keys, replacement, Instant::now(), || true),
+            Publication::Published(_)
+        ));
+        replacement
+    };
+    assert_eq!(parked.finish().await, 200, "hit, replaced: served");
+    let fourth = fill_of(test, &header).expect("hit, replaced: refilled");
+    assert!(
+        fourth.id > replacement.id,
+        "hit, replaced fill: a full login"
+    );
+    forget(test, id);
+    let fourth = warm(test, &header, id, "hit: rewarmed").await;
 
     // A warm hit serves the same fill.
     assert_eq!(session(header.clone()).await, 200);
@@ -511,6 +618,17 @@ async fn schemes(test: &mut TestServer) {
     );
     assert_eq!(session(bearer.clone()).await, 200, "the keyed bearer hits");
     assert_eq!(fill_of(test, &bearer).map(|f| f.id), Some(fill.id));
+    // A bearer hit keeps upstream's grant fence (task 5 fix wave, R2): the
+    // grant epoch advanced across its checks sends it to a full login.
+    let parked = Parked::start(id, za_test::set_hit_checked, session(bearer.clone())).await;
+    bump_grant_epoch(test);
+    assert_eq!(parked.finish().await, 200, "bearer, grant epoch: served");
+    let refill = fill_of(test, &bearer).expect("bearer, grant epoch: refilled");
+    assert!(
+        matches!(refill.credential, VerifiedCredential::Bearer { .. }),
+        "bearer, grant epoch: a bearer fill"
+    );
+    assert!(refill.id > fill.id, "bearer, grant epoch: a full login");
     crate::utils::za::za_revoke_grant(&test.server, grant_id).await;
     assert!(fill_of(test, &bearer).is_none(), "the revoked grant's keys");
     assert!(half_of(test, &bearer).is_none(), "the revoked grant's half");

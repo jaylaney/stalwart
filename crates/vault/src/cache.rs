@@ -57,18 +57,89 @@ impl KeyCacheConfig {
 }
 
 /// One keyed HTTP publication into the two bounded caches (upgrade design,
-/// "Credentials and open sessions"): its process-local fill ID, the account
-/// and grant revocation epochs sampled before its verification, and the
-/// credential that verified the login. Nonsecret: identifiers, counters and
+/// "Credentials and open sessions"): its process-local fill ID, the
+/// per-account epoch sample (`KeyCache::epoch_sample`) and upstream's grant
+/// revocation epoch read before its verification, and the credential that
+/// verified the login. Nonsecret: identifiers, counters and
 /// `VerifiedCredential`. The HTTP half (upstream's entry) is staged under a
 /// lookup key derived from the token's fingerprint, the fill ID and the
 /// epochs, so only this entry finds it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ZaFill {
     pub id: u64,
-    pub account_epoch: u64,
+    pub epoch: u64,
     pub grant_epoch: u64,
     pub credential: VerifiedCredential,
+}
+
+/// A fill whose resident entry a cache operation removed or replaced (task 5
+/// review R5): its HTTP half is reachable from no resident entry any more,
+/// so the caller withdraws it (`Caches::za_withdraw_displaced`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Displaced {
+    pub fp: [u8; 32],
+    pub fill: ZaFill,
+}
+
+/// What a publication removed: the earlier fill it replaced under the same
+/// fingerprint and the least recently used entry it evicted to stay within
+/// the bound.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Displacement {
+    pub replaced: Option<Displaced>,
+    pub evicted: Option<Displaced>,
+}
+
+impl Displacement {
+    pub fn iter(&self) -> impl Iterator<Item = Displaced> {
+        self.replaced.into_iter().chain(self.evicted)
+    }
+}
+
+/// A lookup of a resident entry: the live entry, or the fill of an expired
+/// entry the lookup removed (whose HTTP half the caller withdraws).
+#[derive(Clone, Default)]
+pub struct ResidentLookup {
+    pub resident: Option<Resident>,
+    pub expired: Option<Displaced>,
+}
+
+/// The number of per-account epoch shards (task 5 review R2).
+pub const ACCOUNT_EPOCH_SHARDS: usize = 1024;
+
+/// Per-account revocation epochs for keyed HTTP fills and hits (task 5
+/// review R2), so an invalidation of one account refuses only the fills and
+/// hits of the accounts that share its shard. `seq` counts every bump; a
+/// bump stores its sequence number in its account's shard, or in `all` when
+/// it concerns every account. A sample is the sequence read before a fill's
+/// verification or a hit's lookups; the account's epoch is unchanged since
+/// then while neither its shard nor `all` holds a later number. A bump whose
+/// sequence number a sample already counts began before the sample, and so
+/// did the commit that caused it, so the work after the sample sees it.
+struct AccountEpochs {
+    seq: AtomicU64,
+    all: AtomicU64,
+    shards: Box<[AtomicU64]>,
+}
+
+impl AccountEpochs {
+    fn new() -> Self {
+        AccountEpochs {
+            seq: AtomicU64::new(0),
+            all: AtomicU64::new(0),
+            shards: (0..ACCOUNT_EPOCH_SHARDS)
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+        }
+    }
+
+    fn shard(&self, account_id: u32) -> &AtomicU64 {
+        &self.shards[account_id as usize % ACCOUNT_EPOCH_SHARDS]
+    }
+
+    fn next(&self) -> u64 {
+        self.seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
 }
 
 /// A resident entry as a lookup sees it.
@@ -83,8 +154,9 @@ pub struct Resident {
 /// The outcome of `KeyCache::publish`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Publication {
-    /// The entry is resident under the fingerprint.
-    Published,
+    /// The entry is resident under the fingerprint; the fills it replaced
+    /// or evicted, whose HTTP halves the caller withdraws.
+    Published(Displacement),
     /// A fill with a later ID is already resident; nothing changed.
     Superseded,
     /// The admission check, run under the lock, refused; nothing changed.
@@ -111,6 +183,7 @@ pub struct KeyCache {
     config: KeyCacheConfig,
     inner: Mutex<HashMap<[u8; 32], Entry>>,
     fill_ids: AtomicU64,
+    epochs: AccountEpochs,
 }
 
 impl KeyCache {
@@ -119,7 +192,36 @@ impl KeyCache {
             config,
             inner: Mutex::new(HashMap::new()),
             fill_ids: AtomicU64::new(0),
+            epochs: AccountEpochs::new(),
         }
+    }
+
+    /// The per-account epoch sample a keyed fill or hit reads before its
+    /// verification or lookups (task 5 review R2).
+    pub fn epoch_sample(&self) -> u64 {
+        self.epochs.seq.load(Ordering::SeqCst)
+    }
+
+    /// Advances `account_id`'s epoch: an invalidation of the account calls
+    /// it before it removes the account's cached authentication.
+    pub fn bump_account_epoch(&self, account_id: u32) {
+        let seq = self.epochs.next();
+        self.epochs
+            .shard(account_id)
+            .fetch_max(seq, Ordering::SeqCst);
+    }
+
+    /// Advances every account's epoch (a full clear, a default role change).
+    pub fn bump_all_epochs(&self) {
+        let seq = self.epochs.next();
+        self.epochs.all.fetch_max(seq, Ordering::SeqCst);
+    }
+
+    /// Whether no bump of `account_id`'s epoch (its shard's or every
+    /// account's) began after `sample` was read.
+    pub fn account_epoch_unchanged(&self, account_id: u32, sample: u64) -> bool {
+        self.epochs.all.load(Ordering::SeqCst) <= sample
+            && self.epochs.shard(account_id).load(Ordering::SeqCst) <= sample
     }
 
     /// A process-local fill ID, strictly greater than every earlier one
@@ -128,20 +230,30 @@ impl KeyCache {
         self.fill_ids.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    /// As `get`, with the entry's fill.
-    pub fn resident(&self, fp: &[u8; 32], now: Instant) -> Option<Resident> {
+    /// As `get`, with the entry's fill; an expired entry is removed and its
+    /// fill returned, so the caller withdraws its HTTP half.
+    pub fn resident(&self, fp: &[u8; 32], now: Instant) -> ResidentLookup {
         let mut map = self.inner.lock().unwrap();
         let expired = map.get(fp).is_some_and(|e| e.is_expired(now, &self.config));
         if expired {
-            map.remove(fp);
-            return None;
+            return ResidentLookup {
+                resident: None,
+                expired: map
+                    .remove(fp)
+                    .and_then(|entry| entry.fill)
+                    .map(|fill| Displaced { fp: *fp, fill }),
+            };
         }
-        let entry = map.get_mut(fp)?;
-        entry.last_used = now;
-        Some(Resident {
-            keys: entry.keys.clone(),
-            fill: entry.fill,
-        })
+        ResidentLookup {
+            resident: map.get_mut(fp).map(|entry| {
+                entry.last_used = now;
+                Resident {
+                    keys: entry.keys.clone(),
+                    fill: entry.fill,
+                }
+            }),
+            expired: None,
+        }
     }
 
     /// Makes `keys` resident under `fp` for `fill`, holding the lock across
@@ -149,6 +261,7 @@ impl KeyCache {
     /// true under the lock, and an entry of a later fill is never replaced.
     /// An invalidation that removes the account's keys after changing what
     /// `admit` reads therefore removes this entry too, or `admit` refuses.
+    /// The fills an accepted publication replaced or evicted are returned.
     pub fn publish(
         &self,
         fp: [u8; 32],
@@ -166,23 +279,30 @@ impl KeyCache {
         if !admit() {
             return Publication::Refused;
         }
+        let mut displacement = Displacement::default();
         if !map.contains_key(&fp)
             && map.len() >= self.config.max_entries
             && let Some(victim) = map.iter().min_by_key(|(_, e)| e.last_used).map(|(k, _)| *k)
         {
             // Least recently used eviction (spec 5).
-            map.remove(&victim);
+            displacement.evicted = map
+                .remove(&victim)
+                .and_then(|entry| entry.fill)
+                .map(|fill| Displaced { fp: victim, fill });
         }
-        map.insert(
-            fp,
-            Entry {
-                keys,
-                fill: Some(fill),
-                inserted: now,
-                last_used: now,
-            },
-        );
-        Publication::Published
+        displacement.replaced = map
+            .insert(
+                fp,
+                Entry {
+                    keys,
+                    fill: Some(fill),
+                    inserted: now,
+                    last_used: now,
+                },
+            )
+            .and_then(|entry| entry.fill)
+            .map(|fill| Displaced { fp, fill });
+        Publication::Published(displacement)
     }
 
     /// Removes the entry under `fp` only while it is `fill_id`'s: a failed
@@ -430,10 +550,14 @@ mod tests {
     fn fill(id: u64) -> ZaFill {
         ZaFill {
             id,
-            account_epoch: 0,
+            epoch: 0,
             grant_epoch: 0,
             credential: VerifiedCredential::Primary { binding: 1 },
         }
+    }
+
+    fn published() -> Publication {
+        Publication::Published(Displacement::default())
     }
 
     /// A later fill wins, a failed fill withdraws only its own entry, and a
@@ -446,42 +570,135 @@ mod tests {
         assert!(b > a && a > 0, "fill IDs increase and are never 0");
         assert_eq!(
             cache.publish([1; 32], keys(1, 1), fill(b), t0, || true),
-            Publication::Published
+            published()
         );
         assert_eq!(
             cache.publish([1; 32], keys(1, 1), fill(a), t0, || panic!("admitted")),
             Publication::Superseded,
             "an earlier fill never replaces a later one"
         );
-        assert_eq!(cache.resident(&[1; 32], t0).unwrap().fill.unwrap().id, b);
+        let resident = |fp: u8| cache.resident(&[fp; 32], t0).resident;
+        assert_eq!(resident(1).unwrap().fill.unwrap().id, b);
         assert!(!cache.withdraw(&[1; 32], a), "withdrawal is by fill ID");
         assert!(cache.holds_fill(&[1; 32], b));
         assert!(cache.withdraw(&[1; 32], b));
-        assert!(cache.resident(&[1; 32], t0).is_none());
+        assert!(resident(1).is_none());
 
         assert_eq!(
             cache.publish([2; 32], keys(2, 1), fill(a), t0, || false),
             Publication::Refused
         );
-        assert!(cache.resident(&[2; 32], t0).is_none());
+        assert!(resident(2).is_none());
 
-        // Keys inserted outside a fill have none, and a fill replaces them.
+        // Keys inserted outside a fill have none, and a fill replaces them
+        // (no HTTP half to withdraw).
         assert_eq!(cache.insert([3; 32], keys(3, 1), t0), None);
-        assert!(cache.resident(&[3; 32], t0).unwrap().fill.is_none());
+        assert!(resident(3).unwrap().fill.is_none());
         assert_eq!(
             cache.publish([3; 32], keys(3, 1), fill(a), t0, || true),
-            Publication::Published
+            published()
         );
-        assert_eq!(cache.resident(&[3; 32], t0).unwrap().fill, Some(fill(a)));
+        assert_eq!(resident(3).unwrap().fill, Some(fill(a)));
 
         // Publication keeps the bound (three entries here).
-        for fp in [4, 5, 6] {
-            assert_eq!(
+        for fp in [4, 5] {
+            assert!(matches!(
                 cache.publish([fp; 32], keys(u32::from(fp), 1), fill(b), t0, || true),
-                Publication::Published
-            );
+                Publication::Published(_)
+            ));
         }
         assert_eq!(cache.len(), 3);
+    }
+
+    /// Task 5 review R5: a publication returns the earlier fill it replaced
+    /// and the fill it evicted, and a lookup the fill of the expired entry
+    /// it removed, so their HTTP halves can be withdrawn.
+    #[test]
+    fn displaced_fills_are_returned() {
+        let cache = KeyCache::new(cfg());
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let (a, b, c, d) = (
+            cache.reserve_fill_id(),
+            cache.reserve_fill_id(),
+            cache.reserve_fill_id(),
+            cache.reserve_fill_id(),
+        );
+        assert_eq!(
+            cache.publish([1; 32], keys(1, 1), fill(a), t0, || true),
+            published()
+        );
+        assert_eq!(
+            cache.publish([1; 32], keys(1, 1), fill(b), at(1), || true),
+            Publication::Published(Displacement {
+                replaced: Some(Displaced {
+                    fp: [1; 32],
+                    fill: fill(a)
+                }),
+                evicted: None,
+            }),
+            "the replaced fill is returned"
+        );
+        assert_eq!(cache.insert([2; 32], keys(2, 1), at(2)), None);
+        assert_eq!(
+            cache.publish([3; 32], keys(3, 1), fill(c), at(3), || true),
+            published()
+        );
+        // The bound is three: [1; 32] (fill b) is the least recently used.
+        assert_eq!(
+            cache.publish([4; 32], keys(4, 1), fill(d), at(4), || true),
+            Publication::Published(Displacement {
+                replaced: None,
+                evicted: Some(Displaced {
+                    fp: [1; 32],
+                    fill: fill(b)
+                }),
+            }),
+            "the evicted fill is returned"
+        );
+        // An LRU victim inserted outside a fill has no half.
+        let e = cache.reserve_fill_id();
+        assert_eq!(
+            cache.publish([5; 32], keys(5, 1), fill(e), at(5), || true),
+            published(),
+            "keys without a fill displace no half"
+        );
+        // An expired entry removed by a lookup.
+        let lookup = cache.resident(&[3; 32], at(3) + cfg().idle);
+        assert!(lookup.resident.is_none());
+        assert_eq!(
+            lookup.expired,
+            Some(Displaced {
+                fp: [3; 32],
+                fill: fill(c)
+            })
+        );
+        assert!(cache.resident(&[3; 32], at(3)).expired.is_none());
+    }
+
+    /// Task 5 review R2: an account's epoch moves with its own shard's bump
+    /// and with a bump of every account, not with another shard's.
+    #[test]
+    fn account_epochs_are_per_shard() {
+        let cache = KeyCache::new(cfg());
+        let sample = cache.epoch_sample();
+        assert!(cache.account_epoch_unchanged(7, sample));
+        cache.bump_account_epoch(8);
+        assert!(cache.account_epoch_unchanged(7, sample), "another account");
+        assert!(!cache.account_epoch_unchanged(8, sample));
+        assert!(
+            !cache.account_epoch_unchanged(8 + ACCOUNT_EPOCH_SHARDS as u32, sample),
+            "an account of the same shard"
+        );
+        let sample = cache.epoch_sample();
+        assert!(
+            cache.account_epoch_unchanged(8, sample),
+            "a bump counted by the sample"
+        );
+        cache.bump_all_epochs();
+        assert!(!cache.account_epoch_unchanged(7, sample));
+        assert!(!cache.account_epoch_unchanged(8, sample));
+        assert!(cache.account_epoch_unchanged(7, cache.epoch_sample()));
     }
 
     #[test]

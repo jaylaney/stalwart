@@ -386,7 +386,8 @@ fn za_bearer_entry(
 /// a keyed fill between staging the HTTP half and publishing the resident
 /// keys; `FILL_PUBLISHED_PAUSE` after the publication, before its recheck;
 /// and `HIT_PAUSE` in a keyed hit between reading the resident entry and
-/// reading its HTTP half.
+/// reading its HTTP half; `HIT_CHECKED_PAUSE` (task 5 fix wave, review R9)
+/// in a keyed hit after its account check, before its final recheck.
 #[cfg(feature = "test_mode")]
 pub mod za_test {
     use std::sync::{Arc, Mutex};
@@ -422,6 +423,8 @@ pub mod za_test {
 
     pub static HIT_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 
+    pub static HIT_CHECKED_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+
     pub fn set(pause: Option<Arc<Pause>>) {
         *PAUSE.lock().unwrap_or_else(|e| e.into_inner()) = pause;
     }
@@ -450,6 +453,10 @@ pub mod za_test {
 
     pub fn set_hit(pause: Option<Arc<Pause>>) {
         *HIT_PAUSE.lock().unwrap_or_else(|e| e.into_inner()) = pause;
+    }
+
+    pub fn set_hit_checked(pause: Option<Arc<Pause>>) {
+        *HIT_CHECKED_PAUSE.lock().unwrap_or_else(|e| e.into_inner()) = pause;
     }
 
     fn take_for(slot: &Mutex<Option<Arc<Pause>>>, account_id: u32) -> Option<Arc<Pause>> {
@@ -495,6 +502,10 @@ pub mod za_test {
 
     pub(crate) async fn hit_pause_point(account_id: u32) {
         wait_at(&HIT_PAUSE, account_id).await;
+    }
+
+    pub(crate) async fn hit_checked_pause_point(account_id: u32) {
+        wait_at(&HIT_CHECKED_PAUSE, account_id).await;
     }
 
     #[cfg(test)]

@@ -98,7 +98,7 @@ pub(crate) async fn za_keyed_hit(
     let cache = &server.inner.cache;
     let sampled = ZaEpochs::sample(server);
     let fp = cache.za_http_fingerprint(scheme, token);
-    let Some(resident) = cache.za_keys.resident(&fp, Instant::now()) else {
+    let Some(resident) = cache.za_keys.resident(&fp, Instant::now()).resident else {
         return Ok(None);
     };
     // Keys made resident outside a fill pair with no HTTP half.
@@ -159,6 +159,9 @@ pub(crate) async fn za_keyed_hit(
         return Ok(None);
     }
 
+    #[cfg(feature = "test_mode")]
+    crate::auth::authenticate::za_test::hit_checked_pause_point(keys.account_id).await;
+
     // The lookups above awaited: the pair must still be resident and no
     // invalidation may have crossed them.
     if !sampled.current(server)
@@ -200,7 +203,7 @@ pub(crate) async fn za_publish(
     }
     let fill = ZaFill {
         id: cache.za_keys.reserve_fill_id(),
-        account_epoch: sampled.account,
+        epoch: sampled.account,
         grant_epoch: sampled.grant.za_value(),
         credential,
     };
@@ -223,7 +226,7 @@ pub(crate) async fn za_publish(
                     half.account_id == account_id && cache.http_auth.is_live(&half)
                 })
         });
-    if publication != Publication::Published {
+    if !matches!(publication, Publication::Published(_)) {
         // Superseded or refused: withdraw this fill's staged half only.
         cache.http_auth.remove(&lookup);
         return;
