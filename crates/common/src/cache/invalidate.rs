@@ -624,6 +624,7 @@ impl Server {
             .cache
             .account_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.cache.za_keys.bump_all_epochs();
         self.inner.cache.access_tokens.clear();
         self.inner
             .cache
@@ -706,6 +707,7 @@ impl Server {
                     cache
                         .account_epoch
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    cache.za_keys.bump_account_epoch(*id);
                     cache.access_tokens.remove(id);
                     http_auth_accounts.insert(*id);
                     cache.za_keys.remove_account(*id);
@@ -734,6 +736,7 @@ impl Server {
                     cache
                         .account_epoch
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    cache.za_keys.bump_account_epoch(*id);
                     cache.accounts.remove(id);
                     // Zero-access fork: drop HTTP auth here too, or an entry
                     // cached between the AccessToken and Account arms survives.
@@ -829,6 +832,7 @@ impl Server {
 
         if default_role_changed {
             cache.account_epoch.fetch_add(1, Ordering::SeqCst);
+            cache.za_keys.bump_all_epochs();
             cache.access_tokens.clear();
             cache.http_auth.retain(|_| false);
         } else {

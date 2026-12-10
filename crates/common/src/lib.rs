@@ -477,28 +477,36 @@ impl Caches {
         lookup
     }
 
-    /// The account revocation epoch (`account_epoch`).
-    pub fn za_account_epoch(&self) -> u64 {
-        self.account_epoch.load(std::sync::atomic::Ordering::SeqCst)
+    /// Task 5 fix wave, review R5: withdraws the HTTP halves of fills whose
+    /// resident entries a key cache operation replaced or removed, since no
+    /// resident entry reaches them any more.
+    pub fn za_withdraw_displaced(
+        &self,
+        displaced: impl IntoIterator<Item = vault::cache::Displaced>,
+    ) {
+        for vault::cache::Displaced { fp, fill } in displaced {
+            self.http_auth.remove(&self.za_fill_lookup(&fp, &fill));
+        }
+    }
+
+    /// The resident entry under `fp`; an expired entry the lookup removed
+    /// has its HTTP half withdrawn.
+    pub fn za_resident(&self, fp: &[u8; 32]) -> Option<vault::cache::Resident> {
+        let lookup = self.za_keys.resident(fp, std::time::Instant::now());
+        self.za_withdraw_displaced(lookup.expired);
+        lookup.resident
     }
 
     /// The fill resident under the presented credential, if any.
     pub fn za_resident_fill(&self, scheme: &str, token: &str) -> Option<vault::cache::ZaFill> {
-        self.za_keys
-            .resident(
-                &self.za_http_fingerprint(scheme, token),
-                std::time::Instant::now(),
-            )
-            .resident
+        self.za_resident(&self.za_http_fingerprint(scheme, token))
             .and_then(|resident| resident.fill)
     }
 
     /// The lookup key of the HTTP half paired with the resident fill.
     pub fn za_keyed_lookup(&self, scheme: &str, token: &str) -> Option<String> {
         let fp = self.za_http_fingerprint(scheme, token);
-        self.za_keys
-            .resident(&fp, std::time::Instant::now())
-            .resident
+        self.za_resident(&fp)
             .and_then(|resident| resident.fill)
             .map(|fill| self.za_fill_lookup(&fp, &fill))
     }
@@ -509,11 +517,10 @@ impl Caches {
             .and_then(|lookup| self.http_auth.get(&lookup))
     }
 
-    /// Makes `keys` resident under `fp`. An entry evicted to stay within the
-    /// bound leaves its cached authentication behind, but a key account's
-    /// cached authentication is served only while its keys are resident
-    /// (the hit rule in `authenticate_headers`), so a fingerprint still
-    /// authenticates no longer than its keys (spec 5).
+    /// Makes `keys` resident under `fp`, outside a fill (tests only: task 5
+    /// fix wave, review R14). An entry evicted to stay within the bound
+    /// leaves its HTTP half behind, which no resident fill reaches.
+    #[cfg(feature = "test_mode")]
     pub fn za_insert_keys(
         &self,
         fp: [u8; 32],
@@ -524,8 +531,8 @@ impl Caches {
     }
 
     /// Sweep of expired resident keys. A cached authentication whose keys
-    /// are swept is refused on its next hit (see `za_insert_keys`). Returns
-    /// the number of entries removed.
+    /// are swept is refused on its next hit: its HTTP half is reached only
+    /// through its resident fill. Returns the number of entries removed.
     pub fn za_sweep_keys(&self, now: std::time::Instant) -> usize {
         self.za_keys.sweep(now).len()
     }

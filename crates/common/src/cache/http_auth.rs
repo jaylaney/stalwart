@@ -96,6 +96,17 @@ impl HttpAuthEntries {
     }
 }
 
+impl HttpAuthEntries {
+    /// Zero-access fork (task 5 fix wave, review R2): stages the HTTP half
+    /// of a keyed fill that holds no grant scope, without the grant fence
+    /// of `GrantRevocations::insert`; the fill's per-account epoch fences
+    /// it instead.
+    #[inline]
+    pub fn za_stage(&self, lookup: &str, entry: HttpAuthCache) {
+        self.insert(self.key(lookup), entry);
+    }
+}
+
 impl RevocationEpoch {
     /// Zero-access fork (upgrade design, Task 5 wave B): the epoch's value,
     /// part of a keyed HTTP fill's lookup key.

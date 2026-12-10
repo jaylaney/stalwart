@@ -11,9 +11,9 @@
 //! - The resident half (`Caches::za_keys`) sits under the keyed fingerprint
 //!   of the normalized scheme and the exact presented token
 //!   (`Caches::za_http_fingerprint`) and holds the keys and the fill
-//!   (`vault::cache::ZaFill`): a process-local fill ID, the account and grant
-//!   revocation epochs sampled before verification, and the verified
-//!   credential.
+//!   (`vault::cache::ZaFill`): a process-local fill ID, the per-account
+//!   epoch sample and, for a Bearer token, upstream's grant revocation epoch,
+//!   read before verification, and the verified credential.
 //! - The HTTP half is upstream's `HttpAuthCache` entry, unchanged, staged in
 //!   `HttpAuthEntries` under a lookup key derived from the fingerprint, the
 //!   fill ID and the epochs (`Caches::za_fill_lookup`). Only the resident
@@ -27,6 +27,16 @@
 //! from the HTTP half as upstream does, checks the account's generation, and
 //! rechecks the epochs and the pair before it attaches the keys and the
 //! credential. Anything missing, stale or mismatched means a full login.
+//!
+//! The epochs (task 5 fix wave, review R2) are the account's own: the key
+//! cache's per-account epoch (`KeyCache::bump_account_epoch`, advanced by
+//! every invalidation arm that advances `Caches::account_epoch`, per account
+//! or for all), so another account's invalidation crosses no fill or hit.
+//! Only a Bearer fill, whose half holds a grant scope, is also fenced by
+//! upstream's grant revocation epoch, staged through upstream's grant-fenced
+//! insert; a Basic half has no grant and is staged plainly. A fill that
+//! replaces or evicts another, and a lookup that removes an expired entry,
+//! withdraw the displaced fill's HTTP half (review R5).
 
 use common::{
     HttpAuthCache, Server,
@@ -41,7 +51,7 @@ use vault::{
 };
 
 /// The revocation epochs a fill or a hit samples before its lookups: the
-/// account epoch (`Caches::account_epoch`) and upstream's grant epoch.
+/// key cache's per-account epoch sample and upstream's grant epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ZaEpochs {
     account: u64,
@@ -51,16 +61,28 @@ pub(crate) struct ZaEpochs {
 impl ZaEpochs {
     pub(crate) fn sample(server: &Server) -> Self {
         let cache = &server.inner.cache;
-        let grant = cache.grant_revocations.epoch();
+        let account = cache.za_keys.epoch_sample();
         ZaEpochs {
-            account: cache.za_account_epoch(),
-            grant,
+            account,
+            grant: cache.grant_revocations.epoch(),
         }
     }
 
-    fn current(self, server: &Server) -> bool {
-        ZaEpochs::sample(server) == self
+    /// Whether no invalidation of `account_id` began since the sample and,
+    /// for a Bearer credential, upstream's grant epoch has not moved.
+    fn current(self, server: &Server, account_id: u32, credential: &VerifiedCredential) -> bool {
+        let cache = &server.inner.cache;
+        cache
+            .za_keys
+            .account_epoch_unchanged(account_id, self.account)
+            && (!za_grant_fenced(credential) || cache.grant_revocations.epoch() == self.grant)
     }
+}
+
+/// Whether a fill of `credential` holds a grant scope, fenced by upstream's
+/// grant revocation epoch.
+fn za_grant_fenced(credential: &VerifiedCredential) -> bool {
+    matches!(credential, VerifiedCredential::Bearer { .. })
 }
 
 /// Whether the HTTP half matches the credential the fill verified: an app
@@ -98,7 +120,7 @@ pub(crate) async fn za_keyed_hit(
     let cache = &server.inner.cache;
     let sampled = ZaEpochs::sample(server);
     let fp = cache.za_http_fingerprint(scheme, token);
-    let Some(resident) = cache.za_keys.resident(&fp, Instant::now()).resident else {
+    let Some(resident) = cache.za_resident(&fp) else {
         return Ok(None);
     };
     // Keys made resident outside a fill pair with no HTTP half.
@@ -164,7 +186,7 @@ pub(crate) async fn za_keyed_hit(
 
     // The lookups above awaited: the pair must still be resident and no
     // invalidation may have crossed them.
-    if !sampled.current(server)
+    if !sampled.current(server, keys.account_id, &fill.credential)
         || !cache.za_keys.holds_fill(&fp, fill.id)
         || cache.http_auth.get(&lookup).is_none()
     {
@@ -201,19 +223,29 @@ pub(crate) async fn za_publish(
     if entry.account_id != account_id {
         return;
     }
+    let grant_fenced = za_grant_fenced(&credential);
     let fill = ZaFill {
         id: cache.za_keys.reserve_fill_id(),
         epoch: sampled.account,
-        grant_epoch: sampled.grant.za_value(),
+        grant_epoch: if grant_fenced {
+            sampled.grant.za_value()
+        } else {
+            0
+        },
         credential,
     };
     let fp = cache.za_http_fingerprint(scheme, token);
     let lookup = cache.za_fill_lookup(&fp, &fill);
 
-    // Stage the HTTP half (upstream's insert, fenced by the grant epoch).
-    cache
-        .grant_revocations
-        .insert(&cache.http_auth, &lookup, entry, sampled.grant);
+    // Stage the HTTP half: a Bearer half through upstream's insert, fenced
+    // by the grant epoch; a half without a grant scope plainly.
+    if grant_fenced {
+        cache
+            .grant_revocations
+            .insert(&cache.http_auth, &lookup, entry, sampled.grant);
+    } else {
+        cache.http_auth.za_stage(&lookup, entry);
+    }
 
     #[cfg(feature = "test_mode")]
     crate::auth::authenticate::za_test::fill_staged_pause_point(account_id).await;
@@ -221,15 +253,18 @@ pub(crate) async fn za_publish(
     let publication = cache
         .za_keys
         .publish(fp, keys.clone(), fill, Instant::now(), || {
-            sampled.current(server)
+            sampled.current(server, account_id, &credential)
                 && cache.http_auth.get(&lookup).is_some_and(|half| {
                     half.account_id == account_id && cache.http_auth.is_live(&half)
                 })
         });
-    if !matches!(publication, Publication::Published(_)) {
-        // Superseded or refused: withdraw this fill's staged half only.
-        cache.http_auth.remove(&lookup);
-        return;
+    match publication {
+        Publication::Published(displaced) => cache.za_withdraw_displaced(displaced.iter()),
+        Publication::Superseded | Publication::Refused => {
+            // Withdraw this fill's staged half only.
+            cache.http_auth.remove(&lookup);
+            return;
+        }
     }
 
     #[cfg(feature = "test_mode")]
@@ -237,7 +272,7 @@ pub(crate) async fn za_publish(
 
     // An invalidation that crossed the publication: withdraw this fill's
     // halves, never a later fill's.
-    if !sampled.current(server) {
+    if !sampled.current(server, account_id, &credential) {
         cache.za_keys.withdraw(&fp, fill.id);
         cache.http_auth.remove(&lookup);
     }
