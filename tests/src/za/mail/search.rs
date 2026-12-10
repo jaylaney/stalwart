@@ -2210,8 +2210,8 @@ const MIGRATION_OTHER_ID: &str = "migrationneedle-7f3a@mx.otherneedle.example";
 const MIGRATION_PARTIAL: &str = "migrationneedle-7f3a";
 
 /// Search across the 1.2.3 upgrade: the target's term rules (address labels,
-/// exact Message-ID matching, the malformed sent date's fallback to the
-/// arrival time) answer new mail alike for a key and an ordinary account,
+/// Message-ID matching with or without brackets, the malformed sent date's
+/// fallback to the arrival time) answer new mail alike for a key and an ordinary account,
 /// and the key account's shared-store documents still hold ids only.
 async fn upgrade_search_term_parity(test: &mut TestServer, admin: &Account) {
     println!("upgrade_search_term_parity");
@@ -2258,6 +2258,13 @@ async fn upgrade_search_term_parity(test: &mut TestServer, admin: &Account) {
         ][usize::from(yesterday.month) - 1],
         yesterday.year
     );
+    // Upstream's internal search store plans a `KeyValueMatch::Equals` header
+    // leaf from the value's words, exactly as it plans `Contains`
+    // (`Leaf::plan`), so a partial identifier whose words the stored one holds
+    // matches. Keyed resolution always follows the internal store, so with
+    // an external backend only the key account keeps this behaviour (search
+    // design 7.5).
+    let internal = test.server.search_store().internal_fts().is_some();
     let mut partial = Vec::new();
     for account in [&key, &plain] {
         let name = account.name();
@@ -2317,10 +2324,7 @@ async fn upgrade_search_term_parity(test: &mut TestServer, admin: &Account) {
             let wanted = if matches { vec![id.clone()] } else { vec![] };
             assert_eq!(ids, wanted, "{name} {filter}");
         }
-        // A partial identifier: the internal search store plans an exact
-        // key-value leaf from its tokens (`Leaf::plan`), so whether a token
-        // subset of the identifier matches is a property of the backend.
-        // Both account modes must answer it alike.
+        // A partial identifier matches on the internal store, in both modes.
         let reply = account
             .jmap_method_call(
                 "Email/query",
@@ -2333,7 +2337,11 @@ async fn upgrade_search_term_parity(test: &mut TestServer, admin: &Account) {
             )
             .await;
         let ids = reply.ids().map(str::to_string).collect::<Vec<_>>();
-        assert!(ids.is_empty() || ids == [id.clone()], "{name}: {ids:?}");
+        if internal {
+            assert_eq!(ids, [id.clone()], "{name}: a partial identifier");
+        } else {
+            assert!(ids.is_empty() || ids == [id.clone()], "{name}: {ids:?}");
+        }
         partial.push(("jmap", !ids.is_empty()));
 
         // The message delivered first holds UID 1 in a fresh INBOX.
@@ -2371,21 +2379,32 @@ async fn upgrade_search_term_parity(test: &mut TestServer, admin: &Account) {
             "* SEARCH",
         )
         .await;
-        assert!(
-            answer == "* SEARCH" || answer == "* SEARCH 1",
-            "{name}: {answer}"
-        );
+        if internal {
+            assert_eq!(answer, "* SEARCH 1", "{name}: a partial identifier");
+        } else {
+            assert!(
+                answer == "* SEARCH" || answer == "* SEARCH 1",
+                "{name}: {answer}"
+            );
+        }
         partial.push(("imap", answer == "* SEARCH 1"));
         imap.send_ok("LOGOUT").await;
     }
     let (key_partial, plain_partial) = partial.split_at(2);
-    println!("upgrade_search_term_parity: partial identifier matches {key_partial:?}");
-    assert_eq!(
-        key_partial, plain_partial,
-        "the key and the ordinary account answer a partial identifier differently"
+    println!(
+        "upgrade_search_term_parity: partial identifier matches key {key_partial:?} \
+         plain {plain_partial:?}"
     );
+    // Parity holds on the internal store only: an external backend compares
+    // an ordinary account's whole identifier.
+    if internal {
+        assert_eq!(
+            key_partial, plain_partial,
+            "the key and the ordinary account answer a partial identifier differently"
+        );
+    }
 
-    if test.server.search_store().internal_fts().is_some() {
+    if internal {
         let key_id = key.id().document_id();
         let documents = search_keys(test, key_id, SearchIndex::Email).await;
         assert_eq!(documents.document_ids().len(), 2);
