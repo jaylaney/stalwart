@@ -135,7 +135,7 @@ fn h9_a_manifest_without_fill_keeps_its_change_ids() {
 fn f7_newer_format_is_no_map_older_is_loss() {
     let key = ZaSearchKey::new([7; 32]);
     for (version, error) in [
-        (2, ManifestError::NewerFormat(2)),
+        (3, ManifestError::NewerFormat(3)),
         (0, ManifestError::OlderFormat(0)),
     ] {
         let mut bytes = ManifestValue::Index(manifest()).encode(&key);
@@ -297,19 +297,14 @@ fn a_principal_manifest_fill_uses_its_accounts_email_change_id() {
 }
 
 /// The manifest bytes of the released fork (fork-v0.4.0-beta.1, `adb417777`),
-/// a full manifest and its destroying marker, decode to the same values at
-/// HEAD, and HEAD encodes the values to the same bytes (the 1.2.3 upgrade's
-/// persisted-encoding check).
+/// a full manifest and its destroying marker: HEAD writes the same layout
+/// under manifest version 2 (the index re-tagged over the new version byte),
+/// reads the released index only as a stale version 1 index and the released
+/// marker as a marker (the 1.2.3 upgrade's persisted-encoding check).
 #[test]
 fn released_manifest_bytes_decode() {
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-    }
-    fn unhex(text: &str) -> Vec<u8> {
-        (0..text.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
-            .collect()
     }
     let key = ZaSearchKey::new([7; 32]);
     let index = ManifestValue::Index(manifest());
@@ -319,11 +314,31 @@ fn released_manifest_bytes_decode() {
         (&destroying, RELEASED_DESTROYING),
         (&ManifestValue::Index(Manifest::default()), RELEASED_EMPTY),
     ] {
-        assert_eq!(hex(&value.encode(&key)), released, "{value:?}");
-        assert_eq!(
-            ManifestValue::decode(&unhex(released), &key).as_ref(),
-            Ok(value)
-        );
+        let released = unhex_released(released);
+        let written = value.encode(&key);
+        assert_eq!(written.len(), released.len(), "{value:?}");
+        assert_eq!(written[0], 2);
+        let body = match value {
+            ManifestValue::Index(_) => written.len() - blake3::OUT_LEN,
+            ManifestValue::Destroying(_) => written.len(),
+        };
+        assert_eq!(hex(&written[1..body]), hex(&released[1..body]), "{value:?}");
+        assert_eq!(hex(&value.encode_v1(&key)), hex(&released), "{value:?}");
+        match value {
+            ManifestValue::Index(manifest) => {
+                assert_eq!(
+                    ManifestValue::decode(&released, &key),
+                    Err(ManifestError::StaleVersion(1))
+                );
+                assert_eq!(
+                    ManifestValue::decode_stale(&released, &key).as_ref(),
+                    Ok(manifest)
+                );
+            }
+            ManifestValue::Destroying(_) => {
+                assert_eq!(ManifestValue::decode(&released, &key).as_ref(), Ok(value));
+            }
+        }
     }
 }
 
@@ -379,13 +394,28 @@ fn upgrade_manifest_v1_decode() {
         Ok(destroying.clone())
     );
 
-    // A keyed read never returns a v1 index as a current map.
-    for released in [&released_index, &released_empty] {
-        assert!(
-            ManifestValue::decode(released, &key).is_err(),
+    // A keyed read never returns a v1 index as a current map: it is a stale
+    // version, whose original bytes authenticate for the full rebuild.
+    for (released, manifest) in [
+        (&released_index, manifest()),
+        (&released_empty, Manifest::default()),
+    ] {
+        assert_eq!(
+            ManifestValue::decode(released, &key),
+            Err(ManifestError::StaleVersion(1)),
             "a released v1 index decoded as current"
         );
+        assert_eq!(ManifestValue::decode_stale(released, &key), Ok(manifest));
     }
+    // Only an authenticated v1 index is stale input.
+    assert_eq!(
+        ManifestValue::decode_stale(&released_destroying, &key),
+        Err(ManifestError::Parse)
+    );
+    assert_eq!(
+        ManifestValue::decode_stale(&index.encode(&key), &key),
+        Err(ManifestError::Parse)
+    );
 
     // Writes carry the new manifest version, and the version byte is
     // authenticated: relabelling either version without the key fails.
@@ -420,6 +450,10 @@ fn upgrade_manifest_v1_decode() {
         ManifestValue::decode(&released_index, &ZaSearchKey::new([9; 32])),
         Err(ManifestError::Tag)
     );
+    assert_eq!(
+        ManifestValue::decode_stale(&tampered, &key),
+        Err(ManifestError::Tag)
+    );
 
     // A newer, unknown format stays unavailable to this reader.
     let mut newer = written.clone();
@@ -432,6 +466,30 @@ fn upgrade_manifest_v1_decode() {
         ManifestValue::decode_unverified(&newer),
         Err(ManifestError::NewerFormat(3))
     );
+    assert_eq!(
+        ManifestValue::decode_stale(&newer, &key),
+        Err(ManifestError::NewerFormat(3))
+    );
+    let mut older = written.clone();
+    older[0] = 0;
+    assert_eq!(
+        ManifestValue::decode(&older, &key),
+        Err(ManifestError::OlderFormat(0))
+    );
+    // The serialized write carries the new version too.
+    let mut ids = AssignedIds::default();
+    ids.push_change_id(
+        ChangeCounter {
+            account_id: 6,
+            group: SyncCollection::Email.change_group(),
+        },
+        9,
+    );
+    let (serialized, _) =
+        ManifestWrite::for_account(index.clone(), key.clone(), ManifestFill::default(), 6)
+            .serialize_with_ids(&ids)
+            .unwrap();
+    assert_eq!(serialized[0], 2);
 
     // Blob headers stay at version 1, independently of the manifest.
     let header = super::BlobHeader {

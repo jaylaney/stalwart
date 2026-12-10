@@ -24,6 +24,27 @@ account for passkey sign-in and registration, masked-address changes and invitat
 addresses. Run `setup-token` for the account again: it answers a 409 (usually `account already has
 credentials`, or an earlier data blocker) and withdraws the stale record.
 
+Search after the upgrade to Stalwart 1.2.3. 1.2.3 indexes mail differently: an address's local
+part, its domain labels and parent domains are searchable, a Message-ID header search matches the
+exact identifier (with or without angle brackets), and an impossible Date header (such as
+31 February) leaves the sent date unset, so sent-date searches fall back to the arrival time.
+- **Key accounts** need no operator step. Their sealed search index now carries manifest version 2.
+  The first mail request that holds the account's keys finds the 0.4.0-beta.1 index (version 1),
+  rebuilds it under the new rules and removes the old index blobs; until the rebuild's passes
+  finish, content searches answer "unavailable", and clients resync once
+  (`cannotCalculateChanges`). Deleting the account, or running its reindex task, before that
+  request cleans up the old index without the keys.
+- **Ordinary accounts** keep the terms their mail was indexed with until it is reindexed. To make
+  existing mail searchable under the new rules, submit the per-account reindex task
+  (`x:Task/set` creating an `AccountMaintenance` task with `maintenanceType` `reindex`) for each
+  account, wait until every submitted task has finished (none pending, running, retrying or
+  failed), then page through `x:IndexQueueStatus/query` with `index` `email` until a fresh query
+  with `calculateTotal: true` answers `total` 0. Mail delivered after the upgrade is indexed under
+  the new rules either way. The sent-date fallback applies to new mail only: an ordinary message's
+  sent date is stored at delivery.
+- **Rollback.** A 0.4.0-beta.1 binary reads a version 2 index as a newer format: it answers
+  content searches for that account as unavailable and never rebuilds it.
+
 ## 0.4.0-beta.1 — 2026-11-21
 
 Immutable tag: `fork-v0.4.0-beta.1`; GitHub prerelease title `release-0.4.0-beta-1`. A limited

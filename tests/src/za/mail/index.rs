@@ -5435,7 +5435,7 @@ async fn case_f7_newer_format_is_no_map(test: &TestServer, key: &Account) {
     let id = account_id(key);
     let original = manifest_bytes(test, id).await.unwrap();
     let mut newer = original.clone();
-    newer[0] = store::za_search::SEARCH_FORMAT_V1 + 1;
+    newer[0] = store::za_search::SEARCH_MANIFEST_V2 + 1;
     write_manifest_bytes(test, id, Some(newer.clone())).await;
     simulate_restart(test, id).await;
     assert_eq!(
@@ -8132,7 +8132,7 @@ async fn stale_loss(test: &TestServer, account: &Account, v1: &[u8]) -> MapLoss 
         Err(other) => panic!("a v1 index did not read as stale map loss: {other:?}"),
         Ok(_) => panic!("a keyed read served a v1 index as current"),
     };
-    assert_eq!(loss.class().as_str(), "manifest_stale_version");
+    assert_eq!(loss.class(), LossClass::ManifestStaleVersion);
     assert_eq!(loss.raw(), Some(v1));
     // The keyed read classifies; it never rewrites the observed bytes.
     assert_eq!(manifest_bytes(test, id).await.as_deref(), Some(v1));

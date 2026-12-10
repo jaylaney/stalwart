@@ -13,6 +13,7 @@ pub enum LossClass {
     Parse,
     Tag,
     OlderFormat,
+    ManifestStaleVersion,
     Hash,
 }
 
@@ -26,6 +27,7 @@ impl LossClass {
             Self::Parse => "parse",
             Self::Tag => "tag",
             Self::OlderFormat => "older_format",
+            Self::ManifestStaleVersion => "manifest_stale_version",
             Self::Hash => "hash",
         }
     }
