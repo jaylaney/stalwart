@@ -8,8 +8,8 @@ Current execution evidence and limits live in the
 Date: 2026-11-04. Status: revision 39 (2026-12-10), the Stalwart 1.2.3 upgrade.
 Revision 39 writes manifest version 2 (`SEARCH_MANIFEST_V2`), the same layout as
 version 1, so that an index built under the 1.0.3 term and threading rules is
-never served or extended under 1.2.3's (address labels, exact Message-ID
-matching, the rejection of impossible dates). An authenticated version 1 index
+never served or extended under 1.2.3's (address labels, Message-ID
+matching with or without angle brackets, the rejection of impossible dates). An authenticated version 1 index
 is the loss class `manifest_stale_version` and takes the full rebuild of 5.4;
 a version 1 destroying marker stays a marker; keyless reset and destruction read
 either version's inventory (5.4, 5.7). Blob headers stay at version 1.
@@ -1582,7 +1582,11 @@ Principal link scan when the chain cannot be traversed) and the state
 logs. Concurrent first requests converge on one replacement by the
 manifest assertion. Content-only recovery decodes the current index with
 the key and so never writes from a version 1 observation. Version 3 and
-above stay "no map" and unavailable, the bytes unchanged.
+above stay "no map" and unavailable, the bytes unchanged on keyed paths.
+An operator reset or an account destruction reads them without the key as
+unreadable, with no inventory, so it replaces them with an empty version 2
+destroying marker that asserts their hash and takes the Principal link scan
+of 5.7.
 
 **Loss evidence** (P1-STALE-LOSS). A recovery write asserts the exact
 optional raw manifest value for which loss was established. Capture that
@@ -2837,6 +2841,13 @@ apart from the recorded differences:
   only when the insert came first (5.4, H3);
 - a pass's duration, and where its time cap stops it, reveal the
   processing cost of the messages it admitted (section 2, R30, H4);
+- leaf semantics are the internal search store's (`Leaf::plan`) for a
+  key account whatever backend the server's ordinary accounts use, so
+  parity holds on the internal store. With an external search backend
+  (ElasticSearch, MeiliSearch, a SQL full-text store) an ordinary account
+  matches a Message-ID-class header leaf (`Equals`) against the whole
+  identifier, while a key account matches it by the identifier's words,
+  as the internal store does for both (the 1.2.3 upgrade);
 - what 6.4 keeps off at delivery.
 
 Parity is by construction where it matters: the same `index_document`,
@@ -3187,21 +3198,27 @@ and `fence.rs` and `index_task.rs` reach `keymail45` and `plainmail49`):
   a released version 1 index is stale loss on the first keyed request,
   rebuilt at the observed revision plus one and a fresh epoch, its old links
   unlinked, unavailable until the passes finish, one boundary across a
-  restart and across two concurrent clients and a delivery; a newer format
+  restart and across two concurrent clients and a delivery; two first
+  clients forced to collide (hook `SEARCH_REBUILD_CREATE_PAUSE`): one
+  commits at the observed revision plus one, the other loses its assertion
+  and reads the same epoch; a newer format
   stays unavailable with its bytes unchanged; a transient manifest read
   (hook `SEARCH_MANIFEST_FAIL_ONCE`) retries; content-only recovery refuses a
   version 1 observation; the operator reindex resets it keylessly; a broken
   content chain and corrupt version 1 bytes take the scan, a missing thread
-  blob the inventory; deletion before rebuild, populated and empty version 1
-  destroying markers (hook `SEARCH_DESTROY_FAIL_ONCE`) and a parked stale
+  blob the inventory; deletion before rebuild (its version 2 marker carries
+  the version 1 inventory, hook `SEARCH_DESTROY_PAUSE`), a populated version 1
+  destroying marker that unlinks only its inventory (a link only the scan
+  would remove survives the unlink, hook `SEARCH_POST_UNLINK_PAUSE`), an
+  empty one that scans (hook `SEARCH_DESTROY_FAIL_ONCE`) and a parked stale
   rebuild (hook `SEARCH_REBUILD_CREATE_PAUSE`, now also at the stale class)
   losing to destruction leave nothing; and `upgrade_search_term_parity`
   (`tests/src/za/mail/search.rs`) checks address labels, bracketed and exact
-  Message-ID matching with a different-identifier negative control (the
-  internal store plans an exact key-value leaf from its tokens, so a partial
-  identifier that is a token subset is required only to answer alike in both
-  modes) and the malformed sent date's fallback on new mail, alike for a key
-  and an ordinary account,
+  Message-ID matching with a different-identifier negative control, a
+  partial identifier that matches in both modes on the internal store
+  (upstream's internal store plans an `Equals` leaf from the value's words;
+  parity is asserted only there, 7.5) and the malformed sent date's fallback
+  on new mail, alike for a key and an ordinary account,
   with ids-only shared documents for the key account; a blob
   store that times out once (hook `SEARCH_BLOB_FAIL_ONCE`) aborts the
   pass with no index write, its attempt count checkpointed, and the

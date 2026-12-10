@@ -25,9 +25,13 @@ addresses. Run `setup-token` for the account again: it answers a 409 (usually `a
 credentials`, or an earlier data blocker) and withdraws the stale record.
 
 Search after the upgrade to Stalwart 1.2.3. 1.2.3 indexes mail differently: an address's local
-part, its domain labels and parent domains are searchable, a Message-ID header search matches the
-exact identifier (with or without angle brackets), and an impossible Date header (such as
-31 February) leaves the sent date unset, so sent-date searches fall back to the arrival time.
+part, its domain labels and parent domains are searchable; a Message-ID header search matches the
+identifier with or without angle brackets; and an impossible Date header (such as 31 February)
+leaves the sent date unset, so sent-date searches fall back to the arrival time. On the internal
+search store a Message-ID search matches the identifier's words rather than the whole string, so
+a part of an identifier also finds the message; key accounts always match this way. External
+search backends (ElasticSearch, MeiliSearch, a SQL full-text store) compare an ordinary account's
+whole identifier.
 - **Key accounts** need no operator step. Their sealed search index now carries manifest version 2.
   The first mail request that holds the account's keys finds the 0.4.0-beta.1 index (version 1),
   rebuilds it under the new rules and removes the old index blobs; until the rebuild's passes
@@ -35,15 +39,36 @@ exact identifier (with or without angle brackets), and an impossible Date header
   (`cannotCalculateChanges`). Deleting the account, or running its reindex task, before that
   request cleans up the old index without the keys.
 - **Ordinary accounts** keep the terms their mail was indexed with until it is reindexed. To make
-  existing mail searchable under the new rules, submit the per-account reindex task
-  (`x:Task/set` creating an `AccountMaintenance` task with `maintenanceType` `reindex`) for each
-  account, wait until every submitted task has finished (none pending, running, retrying or
-  failed), then page through `x:IndexQueueStatus/query` with `index` `email` until a fresh query
-  with `calculateTotal: true` answers `total` 0. Mail delivered after the upgrade is indexed under
-  the new rules either way. The sent-date fallback applies to new mail only: an ordinary message's
-  sent date is stored at delivery.
-- **Rollback.** A 0.4.0-beta.1 binary reads a version 2 index as a newer format: it answers
-  content searches for that account as unavailable and never rebuilds it.
+  existing mail searchable under the new rules, keep inbound mail and client traffic held, then:
+  1. Submit the per-account reindex task (`x:Task/set` creating an `AccountMaintenance` task with
+     `maintenanceType` `reindex`) for each account, and record each returned task id.
+  2. Wait until every submitted task has finished. A finished maintenance task disappears from
+     the task registry (`x:Task/get` answers `notFound` for its id); there is no "completed"
+     status. A task that is still pending, running, retrying or failed has not finished.
+  3. Page through `x:IndexQueueStatus/query` with `index` `email`. A partition reported
+     `failed` retries with backoff and never finishes on its own: find the cause, fix it, then
+     reset the partition with `x:IndexQueueStatus/set` (status `Running`) and keep waiting.
+  4. Finish when a fresh query with `calculateTotal: true` answers `total` 0. Mail delivered or
+     changed while you check queues new index work, which is why traffic stays held until then.
+
+  Mail delivered after the upgrade is indexed under the new rules either way. On mail delivered
+  before the upgrade the sent-date rule differs by account type. An ordinary account's sent date
+  is stored at delivery, so its old mail keeps the date the old release stored, even after
+  reindexing.
+  A key account's sent date is derived when its index is rebuilt, so its old mail takes the
+  arrival-time fallback once the rebuild has run.
+- **Rollback.** Once the candidate has started, rollback means restoring the completed
+  pre-upgrade snapshot together with the matching 0.4.0-beta.1 binary and configuration. Running
+  a 0.4.0-beta.1 binary on a store that 1.2.3 has written is not a rollback:
+  - A key account whose index 1.2.3 rebuilt (version 2) cannot read its mail under the old
+    binary. The old binary reads version 2 as a newer format and never rebuilds it, so every
+    request that needs the validated index is refused: JMAP `Email/get`, `Email/query`,
+    `Email/changes`, `Thread/get`, `Mailbox/get`, `SearchSnippet/get`, `Blob/get` and the
+    `EmailSubmission` methods, and IMAP `FETCH` and `SEARCH` (`NO [UNAVAILABLE]`).
+  - The emergency remedy is the per-account reindex task run under the old binary for each such
+    account. It resets the index without the keys, and the next request that holds the keys
+    rebuilds it as version 1.
+  - A cluster that mixes 0.4.0-beta.1 and 1.2.3 nodes is unsupported.
 
 ## 0.4.0-beta.1 — 2026-11-21
 
