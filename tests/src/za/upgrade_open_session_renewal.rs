@@ -68,6 +68,9 @@ const ZERO_TARGET: &str = "upgrade-auth-zero-target@example.com";
 const ZERO_PLAIN: &str = "upgrade-auth-zero-plain@example.com";
 const KEY_VAULT_ERROR: &str = "upgrade-auth-vaulterr-key@example.com";
 const PLAIN_VAULT_ERROR: &str = "upgrade-auth-vaulterr-plain@example.com";
+const ZERO_FAULT: &str = "upgrade-auth-zerofault-target@example.com";
+const KEY_OPERATION: &str = "upgrade-auth-oprenew-key@example.com";
+const PLAIN_OPERATION: &str = "upgrade-auth-oprenew-plain@example.com";
 
 const NEW: &str = "upgrade auth renewal passphrase 2 kestrel";
 const NEW2: &str = "upgrade auth renewal passphrase 3 heron";
@@ -475,7 +478,9 @@ pub async fn test(test: &mut TestServer) {
     fork_bearer(test).await;
     restrictions(test).await;
     version_zero(test).await;
+    version_zero_lookup_error(test).await;
     transient_vault(test).await;
+    operation_renewal(test).await;
     let mismatches = std::mem::take(&mut *MISMATCHES.lock().unwrap());
     assert!(mismatches.is_empty(), "{mismatches:#?}");
 }
@@ -956,6 +961,80 @@ async fn version_zero(test: &mut TestServer) {
     admin.destroy_account(plain).await;
 }
 
+/// The lines an IMAP session writes until `tag`'s answer, a BYE, or its
+/// connection's end (`None`), the last included.
+async fn imap_answer(conn: &mut Conn, tag: &str) -> Vec<Option<String>> {
+    let mut lines = Vec::new();
+    loop {
+        let line = conn.line().await;
+        let last = line
+            .as_ref()
+            .is_none_or(|line| line.starts_with(tag) || line.starts_with("* BYE"));
+        lines.push(line);
+        if last {
+            return lines;
+        }
+    }
+}
+
+/// Task 5 fix wave 2, F1: the version-zero rule's account lookup fails for
+/// a keyless session (a pre-setup master-user session): the command is
+/// answered with the error, unserved and without closing the session, and
+/// its token stays unrenewed, so the next command looks the account up
+/// again and is refused (the session closes). The fault hits the lookup's
+/// own vault read: both caches are cold, so the renewal reads the vault
+/// twice, at the account token's load and at the account's load, and the
+/// second fails.
+async fn version_zero_lookup_error(test: &mut TestServer) {
+    println!("  version_zero_lookup_error");
+    let admin = test.account(MASTER).clone();
+    let mut target = admin
+        .create_passwordless_user_account(ZERO_FAULT, STRONG, "Zero fault", &[], permissions())
+        .await;
+    let id = target.id().document_id();
+    let master = format!("{ZERO_FAULT}%{MASTER}");
+    let mut session = Session::open(
+        Imap,
+        &Login::Basic(&master, MASTER_SECRET),
+        ZERO_FAULT,
+        "pre-setup lookup error",
+    )
+    .await;
+    expect(
+        std::slice::from_mut(&mut session),
+        true,
+        "a pre-setup master-user login",
+    )
+    .await;
+
+    let token = za_setup_token(&admin, ZERO_FAULT).await;
+    target.recovery_key = Some(za_setup(ZERO_FAULT, &token, STRONG).await);
+    test.insert_account(target.clone());
+    test.server.invalidate_local_caches(&[
+        CacheInvalidation::AccessToken(id),
+        CacheInvalidation::Account(id),
+    ]);
+    let fault = VaultReadFailOnce::after(id, 1);
+    session.conn.send("z1 NOOP\r\n").await;
+    let lines = imap_answer(&mut session.conn, "z1 ").await;
+    check(
+        matches!(lines.last(), Some(Some(line)) if line.starts_with("z1 ") && !line.starts_with("z1 OK")),
+        format!("a version-zero lookup error answered {lines:?}"),
+    );
+    check(
+        !fault.is_armed(),
+        "the version-zero lookup's vault read took no fault".to_string(),
+    );
+    drop(fault);
+    expect(
+        std::slice::from_mut(&mut session),
+        false,
+        "the command after a version-zero lookup error",
+    )
+    .await;
+    drop(session);
+}
+
 /// Task 5 fix wave, review R1 and R10 (owner decision A4, outcome-note item
 /// 1059): a transient vault error during a key account's renewal ends the
 /// session, fail closed, on IMAP, POP3, ManageSieve and SMTP submission, and
@@ -1044,5 +1123,72 @@ async fn transient_vault(test: &mut TestServer) {
     );
     drop(fault);
     drop(sessions);
+    test.account(MASTER).destroy_account(plain).await;
+}
+
+/// Task 5 fix wave 2, F2: an IMAP operation that renews the session's token
+/// on its own (CREATE's mailbox refresh), while the token is current so the
+/// access check takes upstream's fast path, meets a transient vault error:
+/// a key account's session ends (a BYE, then the connection's end) and its
+/// keys drop. The ordinary control reads no vault record, so the fault
+/// stays armed and CREATE is served (upstream).
+async fn operation_renewal(test: &mut TestServer) {
+    println!("  operation_renewal");
+    let account = key_account(test, KEY_OPERATION).await;
+    let id = account.id().document_id();
+    let plain = plain_account(test, PLAIN_OPERATION).await;
+    let plain_id = plain.id().document_id();
+
+    for (name, secret, account_id, is_key) in [
+        (KEY_OPERATION, STRONG, id, true),
+        (PLAIN_OPERATION, PLAIN_SECRET, plain_id, false),
+    ] {
+        let mut session =
+            Session::open(Imap, &Login::Basic(name, secret), name, "operation renewal").await;
+        // The login's first command renews it, so the token is current.
+        expect(
+            std::slice::from_mut(&mut session),
+            true,
+            "an operation session's first command",
+        )
+        .await;
+        let fault = VaultReadFailOnce::new(account_id);
+        session.conn.send("o1 CREATE \"upgrade-oprenew\"\r\n").await;
+        let mut lines = imap_answer(&mut session.conn, "o1 ").await;
+        if is_key {
+            if matches!(lines.last(), Some(Some(line)) if line.starts_with("* BYE")) {
+                lines.push(session.conn.line().await);
+            }
+            check(
+                matches!(
+                    lines.as_slice(),
+                    [.., Some(bye), None] if bye.starts_with("* BYE Account access changed")
+                ) && !lines.iter().flatten().any(|line| line.starts_with("o1 ")),
+                format!("a key account's refused CREATE renewal wrote {lines:?}"),
+            );
+            check(
+                !fault.is_armed(),
+                "a key account's CREATE read no vault record".to_string(),
+            );
+            drop(fault);
+            drop(session);
+            assert_keys_dropped(test, id, "a refused operation renewal").await;
+        } else {
+            check(
+                matches!(lines.last(), Some(Some(line)) if line.starts_with("o1 OK")),
+                format!("an ordinary CREATE with a vault fault armed answered {lines:?}"),
+            );
+            check(
+                fault.is_armed(),
+                "an ordinary account's CREATE read a vault record".to_string(),
+            );
+            drop(fault);
+            session
+                .conn
+                .exchange("o2 DELETE \"upgrade-oprenew\"\r\n", "o2 OK")
+                .await;
+            drop(session);
+        }
+    }
     test.account(MASTER).destroy_account(plain).await;
 }

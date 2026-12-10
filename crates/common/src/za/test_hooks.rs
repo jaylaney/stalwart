@@ -74,11 +74,14 @@
 //!   push subscription, before a request's renewal and before a push
 //!   flush's currency test; in the EventSource stream after a wake and
 //!   before its renewal (`jmap::websocket::stream`, `jmap::api::event_source`).
-//! - `VAULT_READ_FAIL_ONCE` (task 5 fix wave, review R10): the account's
-//!   next vault record read (`Server::za_vault_record`) fails once with a
-//!   store error, keyed by the account; set it through the restoring guard
-//!   `VaultReadFailOnce`. A renewal then meets a transient vault error,
-//!   whether at the account token's load or at the renewal check's read.
+//! - `VAULT_READ_FAIL_ONCE` (task 5 fix wave, review R10): one vault record
+//!   read (`Server::za_vault_record`) of the account fails with a store
+//!   error, keyed by the account: its next read, or (fix wave 2, F1) the
+//!   read after a given number of its reads passed. Set it through the
+//!   disarming guard `VaultReadFailOnce`, which refuses a second arming
+//!   while one is active (F8). A renewal then meets a transient vault error,
+//!   whether at the account token's load, at the account's load or at the
+//!   renewal check's read.
 //! - `RENEWAL_CHECK_PAUSE` (task 5 fix wave, review R8): in
 //!   `Server::za_renewal_check`, after upstream's renewal and before the
 //!   vault record is read, keyed by the account.
@@ -334,29 +337,45 @@ pub static IMIP_SUBMIT_FAIL_ONCE: Mutex<Option<u32>> = Mutex::new(None);
 /// The account whose next pin-state read fails.
 pub static PIN_READ_FAIL_ONCE: Mutex<Option<u32>> = Mutex::new(None);
 
-/// The account whose next vault record read fails.
-pub static VAULT_READ_FAIL_ONCE: Mutex<Option<u32>> = Mutex::new(None);
+/// The account one of whose vault record reads fails, and how many of its
+/// reads pass before that one.
+pub static VAULT_READ_FAIL_ONCE: Mutex<Option<(u32, u32)>> = Mutex::new(None);
 
-/// Arms `VAULT_READ_FAIL_ONCE` for `account_id` for the guard's lifetime:
-/// the account's next vault record read fails once; the drop disarms it if
-/// no read took it, also when the test panics.
+/// Arms `VAULT_READ_FAIL_ONCE` for `account_id` for the guard's lifetime: a
+/// disarming guard, not a restoring one. One slot serves every account, so
+/// arming while another guard's failure is still armed panics (task 5 fix
+/// wave 2, F8) rather than silently replacing it; the drop disarms the
+/// guard's own failure if no read took it, also when the test panics.
 #[must_use = "dropping the guard disarms VAULT_READ_FAIL_ONCE"]
 pub struct VaultReadFailOnce(u32);
 
 impl VaultReadFailOnce {
+    /// The account's next vault record read fails.
     pub fn new(account_id: u32) -> Self {
-        *VAULT_READ_FAIL_ONCE
+        Self::after(account_id, 0)
+    }
+
+    /// The account's vault record read after `skip` of its reads passed
+    /// fails (task 5 fix wave 2, F1).
+    pub fn after(account_id: u32, skip: u32) -> Self {
+        let mut slot = VAULT_READ_FAIL_ONCE
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(account_id);
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(
+            slot.is_none(),
+            "VAULT_READ_FAIL_ONCE is already armed: {:?}",
+            *slot
+        );
+        *slot = Some((account_id, skip));
         VaultReadFailOnce(account_id)
     }
 
     /// Whether the armed failure is still waiting for a read.
     pub fn is_armed(&self) -> bool {
-        *VAULT_READ_FAIL_ONCE
+        VAULT_READ_FAIL_ONCE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            == Some(self.0)
+            .is_some_and(|(account_id, _)| account_id == self.0)
     }
 }
 
@@ -365,7 +384,7 @@ impl Drop for VaultReadFailOnce {
         let mut slot = VAULT_READ_FAIL_ONCE
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if *slot == Some(self.0) {
+        if slot.is_some_and(|(account_id, _)| account_id == self.0) {
             *slot = None;
         }
     }
@@ -929,9 +948,23 @@ pub fn take_pin_read_fail(account_id: u32) -> bool {
     take_flag(&PIN_READ_FAIL_ONCE, account_id)
 }
 
-/// Whether the account's vault record read must fail now; clears the flag.
+/// Whether the account's vault record read must fail now; clears the slot
+/// when it does, and counts a read that passes before it.
 pub fn take_vault_read_fail(account_id: u32) -> bool {
-    take_flag(&VAULT_READ_FAIL_ONCE, account_id)
+    let mut slot = VAULT_READ_FAIL_ONCE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match *slot {
+        Some((armed, 0)) if armed == account_id => {
+            *slot = None;
+            true
+        }
+        Some((armed, skip)) if armed == account_id => {
+            *slot = Some((armed, skip - 1));
+            false
+        }
+        _ => false,
+    }
 }
 
 /// Whether the next token-record removal for this account must fail.

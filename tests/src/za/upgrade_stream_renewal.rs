@@ -831,6 +831,40 @@ async fn idle(test: &mut TestServer) {
     .await;
     drop(conn);
     assert_keys_dropped(test, id, "a wake holding a buffered change").await;
+
+    // Task 5 fix wave 2, F7 (review R3): DONE keeps its checked renewal as
+    // the session's token, so the next command takes upstream's fast path
+    // and never reaches the renewal check (its pause stays unclaimed).
+    let mut conn = imap_login(IDLE_KEY, NEW3).await;
+    idle_on(&mut conn).await;
+    invalidate(test, id);
+    conn.send("DONE\r\n").await;
+    conn.until(&["a3 OK"]).await;
+    let pause = Arc::new(test_hooks::Pause::new(id));
+    test_hooks::set_renewal_check_pause(Some(pause.clone()));
+    conn.send("a4 NOOP\r\n").await;
+    let renewed = tokio::select! {
+        _ = pause.arrived.notified() => true,
+        line = conn.until(&["a4 "]) => {
+            check(
+                line.starts_with("a4 OK"),
+                format!("the command after DONE answered {line:?}"),
+            );
+            false
+        }
+    };
+    test_hooks::set_renewal_check_pause(None);
+    if renewed {
+        pause.release.notify_one();
+        conn.until(&["a4 "]).await;
+    }
+    check(
+        !renewed,
+        "the command after DONE renewed again: DONE's checked renewal was not kept",
+    );
+    conn.exchange("a5 LOGOUT\r\n", "* BYE").await;
+    drop(conn);
+    assert_keys_dropped(test, id, "a logout after DONE").await;
 }
 
 /// Task 5 fix wave, review R10: a transient vault error at a stream's
