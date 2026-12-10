@@ -89,6 +89,8 @@ pub struct SessionData<T: SessionStream> {
     pub state: AtomicU32,
     pub remote_addr: IpAddr,
     pub in_flight: Option<InFlight>,
+    /// Task 5 fix wave 2, F2: a key account's renewal was refused here.
+    pub za_refused: std::sync::atomic::AtomicBool,
 }
 
 pub struct SelectedMailbox {
@@ -310,6 +312,10 @@ impl<T: SessionStream> SessionData<T> {
                     trc::EventType::Auth(_) | trc::EventType::Security(_)
                 ) =>
             {
+                // Task 5 fix wave 2, F2: a key account's refusal ends the session.
+                if self.access_token.za_credential().is_some() {
+                    return Err(self.za_end_refused(err).await);
+                }
                 Err(trc::ImapEvent::Error
                     .into_err()
                     .details("Account access changed.")
@@ -323,6 +329,7 @@ impl<T: SessionStream> SessionData<T> {
         &self,
         access_token: &AccessToken,
     ) -> trc::Result<Option<AccessToken>> {
+        self.za_assert_not_refused()?;
         if self.server.is_access_token_current(access_token) {
             return Ok(None);
         }
@@ -370,6 +377,7 @@ impl<T: SessionStream> SessionData<T> {
             in_flight: self.in_flight,
             access_token: self.access_token,
             remote_addr: self.remote_addr,
+            za_refused: self.za_refused,
         }
     }
 }

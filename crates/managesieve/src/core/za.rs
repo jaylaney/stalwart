@@ -6,11 +6,13 @@
 
 //! Upgrade design, "Credentials and open sessions", ruling R48 (Task 5,
 //! wave C): an authenticated read is traced only while the session's token
-//! is current. After any invalidation or eviction the whole read and the
-//! parser diagnostics written before its command renews the token are
-//! traced redacted until a command renews the token or the renewal closes
-//! the session; raw output written after that renewal is traced as upstream
-//! traces it (task 5 fix wave, review R11).
+//! is current. `za_note_read` decides it once per read, when the read
+//! arrives, and nothing clears it before the next read, a successful
+//! renewal included. Every byte the session writes goes through
+//! `Session::write` (and its BAD errors through `Session::write_error`), so
+//! after a stale read the raw input and all output written while that read
+//! is processed, before and after its command's renewal alike, are traced
+//! redacted, until the next read finds the token current.
 
 use super::{Session, State};
 use tokio::io::{AsyncRead, AsyncWrite};

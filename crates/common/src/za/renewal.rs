@@ -121,11 +121,6 @@ impl AccessToken {
         self.za_session.fast_path_allowed()
     }
 
-    /// Whether a long-lived stream (a JMAP WebSocket) ends on this renewal
-    /// error: upstream ends it on an `Auth` or `Security` error; a key
-    /// account's login, which carries its verifying credential, also on
-    /// any other error, so a renewal that could not be checked never lets
-    /// a dispatch or a push through (fail closed).
     /// Task 5 fix wave, review R1: the outcome of a renewal of this token.
     /// For a key account's login, which carries its verifying credential,
     /// an error that is not already `Auth` or `Security` (a transient vault
@@ -147,6 +142,11 @@ impl AccessToken {
         }
     }
 
+    /// Whether a long-lived stream (a JMAP WebSocket) ends on this renewal
+    /// error: upstream ends it on an `Auth` or `Security` error; a key
+    /// account's login, which carries its verifying credential, also on
+    /// any other error, so a renewal that could not be checked never lets
+    /// a dispatch or a push through (fail closed).
     pub fn za_stream_refused(&self, err: &trc::Error) -> bool {
         matches!(
             err.as_ref(),
@@ -175,8 +175,9 @@ impl Server {
         // account's setup. Only a token whose version moved from zero looks
         // the account up, and only a lookup that says key account refuses
         // (task 5 fix wave, review R6). A failed lookup refuses a login that
-        // carries a credential (fail closed); one without a credential takes
-        // upstream's path, which never looked the account up.
+        // carries a credential (fail closed). For one without a credential
+        // it is returned unchanged (fix wave 2, F1): no renewal, so the
+        // session's token stays stale and its next command looks again.
         if session.admitted_version == 0 && renewed.credential_version() != 0 {
             match self.account(account_id).await {
                 Ok(account) if account.is_key_account() => {
@@ -185,10 +186,11 @@ impl Server {
                         "session admitted before the account's setup",
                     ));
                 }
+                Ok(_) => (),
                 Err(err) if session.credential.is_some() => {
                     return Err(refusal(account_id, "account lookup failed").caused_by(err));
                 }
-                Ok(_) | Err(_) => (),
+                Err(err) => return Err(err),
             }
         }
 
