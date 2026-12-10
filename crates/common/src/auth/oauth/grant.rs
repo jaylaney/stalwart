@@ -223,6 +223,16 @@ impl Server {
         access_token: &AccessToken,
         remote_ip: StdIpAddr,
     ) -> trc::Result<AccessToken> {
+        // Upgrade design (Task 5 fix wave, R1): a key account's renewal fails closed.
+        access_token
+            .za_renewal_outcome(self.renew_access_token_inner(access_token, remote_ip).await)
+    }
+
+    async fn renew_access_token_inner(
+        &self,
+        access_token: &AccessToken,
+        remote_ip: StdIpAddr,
+    ) -> trc::Result<AccessToken> {
         let account_id = access_token.account_id();
         let epoch = self.inner.cache.grant_revocations.epoch();
         let inner = self.access_token(account_id).await?;
@@ -241,10 +251,26 @@ impl Server {
                     .za_carry_impersonation(access_token)
             })?;
         // Upgrade design: renewal from the verifying credential.
-        self.za_renewal_check(renewed).await
+        self.za_renewal_check(
+            renewed,
+            access_token.token_scope().and_then(TokenScope::grant_id),
+        )
+        .await
     }
 
     pub async fn refresh_access_token(
+        &self,
+        access_token: &AccessToken,
+        remote_ip: StdIpAddr,
+    ) -> trc::Result<Option<AccessToken>> {
+        // Upgrade design (Task 5 fix wave, R1): a key account's renewal fails closed.
+        access_token.za_renewal_outcome(
+            self.refresh_access_token_inner(access_token, remote_ip)
+                .await,
+        )
+    }
+
+    async fn refresh_access_token_inner(
         &self,
         access_token: &AccessToken,
         remote_ip: StdIpAddr,
@@ -270,7 +296,7 @@ impl Server {
                 .renew_session(inner, access_token.token_scope(), remote_ip)?
                 .za_carry_impersonation(access_token);
             // Upgrade design: renewal from the verifying credential.
-            self.za_renewal_check(renewed).await.map(Some)
+            self.za_renewal_check(renewed, None).await.map(Some)
         }
     }
 

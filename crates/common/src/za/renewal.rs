@@ -22,6 +22,10 @@
 //! - any key-account session whose vault record is missing, unreadable or
 //!   unusable (fail closed).
 //!
+//! Any other error of a key account's renewal (the account token's load,
+//! which reads the vault record, or the grant's scope) is a refusal too
+//! (`za_renewal_outcome`, task 5 fix wave R1): fail closed.
+//!
 //! A refusal is an `Auth` error, which every session's access check turns
 //! into its close (and so its keys' release). The shared account-token
 //! cache never supplies provenance: it lives on the per-login token only.
@@ -122,6 +126,27 @@ impl AccessToken {
     /// account's login, which carries its verifying credential, also on
     /// any other error, so a renewal that could not be checked never lets
     /// a dispatch or a push through (fail closed).
+    /// Task 5 fix wave, review R1: the outcome of a renewal of this token.
+    /// For a key account's login, which carries its verifying credential,
+    /// an error that is not already `Auth` or `Security` (a transient vault
+    /// or grant read, say) becomes a refusal, so the session closes (fail
+    /// closed, owner decision A4); a login without a credential keeps
+    /// upstream's handling.
+    pub fn za_renewal_outcome<T>(&self, result: trc::Result<T>) -> trc::Result<T> {
+        match result {
+            Err(err)
+                if self.za_session.credential.is_some()
+                    && !matches!(
+                        err.as_ref(),
+                        trc::EventType::Auth(_) | trc::EventType::Security(_)
+                    ) =>
+            {
+                Err(refusal(self.account_id(), "renewal unreadable").caused_by(err))
+            }
+            result => result,
+        }
+    }
+
     pub fn za_stream_refused(&self, err: &trc::Error) -> bool {
         matches!(
             err.as_ref(),
@@ -134,27 +159,37 @@ impl Server {
     /// The fork's renewal rules, applied to `renewed`, a token upstream's
     /// `renew_session` produced from a session's token (whose provenance it
     /// carries). The account inner was loaded before this call, so a vault
-    /// write that committed before it is seen here.
-    pub async fn za_renewal_check(&self, mut renewed: AccessToken) -> trc::Result<AccessToken> {
+    /// write that committed before it is seen here. `fresh_grant` names the
+    /// grant whose scope the renewal itself just read into `renewed` (task 5
+    /// fix wave, review R12), so a bearer's check does not read it again.
+    pub async fn za_renewal_check(
+        &self,
+        mut renewed: AccessToken,
+        fresh_grant: Option<u64>,
+    ) -> trc::Result<AccessToken> {
         let account_id = renewed.account_id();
         let session = renewed.za_session;
 
         // Version zero: Setup requires an account without credentials, and
         // D19 is never 0, so a login admitted at version zero predates the
         // account's setup. Only a token whose version moved from zero looks
-        // the account up; a failed lookup refuses (fail closed).
-        if session.admitted_version == 0
-            && renewed.credential_version() != 0
-            && self
-                .account(account_id)
-                .await
-                .map_err(|err| refusal(account_id, "account lookup failed").caused_by(err))?
-                .is_key_account()
-        {
-            return Err(refusal(
-                account_id,
-                "session admitted before the account's setup",
-            ));
+        // the account up, and only a lookup that says key account refuses
+        // (task 5 fix wave, review R6). A failed lookup refuses a login that
+        // carries a credential (fail closed); one without a credential takes
+        // upstream's path, which never looked the account up.
+        if session.admitted_version == 0 && renewed.credential_version() != 0 {
+            match self.account(account_id).await {
+                Ok(account) if account.is_key_account() => {
+                    return Err(refusal(
+                        account_id,
+                        "session admitted before the account's setup",
+                    ));
+                }
+                Err(err) if session.credential.is_some() => {
+                    return Err(refusal(account_id, "account lookup failed").caused_by(err));
+                }
+                Ok(_) | Err(_) => (),
+            }
         }
 
         let Some(credential) = session.credential else {
@@ -209,18 +244,21 @@ impl Server {
                 if credential_version != binding {
                     return Err(refusal(account_id, "bearer credential version changed"));
                 }
-                // The grant's current scope; a revoked grant refuses.
-                let scope = self
-                    .oauth_grant_scope(grant_id, account_id)
-                    .await
-                    .map_err(|err| {
-                        if matches!(err.as_ref(), trc::EventType::Auth(_)) {
-                            err
-                        } else {
-                            refusal(account_id, "grant unreadable").caused_by(err)
-                        }
-                    })?;
-                renewed = renewed.with_token_scope(Some(scope));
+                // The grant's current scope, unless the renewal just read it;
+                // a revoked grant refuses.
+                if fresh_grant != Some(grant_id) {
+                    let scope =
+                        self.oauth_grant_scope(grant_id, account_id)
+                            .await
+                            .map_err(|err| {
+                                if matches!(err.as_ref(), trc::EventType::Auth(_)) {
+                                    err
+                                } else {
+                                    refusal(account_id, "grant unreadable").caused_by(err)
+                                }
+                            })?;
+                    renewed = renewed.with_token_scope(Some(scope));
+                }
             }
         }
 
@@ -390,6 +428,32 @@ mod tests {
         let keyed = ordinary.with_za_credential(PRIMARY);
         assert!(keyed.za_stream_refused(&auth));
         assert!(keyed.za_stream_refused(&store), "fail closed");
+    }
+
+    /// Task 5 fix wave, review R1: a key account's renewal error that is
+    /// not already `Auth` or `Security` becomes a refusal; a login without
+    /// a credential keeps upstream's error.
+    #[test]
+    fn a_credential_renewal_fails_closed() {
+        let store = || trc::StoreEvent::UnexpectedError.into_err();
+        let kind = |result: trc::Result<()>| *result.unwrap_err().as_ref();
+        let ordinary = AccessToken::new(inner(5, 3), IP).unwrap();
+        assert_eq!(
+            kind(ordinary.za_renewal_outcome(Err(store()))),
+            trc::EventType::Store(trc::StoreEvent::UnexpectedError),
+            "upstream's path"
+        );
+        let keyed = ordinary.with_za_credential(PRIMARY);
+        assert_eq!(
+            kind(keyed.za_renewal_outcome(Err(store()))),
+            trc::EventType::Auth(trc::AuthEvent::Failed),
+            "fail closed"
+        );
+        assert_eq!(
+            kind(keyed.za_renewal_outcome(Err(trc::SecurityEvent::Unauthorized.into_err()))),
+            trc::EventType::Security(trc::SecurityEvent::Unauthorized)
+        );
+        assert!(keyed.za_renewal_outcome(Ok(())).is_ok());
     }
 
     #[test]
