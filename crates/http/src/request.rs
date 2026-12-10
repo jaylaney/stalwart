@@ -423,10 +423,12 @@ impl ParseHttp for Server {
                             access_token.assert_allows_oauth_scopes(OAuthScopes::INTEROPERABLE)?;
 
                         // A stream outlives the key residency bound (spec 5);
-                        // admitted from its verifying credential (Task 5).
+                        // admitted from its verifying credential (Task 5), its
+                        // renewed OAuth scope checked again (fix wave, R13).
                         let access_token = self
                             .za_stream_admit(access_token.without_session_keys(), session.remote_ip)
-                            .await?;
+                            .await?
+                            .assert_allows_oauth_scopes(OAuthScopes::INTEROPERABLE)?;
                         return self
                             .handle_event_source(req, access_token, epoch, session.remote_ip)
                             .await;
@@ -442,10 +444,12 @@ impl ParseHttp for Server {
                             access_token.assert_allows_oauth_scopes(OAuthScopes::INTEROPERABLE)?;
 
                         // A WebSocket outlives the key residency bound (spec 5);
-                        // admitted from its verifying credential (Task 5).
+                        // admitted from its verifying credential (Task 5), its
+                        // renewed OAuth scope checked again (fix wave, R13).
                         let access_token = self
                             .za_stream_admit(access_token.without_session_keys(), session.remote_ip)
-                            .await?;
+                            .await?
+                            .assert_allows_oauth_scopes(OAuthScopes::INTEROPERABLE)?;
                         return self
                             .upgrade_websocket_connection(req, access_token, epoch, session)
                             .await;
