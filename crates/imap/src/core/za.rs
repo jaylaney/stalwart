@@ -65,11 +65,26 @@ impl<T: SessionStream> SessionData<T> {
 /// Upgrade design, "Credentials and open sessions", ruling R48 (Task 5,
 /// wave C): an authenticated read is traced only while the session's token
 /// is current. After any invalidation or eviction the whole read (each
-/// fragment, every pipelined command, a decompressed COMPRESS read) and
-/// the raw output and parser diagnostics written while it is processed are
-/// traced redacted, until a command renews the token or the renewal closes
-/// the session.
+/// fragment, every pipelined command, a decompressed COMPRESS read) and the
+/// parser diagnostics written before its command renews the token are traced
+/// redacted, until a command renews the token or the renewal closes the
+/// session. Raw output written after that renewal is traced as upstream
+/// traces it (task 5 fix wave, review R11).
 impl<T: SessionStream> Session<T> {
+    /// Task 5 fix wave, review R3: keeps a renewal that IDLE checked (at a
+    /// wake or at DONE) as the session's token, so the next command takes
+    /// upstream's fast path instead of renewing again. As upstream's
+    /// `is_allowed` stores its renewal, only while the session holds the
+    /// data's sole reference.
+    pub(crate) fn za_keep_renewed(&mut self, renewed: Option<AccessToken>) {
+        if let Some(renewed) = renewed
+            && let State::Authenticated { data } | State::Selected { data, .. } = &mut self.state
+            && let Some(data) = std::sync::Arc::get_mut(data)
+        {
+            data.access_token = renewed;
+        }
+    }
+
     /// Notes, once per read, whether the session's token is stale.
     pub(crate) fn za_note_read(&mut self) {
         self.za_stale_read = match &self.state {

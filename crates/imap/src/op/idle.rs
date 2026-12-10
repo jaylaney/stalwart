@@ -142,7 +142,7 @@ impl<T: SessionStream> Session<T> {
                             window[3] = byte[0];
                             if &window == b"DONE" {
                                 // Task 5: no deferred output or completion past a refused renewal.
-                                data.assert_session_access(idle_token.as_ref().unwrap_or(&data.access_token)).await.map_err(|err| err.id(request.tag.clone()))?;
+                                let renewed = data.assert_session_access(idle_token.as_ref().unwrap_or(&data.access_token)).await.map_err(|err| err.id(request.tag.clone()))?.or(idle_token.take());
                                 if schedule.is_deferred()
                                     && let Err(err) = data.write_changes(mailbox.as_ref(), true, ViewSync::Skip, use_vanished, is_condstore, is_uidonly, is_rev2, is_utf8, is_objectid).await
                                 {
@@ -152,6 +152,9 @@ impl<T: SessionStream> Session<T> {
                                     mailbox.take_unconfirmed_exists();
                                 }
                                 trc::event!(Imap(trc::ImapEvent::IdleStop), SpanId = self.session_id, Elapsed = op_start.elapsed());
+                                // Task 5 fix wave (R3): the checked renewal becomes the session's token.
+                                drop(data);
+                                self.za_keep_renewed(renewed);
                                 return self.write_bytes(StatusResponse::completed(Command::Idle)
                                                                 .with_tag(request.tag)
                                                                 .into_bytes()).await;

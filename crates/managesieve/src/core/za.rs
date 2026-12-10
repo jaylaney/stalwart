@@ -6,9 +6,11 @@
 
 //! Upgrade design, "Credentials and open sessions", ruling R48 (Task 5,
 //! wave C): an authenticated read is traced only while the session's token
-//! is current. After any invalidation or eviction the whole read, its raw
-//! output and its parser diagnostics are traced redacted until a command
-//! renews the token or the renewal closes the session.
+//! is current. After any invalidation or eviction the whole read and the
+//! parser diagnostics written before its command renews the token are
+//! traced redacted until a command renews the token or the renewal closes
+//! the session; raw output written after that renewal is traced as upstream
+//! traces it (task 5 fix wave, review R11).
 
 use super::{Session, State};
 use tokio::io::{AsyncRead, AsyncWrite};
