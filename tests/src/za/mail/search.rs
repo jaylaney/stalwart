@@ -2003,6 +2003,7 @@ async fn guarded_saved_search_dependency(test: &TestServer, account: &Account) {
         state: Default::default(),
         remote_addr: "127.0.0.1".parse().unwrap(),
         in_flight: None,
+        za_refused: Default::default(),
     });
 
     for command in [

@@ -144,6 +144,7 @@ async fn session<T: SessionStream>(
         state: Default::default(),
         remote_addr: "127.0.0.1".parse().unwrap(),
         in_flight: None,
+        za_refused: Default::default(),
     });
     let mailbox = Arc::new(SelectedMailbox {
         id: MailboxId {
