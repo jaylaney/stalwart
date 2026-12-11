@@ -257,6 +257,8 @@ impl ItipIngest for Server {
         else {
             return Ok(false);
         };
+        #[cfg(feature = "test_mode")]
+        common::za::test_hooks::known_event_read(account_id);
         let Some(content) = self
             .store()
             .get_value::<Archive<ArchiveBytes>>(ValueKey::property(

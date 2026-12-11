@@ -209,6 +209,15 @@
 //!   batch whose current account is the named account before its second
 //!   commit chunk, after the first is written; one-shot. Defined in
 //!   `store::za_test`; its setter is re-exported here.
+//! - `SECOND_CHUNK_PAUSE` (the 1.2.3 upgrade, Task 8): `Store::write_batch`
+//!   waits before the second commit chunk of a batch whose current account
+//!   is the pause's, after the first is written. Defined in `store::za_test`;
+//!   its setter is re-exported here.
+//! - `KNOWN_EVENT_READS` (the 1.2.3 upgrade, Task 8): a witness of the
+//!   archived-event read in `itip_updates_known_event` (`groupware::calendar::
+//!   itip`), counted per account; `known_event_reads` answers the count.
+//! - `DELETE_COMMIT_PAUSE` also holds an ordinary account's `EventWriter`
+//!   delete before its commit (the 1.2.3 upgrade, Task 8).
 //! - `PROPFIND_ADMITTED_PAUSE` (upgrade ruling 142): in a foreign key
 //!   account's calendar PROPFIND, after `foreign_calendar_contexts` admitted
 //!   the calendars and before any item is read, keyed by the requesting
@@ -225,6 +234,7 @@ use std::{
 };
 pub use store::za_test::{
     FORCE_COMMIT_SPLIT, Pause, set_index_chunk_pause, set_second_chunk_fail_once,
+    set_second_chunk_pause,
 };
 use types::blob_hash::BlobHash;
 
@@ -777,6 +787,25 @@ pub async fn update_commit_pause_point(account_id: u32) {
 }
 pub async fn delete_commit_pause_point(account_id: u32) {
     wait(take_for(&DELETE_COMMIT_PAUSE, account_id)).await;
+}
+
+/// The archived-event reads of `itip_updates_known_event`, per account.
+static KNOWN_EVENT_READS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+pub fn known_event_read(account_id: u32) {
+    KNOWN_EVENT_READS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(account_id);
+}
+
+pub fn known_event_reads(account_id: u32) -> usize {
+    KNOWN_EVENT_READS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|read| **read == account_id)
+        .count()
 }
 
 pub async fn calendar_delete_fence_pause_point(account_id: u32) {

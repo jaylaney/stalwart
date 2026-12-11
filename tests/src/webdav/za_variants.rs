@@ -807,3 +807,282 @@ pub async fn alarm_override(test: &TestServer) {
     test.destroy_all_mailboxes(account).await;
     test.assert_is_empty().await
 }
+
+/// Task 8 of the 1.2.3 upgrade, in both account modes: an event written over
+/// CalDAV is read and updated over JMAP and read back over CalDAV, the
+/// owner's colour and order set over JMAP read back over CalDAV, a reader
+/// sees a private event's private view only, a revoked reader sees nothing,
+/// and in key mode a CalDAV create of a UID while a JMAP create of the same
+/// UID holds its lease is refused, so one event and one scheduling item
+/// result.
+pub async fn calendar_writer_parity(test: &TestServer) {
+    use crate::utils::{
+        webdav::DummyWebDavClient,
+        za::{HookParked, key_accounts_mode},
+    };
+    use common::za::test_hooks;
+    use serde_json::json;
+    use types::id::Id;
+    println!("Running calendar writer parity tests...");
+    const HOME: &str = "/dav/cal/john@example.com/default/";
+    let key_mode = key_accounts_mode();
+    let owner = test.account("john@example.com");
+    let reader = test.account("jane@example.com");
+    let john = owner.webdav_client();
+    let jane = reader.webdav_client();
+    let ical = |uid: &str, summary: &str, extra: &str| {
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//za//parity//EN\r\n\
+BEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:20240101T000000Z\r\n\
+DTSTART:20990105T090000Z\r\nDTEND:20990105T100000Z\r\nSUMMARY:{summary}\r\n\
+{extra}END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+    };
+    let put = async |name: &str, body: String| {
+        john.request_with_headers(
+            "PUT",
+            &format!("{HOME}{name}"),
+            [("content-type", "text/calendar")],
+            body,
+        )
+        .await
+    };
+    let get_events = async |caller: &crate::utils::account::Account, ids: &[&str]| {
+        caller
+            .jmap_method_call(
+                "CalendarEvent/get",
+                json!({ "accountId": owner.id_string(), "ids": ids, "properties": ["title", "uid"] }),
+            )
+            .await
+    };
+
+    // Created over CalDAV, read and updated over JMAP, read over CalDAV.
+    put("parity.ics", ical("za-parity-1", "parity-dav", ""))
+        .await
+        .with_status(StatusCode::CREATED);
+    let event_id = Id::from(
+        crate::za::dav_seal::resource_id(test, john.account_id, "default/parity.ics").await,
+    )
+    .to_string();
+    let reply = get_events(owner, &[&event_id]).await;
+    assert_eq!(reply.list()[0]["title"], "parity-dav", "{reply:?}");
+    let reply = owner
+        .jmap_method_call(
+            "CalendarEvent/set",
+            json!({ "accountId": owner.id_string(), "update": { &event_id: { "title": "parity-jmap" } } }),
+        )
+        .await;
+    reply.updated(&event_id);
+    let body = john
+        .request("GET", &format!("{HOME}parity.ics"), "")
+        .await
+        .with_status(StatusCode::OK)
+        .body
+        .unwrap();
+    assert!(body.contains("SUMMARY:parity-jmap"), "{body}");
+
+    // The owner's personal colour and order, set over JMAP, read over CalDAV.
+    let calendar_id =
+        Id::from(crate::za::dav_seal::resource_id(test, john.account_id, "default").await)
+            .to_string();
+    let reply = owner
+        .jmap_method_call(
+            "Calendar/set",
+            json!({ "accountId": owner.id_string(), "update": { &calendar_id: { "color": "#336699", "sortOrder": 7 } } }),
+        )
+        .await;
+    reply.updated(&calendar_id);
+    let body = john
+        .request_with_headers(
+            "PROPFIND",
+            HOME,
+            [("depth", "0")],
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
+                "<D:propfind xmlns:D=\"DAV:\" xmlns:I=\"http://apple.com/ns/ical/\">",
+                "<D:prop><I:calendar-color/><I:calendar-order/></D:prop></D:propfind>"
+            ),
+        )
+        .await
+        .with_status(StatusCode::MULTI_STATUS)
+        .body
+        .unwrap();
+    assert!(
+        body.to_ascii_lowercase().contains("#336699") && body.contains(">7<"),
+        "{body}"
+    );
+
+    // A reader sees a private event's private view only.
+    put(
+        "parity-private.ics",
+        ical(
+            "za-parity-private",
+            "parity-private-canary",
+            "CLASS:PRIVATE\r\n",
+        ),
+    )
+    .await
+    .with_status(StatusCode::CREATED);
+    let private_id = Id::from(
+        crate::za::dav_seal::resource_id(test, john.account_id, "default/parity-private.ics").await,
+    )
+    .to_string();
+    let share = json!({"username": owner.name(), "password": owner.secret(),
+        "calendar": "default", "address": reader.name(), "level": "view"});
+    if key_mode {
+        crate::utils::za::za_post("shares/grant", &share)
+            .await
+            .expect(200);
+    } else {
+        john.acl(HOME, "/dav/pal/jane@example.com/", ["read"])
+            .await
+            .with_status(StatusCode::OK);
+    }
+    let body = jane
+        .request("GET", &format!("{HOME}parity-private.ics"), "")
+        .await
+        .with_status(StatusCode::OK)
+        .body
+        .unwrap();
+    assert!(!body.contains("parity-private-canary"), "{body}");
+    let body = jane
+        .request("GET", &format!("{HOME}parity.ics"), "")
+        .await
+        .with_status(StatusCode::OK)
+        .body
+        .unwrap();
+    assert!(body.contains("SUMMARY:parity-jmap"), "{body}");
+    let reply = get_events(reader, &[&private_id, &event_id]).await;
+    let titles = reply
+        .list()
+        .iter()
+        .map(|event| event["title"].as_str().unwrap_or_default().to_string())
+        .collect::<Vec<_>>();
+    assert!(
+        titles.contains(&"parity-jmap".to_string())
+            && !titles.iter().any(|title| title.contains("canary")),
+        "{reply:?}"
+    );
+
+    // A revoked reader sees nothing.
+    if key_mode {
+        crate::utils::za::za_post(
+            "shares/revoke",
+            &json!({"username": owner.name(), "password": owner.secret(),
+                "calendar": "default", "grant": reader.id().document_id()}),
+        )
+        .await
+        .expect(200);
+    } else {
+        john.request(
+            "ACL",
+            HOME,
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:acl xmlns:D=\"DAV:\"/>",
+        )
+        .await
+        .with_status(StatusCode::OK);
+    }
+    let status = jane
+        .request("GET", &format!("{HOME}parity.ics"), "")
+        .await
+        .status;
+    assert!(
+        matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
+        "{status}"
+    );
+    let reply = get_events(reader, &[&event_id]).await;
+    assert!(
+        reply.0["methodResponses"][0][0] == "error" || reply.list().is_empty(),
+        "{reply:?}"
+    );
+
+    // Key mode: a CalDAV create of a UID while a JMAP create of the same UID
+    // holds the UID lease gives one event and one scheduling item.
+    if key_mode {
+        let jane_items = inbox_ids(test, jane.account_id).await;
+        let invitation = json!({
+            "@type": "Event",
+            "uid": "za-parity-race",
+            "title": "parity race",
+            "start": "2099-01-06T10:00:00",
+            "duration": "PT1H",
+            "timeZone": "Etc/UTC",
+            "calendarIds": { &calendar_id: true },
+            "participants": {
+                "p0": { "@type": "Participant", "calendarAddress": "mailto:john@example.com",
+                    "roles": { "owner": true, "chair": true }, "participationStatus": "accepted" },
+                "p1": { "@type": "Participant", "calendarAddress": "mailto:jane@example.com",
+                    "kind": "individual", "participationStatus": "needs-action", "expectReply": true },
+            },
+        });
+        let account = owner.clone();
+        let parked = HookParked::start(john.account_id, test_hooks::set_commit_pause, async move {
+            account
+                .jmap_create(
+                    "CalendarEvent",
+                    [invitation],
+                    [("sendSchedulingMessages", serde_json::Value::Bool(true))],
+                )
+                .await
+        })
+        .await;
+        let competing =
+            DummyWebDavClient::new(john.account_id, owner.name(), owner.secret(), owner.name())
+                .request_with_headers(
+                    "PUT",
+                    &format!("{HOME}parity-race.ics"),
+                    [("content-type", "text/calendar")],
+                    ical(
+                        "za-parity-race",
+                        "parity race dav",
+                        "ORGANIZER:mailto:john@example.com\r\n\
+ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:jane@example.com\r\n",
+                    ),
+                )
+                .await
+                .status;
+        let created = parked.finish().await;
+        assert!(!competing.is_success(), "the competing create: {competing}");
+        let race_id = created.created_id(0).to_string();
+        assert_eq!(
+            uid_copies(test, john.account_id, "za-parity-race").await,
+            1,
+            "one event of the raced UID"
+        );
+        assert_eq!(
+            new_inbox_items(test, jane.account_id, &jane_items)
+                .await
+                .len(),
+            1,
+            "one scheduling item for the raced UID"
+        );
+        let reply = owner
+            .jmap_method_call(
+                "CalendarEvent/set",
+                json!({ "accountId": owner.id_string(), "destroy": [race_id],
+                    "sendSchedulingMessages": true }),
+            )
+            .await;
+        assert_eq!(
+            reply.0["methodResponses"][0][1]["destroyed"][0].as_str(),
+            Some(race_id.as_str()),
+            "{reply:?}"
+        );
+    }
+
+    // Deleted over CalDAV; JMAP reads nothing.
+    for name in ["parity.ics", "parity-private.ics"] {
+        john.request("DELETE", &format!("{HOME}{name}"), "")
+            .await
+            .with_status(StatusCode::NO_CONTENT);
+    }
+    let reply = get_events(owner, &[&event_id]).await;
+    assert_eq!(
+        reply.not_found().collect::<Vec<_>>(),
+        vec![event_id.as_str()],
+        "{reply:?}"
+    );
+    john.delete_default_containers().await;
+    jane.delete_default_containers().await;
+    test.assert_is_empty().await;
+}

@@ -1125,6 +1125,8 @@ impl EventWriter<'_> {
             &mut batch,
         )
         .await?;
+        #[cfg(feature = "test_mode")]
+        common::za::test_hooks::delete_commit_pause_point(self.account_id).await;
         self.server
             .commit_batch(batch)
             .await

@@ -338,6 +338,9 @@ impl Store {
         for commit_point in commit_points.iter() {
             #[cfg(feature = "test_mode")]
             {
+                if chunk == 1 {
+                    crate::za_test::second_chunk_pause_point(account_id).await;
+                }
                 if chunk == 1 && crate::za_test::take_second_chunk_fail(account_id) {
                     return Err(StoreEvent::UnexpectedError
                         .into_err()

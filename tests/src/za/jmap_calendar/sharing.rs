@@ -126,6 +126,7 @@ pub async fn test(test: &mut TestServer) {
     grantee_destroy_sends_delegated_cancel(test, &fixture).await;
     grantee_held_to_effective_privacy(test, &fixture).await;
     grantee_answers_of_upstreams_checks(test, &fixture).await;
+    reader_sets_its_own_colour_and_order(&fixture).await;
 
     // Each case leaves a completed boundary, the two setup events and the view grant.
     let owner = &fixture.pair.key;
@@ -3317,4 +3318,122 @@ async fn grantee_answers_of_upstreams_checks(test: &TestServer, f: &Sharing) {
         .await
         .with_status(StatusCode::NO_CONTENT);
     share(test, owner, reader, f.reader_id, SLUG, "view").await;
+}
+
+/// Task 8 of the 1.2.3 upgrade (the project owner's decision): a reader of a
+/// shared key calendar sets its own colour and order, as upstream lets a
+/// reader of an ordinary calendar: over CalDAV a PROPPATCH of only
+/// `calendar-color` and `calendar-order` needs `Read`, and over JMAP a
+/// `Calendar/set` of personal properties needs `Read` while a shared one
+/// still needs `Modify` (upstream's "You are not allowed to modify this
+/// calendar."). The owner's colour and order do not change.
+async fn reader_sets_its_own_colour_and_order(f: &Sharing) {
+    println!("reader_sets_its_own_colour_and_order");
+    const PROPFIND: &str = concat!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
+        "<D:propfind xmlns:D=\"DAV:\" xmlns:I=\"http://apple.com/ns/ical/\">",
+        "<D:prop><I:calendar-color/><I:calendar-order/></D:prop></D:propfind>"
+    );
+    let path = home(SLUG);
+    let read = async |client: &DummyWebDavClient| {
+        client
+            .request_with_headers("PROPFIND", &path, [("depth", "0")], PROPFIND)
+            .await
+            .with_status(StatusCode::MULTI_STATUS)
+            .body
+            .unwrap()
+            .to_ascii_lowercase()
+    };
+    let owner_before = read(&f.pair.dav).await;
+
+    let body = f
+        .reader_dav
+        .request(
+            "PROPPATCH",
+            &path,
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
+                "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:I=\"http://apple.com/ns/ical/\">",
+                "<D:set><D:prop><I:calendar-color>#AB1234</I:calendar-color>",
+                "<I:calendar-order>5</I:calendar-order></D:prop></D:set></D:propertyupdate>"
+            ),
+        )
+        .await
+        .with_status(StatusCode::MULTI_STATUS)
+        .body
+        .unwrap();
+    assert!(
+        body.contains("200 OK") && !body.contains("403"),
+        "the reader's PROPPATCH: {body}"
+    );
+    let reader_view = read(&f.reader_dav).await;
+    assert!(
+        reader_view.contains("#ab1234") && reader_view.contains(">5<"),
+        "{reader_view}"
+    );
+    assert_eq!(
+        read(&f.pair.dav).await,
+        owner_before,
+        "the owner's colour moved"
+    );
+    // A shared property is still refused to a reader.
+    f.reader_dav
+        .request(
+            "PROPPATCH",
+            &path,
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
+                "<D:propertyupdate xmlns:D=\"DAV:\"><D:set><D:prop>",
+                "<D:displayname>reader rename</D:displayname>",
+                "</D:prop></D:set></D:propertyupdate>"
+            ),
+        )
+        .await
+        .with_status(StatusCode::FORBIDDEN);
+
+    let calendar_id = Id::from(f.shared).to_string();
+    let owner_id = f.pair.key.id_string();
+    let reply = f
+        .reader
+        .jmap_method_call(
+            "Calendar/set",
+            json!({ "accountId": owner_id,
+                "update": { &calendar_id: { "color": "#123abc", "sortOrder": 9 } } }),
+        )
+        .await;
+    reply.updated(&calendar_id);
+    let reply = f
+        .reader
+        .jmap_method_call(
+            "Calendar/get",
+            json!({ "accountId": owner_id, "ids": [&calendar_id],
+                "properties": ["color", "sortOrder"] }),
+        )
+        .await;
+    assert_eq!(
+        (&reply.list()[0]["color"], &reply.list()[0]["sortOrder"]),
+        (&json!("#123abc"), &json!(9)),
+        "{reply:?}"
+    );
+    let reply = f
+        .reader
+        .jmap_method_call(
+            "Calendar/set",
+            json!({ "accountId": owner_id,
+                "update": { &calendar_id: { "description": "reader description" } } }),
+        )
+        .await;
+    assert_eq!(
+        set_error(reply.not_updated(&calendar_id)),
+        (
+            "forbidden",
+            Some("You are not allowed to modify this calendar.")
+        ),
+        "{reply:?}"
+    );
+    assert_eq!(
+        read(&f.pair.dav).await,
+        owner_before,
+        "the owner's colour moved"
+    );
 }

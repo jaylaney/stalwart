@@ -3538,6 +3538,91 @@ pub async fn calendars(test: &TestServer) {
     calendar_identity(test).await;
     calendar_acl(test).await;
     calendar_availability(test).await;
+    calendar_writer_parity(test).await;
+}
+
+/// Task 8 of the 1.2.3 upgrade, the JMAP side of the webdav suite's
+/// `calendar_writer_parity`: a key account's event created over JMAP is read
+/// and updated over CalDAV, read back over JMAP and destroyed over JMAP, and
+/// CalDAV then reads nothing.
+async fn calendar_writer_parity(test: &TestServer) {
+    use types::id::Id;
+    println!("Running key-account calendar writer parity tests...");
+    let john = test.account("jdoe@example.com");
+    let dav = john.webdav_client();
+    let home = format!("/dav/cal/{}/za-parity/", john.name());
+    dav.request("MKCALENDAR", &home, crate::za::fanout::MKCALENDAR)
+        .await
+        .with_status(StatusCode::CREATED);
+    let calendar_id = Id::from(
+        crate::za::dav_seal::resource_id(test, john.id().document_id(), "za-parity").await,
+    )
+    .to_string();
+    let event_id = john
+        .jmap_create(
+            "CalendarEvent",
+            [json!({
+                "@type": "Event",
+                "uid": "za-jmap-parity",
+                "title": "parity-jmap",
+                "start": "2099-02-03T10:00:00",
+                "duration": "PT1H",
+                "timeZone": "Etc/UTC",
+                "calendarIds": { &calendar_id: true },
+            })],
+            Vec::<(&str, Value)>::new(),
+        )
+        .await
+        .created_id(0)
+        .to_string();
+    let listing = dav
+        .request_with_headers("PROPFIND", &home, [("depth", "1")], "")
+        .await
+        .with_status(StatusCode::MULTI_STATUS);
+    let href = listing
+        .hrefs()
+        .into_iter()
+        .find(|href| href.ends_with(".ics"))
+        .expect("the JMAP event's href")
+        .to_string();
+    let body = dav
+        .request("GET", &href, "")
+        .await
+        .with_status(StatusCode::OK)
+        .body
+        .unwrap();
+    assert!(body.contains("SUMMARY:parity-jmap"), "{body}");
+    dav.request_with_headers(
+        "PUT",
+        &href,
+        [("content-type", "text/calendar")],
+        body.replace("SUMMARY:parity-jmap", "SUMMARY:parity-dav"),
+    )
+    .await
+    .with_status(StatusCode::NO_CONTENT);
+    let reply = john
+        .jmap_method_call(
+            "CalendarEvent/get",
+            json!({ "accountId": john.id_string(), "ids": [&event_id], "properties": ["title"] }),
+        )
+        .await;
+    assert_eq!(reply.list()[0]["title"], "parity-dav", "{reply:?}");
+    let reply = john
+        .jmap_destroy(
+            "CalendarEvent",
+            [event_id.as_str()],
+            Vec::<(&str, Value)>::new(),
+        )
+        .await;
+    assert_eq!(reply.destroyed().collect::<Vec<_>>(), [event_id.as_str()]);
+    dav.request("GET", &href, "")
+        .await
+        .with_status(StatusCode::NOT_FOUND);
+    dav.request("DELETE", &home, "")
+        .await
+        .with_status(StatusCode::NO_CONTENT);
+    john.destroy_all_calendars().await;
+    test.assert_is_empty().await;
 }
 
 /// `calendar::event::test` in key mode, line for line except where a ruling

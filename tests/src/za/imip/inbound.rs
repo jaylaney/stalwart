@@ -150,6 +150,7 @@ pub async fn test(test: &mut TestServer) {
     rf_2_sender_case(test, &key).await;
     rf_4_recurring_instance(test, &key, &plain).await;
     refresh_withheld(test, &key).await;
+    resource_booking_and_trusted_reply(test, &admin, &key, &key2, &plain).await;
 
     cleanup(
         test,
@@ -2376,4 +2377,295 @@ fn summary_of(ical: &ICalendar) -> Option<String> {
         .and_then(|entry| entry.values.first())
         .and_then(|value| value.as_text())
         .map(str::to_string)
+}
+
+/// Task 8 of the 1.2.3 upgrade (design "Calendar storage and scheduling"):
+/// upstream's resource booking and its trusted-reply spam override, with
+/// key accounts as organizer, attendee and delegate.
+/// - A room and an equipment resource (ordinary, booked automatically) are
+///   not eligible for setup (409 `not a user account`), and neither an
+///   enrolled nor a pending account can be turned into a resource.
+/// - A key organizer invites both: each resource books the event and its
+///   REPLY reaches the organizer as a sealed pending item; the organizer's
+///   event is unchanged until the keyed drain applies both, once, across a
+///   failed first attempt.
+/// - A key account named as the room's delegate reads the room's calendar.
+/// - A plain organizer invites a key account and the room: the room books
+///   it and the organizer's copy shows its acceptance, while the key
+///   account holds one sealed pending item and no event.
+/// - With `trustReplies` on, a REPLY classified as spam for a key recipient
+///   never reaches the archived-event read (invariant 44), directly or
+///   through delivery, while an ordinary recipient's known event still
+///   overrides the classification.
+async fn resource_booking_and_trusted_reply(
+    test: &TestServer,
+    admin: &Account,
+    key: &Party,
+    key2: &Party,
+    plain: &Account,
+) {
+    use crate::za::{
+        upgrade_passkey_masked::{assert_conflict, setup_token_response},
+        upgrade_working_hours::passwordless,
+    };
+    use ::registry::schema::{
+        enums::ResourceKind,
+        structs::{Account as RegistryAccount, AutomaticBooking, ResourceAccount, ResourceBooking},
+    };
+    use groupware::calendar::itip::ItipIngest;
+    println!("resource_booking_and_trusted_reply");
+    const ROOM: &str = "imip-room@example.com";
+    const EQUIPMENT: &str = "imip-equipment@example.com";
+    const PENDING: &str = "imip-resource-pending@example.com";
+    assert!(
+        test.server.core.spam.trusted_reply,
+        "trustReplies is on by default"
+    );
+    let domain_id = admin.find_or_create_domain("example.com").await;
+    let resource = |name: &str, kind| {
+        RegistryAccount::Resource(ResourceAccount {
+            name: name.to_string(),
+            domain_id,
+            description: Some("iMIP resource".to_string()),
+            kind,
+            booking: ResourceBooking::Automatic(AutomaticBooking {
+                allow_conflicts: false,
+                allow_recurring: true,
+                allow_external: false,
+                booking_window: None,
+                max_duration: None,
+            }),
+            ..Default::default()
+        })
+    };
+    let room = admin
+        .registry_create_object(resource("imip-room", ResourceKind::Room))
+        .await;
+    let equipment = admin
+        .registry_create_object(resource("imip-equipment", ResourceKind::Equipment))
+        .await;
+    let (room_id, equipment_id) = (room.document_id(), equipment.document_id());
+    for name in [ROOM, EQUIPMENT] {
+        assert_conflict(
+            crate::utils::za::za_post_as(admin, "setup-token", &json!({ "account": name })).await,
+            "not a user account",
+        );
+    }
+    let pending = passwordless(admin, PENDING).await;
+    assert_eq!(setup_token_response(admin, &pending).await.status, 200);
+    for account in [test.account(KEY2), &pending] {
+        let refusal = admin
+            .registry_update_object_expect_err(
+                ObjectType::Account,
+                account.id(),
+                json!({ "@type": "Resource" }),
+            )
+            .await;
+        assert_eq!(
+            serde_json::to_value(&refusal.type_).unwrap(),
+            json!("invalidProperties"),
+            "{refusal:?}"
+        );
+        assert_eq!(refusal.properties, Some(vec!["@type".to_string()]));
+        assert_eq!(
+            refusal.description.as_deref(),
+            Some("Cannot change the type of an existing account.")
+        );
+    }
+    admin.destroy_account(pending).await;
+
+    // A key organizer books both resources; their replies wait sealed.
+    let uid = "imip-in-booking";
+    let href = own_href(key, uid);
+    let before = inbox_ids(test, key.id).await;
+    key.client
+        .request_with_headers(
+            "PUT",
+            &href,
+            [CONTENT_TYPE],
+            event(uid, key.name, &[ROOM, EQUIPMENT], 0, ""),
+        )
+        .await
+        .with_status(StatusCode::CREATED);
+    wait_for_delivery(test).await;
+    for (name, id) in [(ROOM, room_id), (EQUIPMENT, equipment_id)] {
+        assert_eq!(uid_copies(test, id, uid).await, 1, "{name} booked nothing");
+    }
+    let items = new_inbox_items(test, key.id, &before).await;
+    assert_eq!(items.len(), 2, "one reply per resource: {items:?}");
+    let mut senders = Vec::new();
+    for (id, item) in &items {
+        assert_ne!(item.flags & EVENT_NOTIFICATION_ZA_PENDING, 0);
+        assert_eq!(envelope_wrap(&item.event), Some(2), "sealed");
+        let (tree, carriers) = open_pending_item_as(test, key.id, STRONG, *id).await;
+        assert_eq!(item_method(&tree), Some(ICalendarMethod::Reply));
+        senders.push(carriers.sender.unwrap_or_default());
+    }
+    senders.sort();
+    assert_eq!(senders, [EQUIPMENT, ROOM]);
+    for name in [ROOM, EQUIPMENT] {
+        assert_eq!(
+            partstat_of(&key.client, &href, name).await.as_deref(),
+            Some("NEEDS-ACTION"),
+            "a background write changed the organizer's event"
+        );
+    }
+    // The drain applies both replies, once, after a failed first commit.
+    {
+        let _drain = DrainOn::new();
+        test_hooks::set_drain_retry_override(Some(0));
+        test_hooks::set_drain_fail_once(Some(key.id));
+        drain(key).await;
+        assert!(
+            !pending_ids(test, key.id).await.is_empty(),
+            "the failed commit drained every reply"
+        );
+        drain(key).await;
+        test_hooks::set_drain_retry_override(None);
+        assert!(
+            pending_ids(test, key.id).await.is_empty(),
+            "the retry left a reply pending"
+        );
+        let applied = body(&key.client, &href).await;
+        for name in [ROOM, EQUIPMENT] {
+            assert_eq!(
+                partstat_of(&key.client, &href, name).await.as_deref(),
+                Some("ACCEPTED"),
+                "{applied}"
+            );
+        }
+        assert_eq!(uid_copies(test, key.id, uid).await, 1);
+    }
+
+    // A key account as the room's delegate reads the room's calendar.
+    admin
+        .registry_update_object(
+            ObjectType::Account,
+            room,
+            json!({ "delegateIds": { test.account(KEY2).id().to_string(): true } }),
+        )
+        .await;
+    let listing = key2
+        .client
+        .request_with_headers(
+            "PROPFIND",
+            "/dav/cal/imip-room%40example.com/default/",
+            [("depth", "1")],
+            "",
+        )
+        .await
+        .with_status(StatusCode::MULTI_STATUS);
+    assert!(
+        listing.hrefs().iter().any(|href| href.ends_with(".ics")),
+        "the delegate does not see the room's booking: {listing:?}"
+    );
+
+    // A plain organizer books the room and invites a key attendee.
+    let plain_uid = "imip-in-booking-plain";
+    let plain_client = plain_client(plain);
+    let plain_href = format!("/dav/cal/imip-plain%40example.com/default/{plain_uid}.ics");
+    let before2 = inbox_ids(test, key2.id).await;
+    plain_client
+        .request_with_headers(
+            "PUT",
+            &plain_href,
+            [CONTENT_TYPE],
+            event(plain_uid, PLAIN, &[key2.name, ROOM], 0, ""),
+        )
+        .await
+        .with_status(StatusCode::CREATED);
+    wait_for_delivery(test).await;
+    assert_eq!(uid_copies(test, room_id, plain_uid).await, 1);
+    assert_eq!(
+        partstat_of(&plain_client, &plain_href, ROOM)
+            .await
+            .as_deref(),
+        Some("ACCEPTED"),
+        "upstream's booking reply did not reach the plain organizer"
+    );
+    let items = new_inbox_items(test, key2.id, &before2).await;
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_ne!(items[0].1.flags & EVENT_NOTIFICATION_ZA_PENDING, 0);
+    assert_eq!(envelope_wrap(&items[0].1.event), Some(2), "sealed");
+    assert_eq!(
+        uid_copies(test, key2.id, plain_uid).await,
+        0,
+        "a background write created the key attendee's event"
+    );
+
+    // trustReplies: no archived-event read for a key recipient.
+    let reply = |organizer: &str, uid: &str| {
+        with_method(
+            &event(uid, organizer, &[], 0, "").replace(
+                "END:VEVENT",
+                &format!("ATTENDEE;PARTSTAT=TENTATIVE:mailto:{ROOM}\r\nEND:VEVENT"),
+            ),
+            "REPLY",
+        )
+    };
+    let key_reply = reply(key.name, uid);
+    assert!(
+        !test
+            .server
+            .itip_updates_known_event(key.id, ROOM, key.name, &key_reply)
+            .await
+            .unwrap(),
+        "a key recipient's known event rescued a spam reply"
+    );
+    ingest_junk(
+        test,
+        key.id,
+        key.name,
+        ROOM,
+        &itip_mail(ROOM, key.name, "REPLY", &key_reply),
+    )
+    .await;
+    assert_eq!(
+        test_hooks::known_event_reads(key.id),
+        0,
+        "a key recipient's archived event was read"
+    );
+    assert_eq!(
+        partstat_of(&key.client, &href, ROOM).await.as_deref(),
+        Some("ACCEPTED"),
+        "the spam reply changed the key organizer's event"
+    );
+    // The ordinary recipient's known event overrides the classification.
+    let plain_id = plain.id().document_id();
+    let inbox = test
+        .server
+        .get_cached_messages(plain_id)
+        .await
+        .unwrap()
+        .in_mailbox(INBOX_ID)
+        .count();
+    ingest_junk(
+        test,
+        plain_id,
+        PLAIN,
+        ROOM,
+        &itip_mail(ROOM, PLAIN, "REPLY", &reply(PLAIN, plain_uid)),
+    )
+    .await;
+    assert!(test_hooks::known_event_reads(plain_id) >= 1);
+    assert_eq!(
+        test.server
+            .get_cached_messages(plain_id)
+            .await
+            .unwrap()
+            .in_mailbox(INBOX_ID)
+            .count(),
+        inbox + 1,
+        "the ordinary known event did not override the spam classification"
+    );
+
+    // Cleanup: the events, the key attendee's item, the resources.
+    delete_quietly(&key.client, &href).await;
+    delete_quietly(&plain_client, &plain_href).await;
+    key2.delete_items_since(test, &before2).await;
+    admin
+        .registry_destroy(ObjectType::Account, [room, equipment])
+        .await
+        .assert_destroyed(&[room, equipment]);
+    test.wait_for_tasks().await;
 }
