@@ -230,6 +230,16 @@ impl ItipIngest for Server {
         recipient: &str,
         itip_message: &str,
     ) -> trc::Result<bool> {
+        // iMIP spec 44 (the 1.2.3 upgrade): a key recipient's delivery
+        // decides from the message and keyless indexes only, so its known
+        // events never rescue a reply classified as spam.
+        if self
+            .za_is_key_account(account_id)
+            .await
+            .caused_by(trc::location!())?
+        {
+            return Ok(false);
+        }
         let Ok(itip) = ICalendar::parse(itip_message) else {
             return Ok(false);
         };

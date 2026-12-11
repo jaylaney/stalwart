@@ -515,13 +515,15 @@ impl ZaCalendarWriter<'_> {
             ));
         }
 
-        // PROPPATCH's context: the caller's own entry, at `Modify`.
+        // PROPPATCH's context: the caller's own entry. The 1.2.3 upgrade: at
+        // `Read`, and upstream's rule below asks `Modify` of a sharee's shared
+        // property only, so a reader sets its own preferences.
         let context = match za_mutation_context(
             self.server,
             self.access_token,
             account_id,
             document_id,
-            Bitmap::new().with_item(Acl::Modify),
+            Bitmap::new().with_item(Acl::Read),
         )
         .await
         {
@@ -566,6 +568,11 @@ impl ZaCalendarWriter<'_> {
         };
         if !self.is_shared {
             new_calendar.sync_owner_preferences(account_id, personal_id);
+        }
+        // Upstream's ACL rule (`calendar/set.rs`); `shareWith` is refused above.
+        if self.is_shared && changes.shared_properties && !acl.contains(Acl::Modify) {
+            return Ok(Err(SetError::forbidden()
+                .with_description("You are not allowed to modify this calendar.")));
         }
         if changes.default_alerts
             && let Err(err) = self

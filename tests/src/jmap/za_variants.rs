@@ -5988,6 +5988,27 @@ async fn calendar_availability(test: &TestServer) {
         .await;
     response.list_array().assert_is_equal(json!([]));
 
+    // The 1.2.3 upgrade (Task 8, extending Task 4's cases): with the
+    // server-wide free/busy sharing on by default, the key principal's
+    // availability stays withheld from the owner, an unrelated key account
+    // and the plain administrator alike.
+    for caller in ["jdoe@example.com", "bill@example.com", "admin@example.com"] {
+        let caller = test.account(caller);
+        let response = caller
+            .jmap_method_calls(json!([[
+                "Principal/getAvailability",
+                {
+                    "accountId": caller.id_string(),
+                    "id": &john_id,
+                    "utcStart": "2006-01-01T00:00:00Z",
+                    "utcEnd": "2006-01-08T00:00:00Z",
+                },
+                "0"
+            ]]))
+            .await;
+        response.list_array().assert_is_equal(json!([]));
+    }
+
     // Update availability to none
     john.jmap_update(
         MethodObject::Calendar,

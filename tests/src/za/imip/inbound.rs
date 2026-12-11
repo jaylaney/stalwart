@@ -2570,7 +2570,10 @@ async fn resource_booking_and_trusted_reply(
             "PUT",
             &plain_href,
             [CONTENT_TYPE],
-            event(plain_uid, PLAIN, &[key2.name, ROOM], 0, ""),
+            // A free slot: the room declines a conflict with the booking above.
+            event(plain_uid, PLAIN, &[key2.name, ROOM], 0, "")
+                .replace("T090000Z", "T130000Z")
+                .replace("T100000Z", "T140000Z"),
         )
         .await
         .with_status(StatusCode::CREATED);

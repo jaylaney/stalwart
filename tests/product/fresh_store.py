@@ -62,6 +62,8 @@ CHECKS = (
     "sharing: permissions after restart",
     "sharing: revoke and regrant after restart",
     "keyless refusal",
+    "calendar disposal: tombstones and state kept, no recovery copy",
+    "no Exchange endpoint, with the Exchange setting enabled",
 )
 DEFAULT_TIMEOUT = 900
 DRAIN_TIMEOUT = 180
@@ -474,6 +476,8 @@ class Gate:
         self.passed_check("pins")
         self.check_sharing(shares_before)
         self.check_keyless()
+        self.check_calendar_disposal()
+        self.check_no_exchange()
 
     def check_mail(self):
         for group, names in (("ordinary", (ORDINARY,)), ("key", (ALPHA, BETA))):
@@ -587,6 +591,80 @@ class Gate:
             expect(status == 403, f"a keyless session's read of {name}'s calendar "
                    f"answered HTTP {status}")
         self.passed_check("keyless refusal")
+
+    def check_calendar_disposal(self):
+        """The 1.2.3 upgrade: a deletion keeps upstream's visible tombstone and state
+        history, leaves no queued work behind, and makes no recovery copy.
+
+        Upstream gates its deleted-item archive on `enterprise`, which the shipping build
+        leaves out: no archived item is listed (or the object type is not served), and no
+        restore task exists. For a key account the deleted event is gone for its owner too.
+        """
+        for name in (ORDINARY, ALPHA):
+            path = self.calendar_path(name, PREFS_CALENDAR)
+            before = self.sync_token(name, path, None)
+            uid = uuid.uuid4().hex
+            status, _ = self.dav(name, path + "dispose.ics", "PUT",
+                                 single(uid, f"Fresh disposal {uid}"),
+                                 {"Content-Type": "text/calendar", "If-None-Match": "*"})
+            expect(status == 201, f"{name}: PUT of the event to delete answered {status}")
+            created = self.sync_token(name, path, before)
+            expect(created != before, f"{name}: the create did not advance the sync token")
+            status, _ = self.dav(name, path + "dispose.ics", "DELETE")
+            expect(status == 204, f"{name}: DELETE of the event answered {status}")
+            status, body = self.dav(name, path, "REPORT", sync_collection(created),
+                                    {"Depth": "1"})
+            expect(status == 207, f"{name}: the sync-collection REPORT answered {status}")
+            root = parse_xml(body)
+            gone = [response for response in root.iter(f"{{{DAV}}}response")
+                    if (response.findtext(f"{{{DAV}}}href") or "").endswith("/dispose.ics")
+                    and " 404 " in (response.findtext(f"{{{DAV}}}status") or "")]
+            expect(len(gone) == 1, f"{name}: the deletion left no visible tombstone")
+            expect(root.findtext(f"{{{DAV}}}sync-token") not in (None, "", created),
+                   f"{name}: the deletion did not advance the sync token")
+            status, _ = self.dav(name, path + "dispose.ics")
+            expect(status == 404, f"{name}: the deleted event still answers HTTP {status}")
+        self.wait_for_drain()
+        response = self.server.request("/jmap/", {
+            "using": ["urn:ietf:params:jmap:core", "urn:stalwart:jmap"],
+            "methodCalls": [["x:ArchivedItem/query",
+                             {"accountId": self.server.account_id}, "0"]],
+        })
+        replies = response.get("methodResponses") or [[None, {}, "0"]]
+        method, result = replies[0][0], replies[0][1]
+        expect(method == "error" or result.get("ids") == [],
+               "the deletion created an archived item")
+        self.log("archived items: " + ("the object type is not served" if method == "error"
+                                       else "none listed"))
+        restores = [task_kind(task) for task in self.server.objects("Task")
+                    if "Restore" in str(task.get("@type"))]
+        expect(not restores, "a restore task exists: " + ", ".join(restores))
+        self.passed_check("calendar disposal: tombstones and state kept, no recovery copy")
+
+    def check_no_exchange(self):
+        """The shipping build leaves out upstream's `exchange` feature: with the registry's
+        Exchange setting enabled and reloaded, none of its endpoints is routed."""
+        self.server.update("Exchange", "singleton", {"enable": True})
+        self.server.create("Action", {"@type": "ReloadSettings"})
+        for path in ("/EWS/Exchange.asmx", "/Microsoft-Server-ActiveSync", "/mapi/emsmdb",
+                     "/oab/oab.xml"):
+            status, _ = http(self.server.url + path, "POST", "",
+                             {"Content-Type": "text/xml"}, self.user(ORDINARY))
+            expect(status == 404, f"the Exchange endpoint {path} answered HTTP {status}")
+        self.passed_check("no Exchange endpoint, with the Exchange setting enabled")
+
+    def sync_token(self, who, path, token):
+        status, body = self.dav(who, path, "REPORT", sync_collection(token), {"Depth": "1"})
+        expect(status == 207, f"{who}: the sync-collection REPORT answered {status}")
+        value = parse_xml(body).findtext(f"{{{DAV}}}sync-token")
+        expect(bool(value), f"{who}: the sync-collection REPORT returned no sync token")
+        return value
+
+
+def sync_collection(token):
+    return (f'<D:sync-collection xmlns:D="{DAV}"><D:sync-token>{token or ""}</D:sync-token>'
+            "<D:sync-level>1</D:sync-level><D:prop><D:getetag/></D:prop>"
+            "</D:sync-collection>")
 
 
 def task_status(task):

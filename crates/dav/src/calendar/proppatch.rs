@@ -130,21 +130,21 @@ impl CalendarPropPatchRequestHandler for Server {
 
         // Verify ACL
         let is_owner = access_token.is_member(account_id);
+        let is_personal = request.ops.iter().all(|op| {
+            matches!(
+                op,
+                PropertyUpdateOp::Set(DavPropertyValue {
+                    property: DavProperty::CalDav(
+                        CalDavProperty::CalendarColor | CalDavProperty::CalendarOrder
+                    ),
+                    ..
+                }) | PropertyUpdateOp::Remove(DavProperty::CalDav(
+                    CalDavProperty::CalendarColor | CalDavProperty::CalendarOrder
+                ))
+            )
+        });
         if !is_owner {
             let (acl, document_id) = if resource.is_container() {
-                let is_personal = request.ops.iter().all(|op| {
-                    matches!(
-                        op,
-                        PropertyUpdateOp::Set(DavPropertyValue {
-                            property: DavProperty::CalDav(
-                                CalDavProperty::CalendarColor | CalDavProperty::CalendarOrder
-                            ),
-                            ..
-                        }) | PropertyUpdateOp::Remove(DavProperty::CalDav(
-                            CalDavProperty::CalendarColor | CalDavProperty::CalendarOrder
-                        ))
-                    )
-                });
                 (
                     if is_personal { Acl::Read } else { Acl::Modify },
                     resource.document_id(),
@@ -193,7 +193,9 @@ impl CalendarPropPatchRequestHandler for Server {
                 access_token,
                 account_id,
                 document_id,
-                Bitmap::new().with_item(Acl::Modify),
+                // The 1.2.3 upgrade: the grantee's own colour and order need
+                // `Read`, as upstream's check above.
+                Bitmap::new().with_item(if is_personal { Acl::Read } else { Acl::Modify }),
             )
             .await
             .map_err(|error| za_calendar_error(error, account_id, document_id))?
