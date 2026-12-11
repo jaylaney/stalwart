@@ -426,20 +426,9 @@ async fn deliver(from: &str, to: &str) {
     lmtp.quit().await;
 }
 
-/// The replies that arrive within a few seconds.
-async fn replies(smtp_rx: &mut mpsc::Receiver<MockMessage>, to: &str) -> usize {
-    let mut count = 0;
-    while let Ok(Some(message)) =
-        tokio::time::timeout(Duration::from_millis(3000), smtp_rx.recv()).await
-    {
-        assert_eq!(message.rcpt_to, [format!("<{to}>").as_str()]);
-        count += 1;
-    }
-    count
-}
-
-/// Deactivates and destroys every script of the account, and clears its
-/// global scripts, Sieve seen ids and mailboxes.
+/// Deactivates and destroys every script of the account (the managed one
+/// included) and deletes its Sieve seen ids. Global scripts are removed by
+/// the case that creates them, mailboxes at the end of the module.
 async fn clear(test: &TestServer, account: &Account) {
     let client = account.jmap_client().await;
     client.sieve_script_deactivate().await.unwrap();
@@ -467,7 +456,7 @@ pub async fn upgrade_legacy_vacation_conversion(
     conflict_on_another_account(test, a, b, smtp_rx).await;
     conflicts(test, a).await;
     includes(test, a).await;
-    transactions(test, a).await;
+    transactions(test, a, smtp_rx).await;
     selections(test, a, smtp_rx).await;
     recompile_and_suppression(test, a, smtp_rx).await;
 
@@ -801,17 +790,112 @@ async fn includes(test: &TestServer, a: &Account) {
     .await;
     assert_conflict(test, a_id, legacy, LegacyVacationConflict::IncludedLegacy).await;
     clear(test, a).await;
+
+    // A chain that resolves without reaching the legacy script converts:
+    // personal, global, personal again, and `managed` while document 0
+    // exists. The active script stays active.
+    admin
+        .registry_create_object(SieveUserScript {
+            contents: "require \"include\";\r\ninclude :personal \"Legacy-Last\";\r\n".into(),
+            description: None,
+            is_active: true,
+            name: "legacy-hop-two".into(),
+        })
+        .await;
+    admin.reload_settings().await;
+    let server = &test.server;
+    let access_token = AccessToken::new_maybe_invalid(server.access_token(a_id).await.unwrap());
+    let mut state = server.managed_script_load(a_id).await.unwrap();
+    state
+        .script
+        .blocked_senders
+        .insert("blocked@remote.org")
+        .unwrap();
+    server
+        .managed_script_save(&access_token, a_id, state)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(archive(test, a_id, 0).await.is_some());
+    client
+        .sieve_script_create("legacy-last", "keep;\r\n", false)
+        .await
+        .unwrap();
+    client
+        .sieve_script_create(
+            "legacy-next",
+            "require \"include\";\r\ninclude :global \"legacy-hop-two\";\r\n",
+            false,
+        )
+        .await
+        .unwrap();
+    let main = client
+        .sieve_script_create(
+            "legacy-main",
+            "require \"include\";\r\ninclude \"legacy-next\";\r\ninclude \"managed\";\r\nkeep;\r\n",
+            true,
+        )
+        .await
+        .unwrap()
+        .take_id();
+    let legacy = plant(
+        test,
+        a_id,
+        Plant::legacy(&golden("text-only"), fields("text-only"), false),
+    )
+    .await;
+    let report = run(test, LegacyVacationMode::Apply).await;
+    assert_eq!(
+        (report.candidates, report.converted, report.conflicts.len()),
+        (1, 1, 0),
+        "{:?}",
+        report.conflicts
+    );
+    assert!(archive(test, a_id, legacy).await.is_none());
+    assert_eq!(active_id(test, a_id).await, Some(jmap_client_id(&main)));
+    assert_readback(a, "text-only", false).await;
+    clear(test, a).await;
     admin
         .registry_destroy_all(ObjectType::SieveUserScript)
         .await;
     admin.reload_settings().await;
+
+    // The active script's program does not load and its source does not
+    // compile: its includes cannot be read.
+    let main = plant(
+        test,
+        a_id,
+        Plant {
+            name: "legacy-main",
+            source: b"this is not sieve\r\n",
+            fields: None,
+            active: true,
+            stale: true,
+        },
+    )
+    .await;
+    assert_eq!(active_id(test, a_id).await, Some(main));
+    let legacy = plant(
+        test,
+        a_id,
+        Plant::legacy(&golden("text-only"), fields("text-only"), false),
+    )
+    .await;
+    assert_conflict(
+        test,
+        a_id,
+        legacy,
+        LegacyVacationConflict::UncompilableScript,
+    )
+    .await;
+    clear(test, a).await;
 }
 
 /// The conversion is one transaction: an edit raced into it fails its
 /// assertions and the retry converts the edited state; an interruption
 /// before the commit leaves every row as it was; the retry converts; a
 /// rerun after the commit changes nothing.
-async fn transactions(test: &TestServer, a: &Account) {
+async fn transactions(test: &TestServer, a: &Account, smtp_rx: &mut mpsc::Receiver<MockMessage>) {
     println!("legacy vacation: transactions");
     let a_id = a.id().document_id();
 
@@ -902,6 +986,174 @@ async fn transactions(test: &TestServer, a: &Account) {
         "the legacy script's blob link survived"
     );
     clear(test, a).await;
+
+    // The legacy archive rewritten in the window (a delivery recompiles the
+    // responder's stale program): the delete's archive assertion fails and
+    // the retry converts the recompiled archive.
+    let legacy = plant(
+        test,
+        a_id,
+        Plant {
+            stale: true,
+            ..Plant::legacy(&golden("text-only"), fields("text-only"), true)
+        },
+    )
+    .await;
+    let (report, ()) = apply_raced(test, a_id, async {
+        let sender = "legacy-raced-recompile@remote.org";
+        deliver(sender, a.name()).await;
+        assert_message_delivery(
+            smtp_rx,
+            MockMessage::new("<>", [format!("<{sender}>").as_str()], "@a CRLF line."),
+        )
+        .await;
+        let recompiled = archive(test, a_id, legacy).await.unwrap();
+        assert_ne!(
+            recompiled
+                .unarchive::<SieveScript>()
+                .unwrap()
+                .script
+                .as_slice(),
+            b"stale bytecode",
+            "not recompiled in the window"
+        );
+    })
+    .await;
+    assert_eq!((report.converted, report.conflicts.len()), (1, 0));
+    assert!(archive(test, a_id, legacy).await.is_none());
+    assert_eq!(active_id(test, a_id).await, Some(0));
+    assert_readback(a, "text-only", true).await;
+    clear(test, a).await;
+
+    // Document 0 created in the window (a disabled managed vacation): the
+    // conversion's assertion that it is absent fails and the retry reports
+    // the existing managed vacation; nothing of the legacy script changes.
+    let legacy = plant(
+        test,
+        a_id,
+        Plant::legacy(&golden("text-only"), fields("text-only"), false),
+    )
+    .await;
+    let legacy_before = archive(test, a_id, legacy).await.unwrap();
+    let (report, ()) = apply_raced(test, a_id, async {
+        let client = a.jmap_client().await;
+        let mut request = client.build();
+        request
+            .set_vacation_response()
+            .update("singleton")
+            .is_enabled(false)
+            .subject(Some("Managed in the window"));
+        request
+            .send_single::<VacationResponseSetResponse>()
+            .await
+            .unwrap()
+            .updated("singleton")
+            .unwrap();
+        assert!(archive(test, a_id, 0).await.is_some());
+    })
+    .await;
+    assert_receipt(
+        &report,
+        a_id,
+        legacy,
+        LegacyVacationConflict::ExistingManagedVacation,
+    );
+    assert_eq!(report.converted, 0);
+    assert_eq!(
+        archive(test, a_id, legacy).await.unwrap().version,
+        legacy_before.version
+    );
+    assert_eq!(active_id(test, a_id).await, None);
+    clear(test, a).await;
+
+    // The active script edited in the window to include the legacy script:
+    // the walked script's archive assertion fails and the retry reports the
+    // include.
+    let client = a.jmap_client().await;
+    let main = client
+        .sieve_script_create("legacy-main", UNRELATED, true)
+        .await
+        .unwrap()
+        .take_id();
+    let legacy = plant(
+        test,
+        a_id,
+        Plant::legacy(&golden("text-only"), fields("text-only"), false),
+    )
+    .await;
+    let (report, ()) = apply_raced(test, a_id, async {
+        client
+            .sieve_script_replace(
+                &main,
+                "require \"include\";\r\ninclude :optional \"vacation\";\r\nkeep;\r\n",
+                false,
+            )
+            .await
+            .unwrap();
+    })
+    .await;
+    assert_receipt(
+        &report,
+        a_id,
+        legacy,
+        LegacyVacationConflict::IncludedLegacy,
+    );
+    assert_eq!(report.converted, 0);
+    assert!(archive(test, a_id, legacy).await.is_some());
+    assert!(archive(test, a_id, 0).await.is_none());
+    assert_eq!(active_id(test, a_id).await, Some(jmap_client_id(&main)));
+    clear(test, a).await;
+
+    // Every attempt loses an assertion: the conversion gives up after its
+    // retries with an error, and nothing changes; without the conflict, the
+    // next run converts.
+    plant(
+        test,
+        a_id,
+        Plant::legacy(&golden("default"), fields("default"), true),
+    )
+    .await;
+    let before = snapshot(test, a_id).await;
+    test_hooks::set_commit_conflict(Some(a_id));
+    assert!(
+        legacy_vacation_report(&fresh(test), LegacyVacationMode::Apply)
+            .await
+            .is_err()
+    );
+    assert!(
+        convert_legacy_vacation(&fresh(test), LegacyVacationMode::Apply)
+            .await
+            .is_err()
+    );
+    test_hooks::set_commit_conflict(None);
+    assert_eq!(before, snapshot(test, a_id).await, "after the lost retries");
+    assert_eq!(run(test, LegacyVacationMode::Apply).await.converted, 1);
+    assert_readback(a, "default", true).await;
+    clear(test, a).await;
+}
+
+/// Runs `apply` held at its commit, runs `edit` in the window, releases it
+/// and returns its report.
+async fn apply_raced<T>(
+    test: &TestServer,
+    account_id: u32,
+    edit: impl std::future::Future<Output = T>,
+) -> (LegacyVacationReport, T) {
+    let pause = test_hooks::Pause::new(account_id);
+    test_hooks::set_commit_pause(Some(pause.clone()));
+    let server = fresh(test);
+    let task =
+        tokio::spawn(
+            async move { legacy_vacation_report(&server, LegacyVacationMode::Apply).await },
+        );
+    tokio::time::timeout(Duration::from_secs(30), pause.arrived.notified())
+        .await
+        .expect("the conversion reached its commit");
+    let edited = edit.await;
+    pause.release.notify_one();
+    let report = task.await.unwrap().unwrap();
+    test_hooks::set_commit_pause(None);
+    (report, edited)
 }
 
 /// The active selection decides the imported flag and is kept: an enabled
@@ -1000,7 +1252,7 @@ fn jmap_client_id(id: &str) -> u32 {
 /// first delivery with the flag unset; the recompile keeps the settings, so
 /// the conversion still finds them. Each rewrite of the responder's archive
 /// (the recompile, then the conversion) lets a sender answered before it get
-/// at most one more reply; a fresh sender gets exactly one.
+/// exactly one more reply; a fresh sender gets exactly one.
 async fn recompile_and_suppression(
     test: &TestServer,
     a: &Account,
@@ -1026,10 +1278,15 @@ async fn recompile_and_suppression(
     .await;
     // The delivery that recompiled records its reply under the released
     // archive's hash, and the recompiled archive has another (upstream's
-    // `sieve_script_recompile` keeps the version it read), so the sender
-    // may be answered once more, then never.
+    // `sieve_script_recompile` returns the version it read, and every
+    // delivery loads the stored archive), so the sender is answered exactly
+    // once more, then never.
     deliver(answered, a.name()).await;
-    assert!(replies(smtp_rx, answered).await <= 1);
+    assert_message_delivery(
+        smtp_rx,
+        MockMessage::new("<>", [format!("<{answered}>").as_str()], "@a CRLF line."),
+    )
+    .await;
     deliver(answered, a.name()).await;
     expect_nothing(smtp_rx).await;
     let recompiled = archive(test, a_id, legacy).await.unwrap();
@@ -1047,9 +1304,14 @@ async fn recompile_and_suppression(
     assert_eq!(run(test, LegacyVacationMode::Apply).await.converted, 1);
     assert_readback(a, "text-only", true).await;
 
-    // Previously answered: at most one more reply, then none.
+    // Previously answered: the managed script's archive has another hash,
+    // so exactly one more reply, then none.
     deliver(answered, a.name()).await;
-    assert!(replies(smtp_rx, answered).await <= 1);
+    assert_message_delivery(
+        smtp_rx,
+        MockMessage::new("<>", [format!("<{answered}>").as_str()], "@a CRLF line."),
+    )
+    .await;
     deliver(answered, a.name()).await;
     expect_nothing(smtp_rx).await;
 

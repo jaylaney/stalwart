@@ -228,6 +228,7 @@ pub(crate) struct LegacyConversion {
     pub(crate) document_id: u32,
     pub(crate) archive: Archive<ArchiveBytes>,
     pub(crate) selection: Option<u32>,
+    pub(crate) walked: Vec<(u32, Archive<ArchiveBytes>)>,
 }
 
 /// The conversion mode of the managed writer: the ordinary save's path, with
@@ -463,11 +464,14 @@ async fn save_managed(
             }
             Activation::Unchanged => false,
         };
-        if conversion.is_some() {
-            crate::sieve::legacy_vacation::before_commit(&batch, account_id).await?;
-        }
+        let committed = if conversion.is_some() {
+            crate::sieve::legacy_vacation::before_commit(&mut batch, account_id).await?;
+            crate::sieve::legacy_vacation::commit(this, batch).await
+        } else {
+            this.commit_batch(batch).await
+        };
 
-        match this.commit_batch(batch).await {
+        match committed {
             Ok(ids) => {
                 if let Some((reason, keep_copy)) = decode_failure {
                     trc::error!(
@@ -489,7 +493,9 @@ async fn save_managed(
                             .caused_by(trc::location!())
                     );
                 }
-                if active_changed || conversion.is_some() {
+                if conversion.is_some() {
+                    crate::sieve::legacy_vacation::after_commit(this, account_id);
+                } else if active_changed {
                     this.invalidate_caches(CacheInvalidation::ActiveSieveScript(account_id).into())
                         .await
                         .caused_by(trc::location!())?;

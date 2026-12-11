@@ -37,7 +37,7 @@ use super::{
         },
     },
 };
-use common::{Server, auth::AccessToken};
+use common::{Server, auth::AccessToken, ipc::CacheInvalidation};
 use jmap_proto::types::date::UTCDate;
 use mail_builder::MessageBuilder;
 use registry::schema::prelude::ObjectType;
@@ -50,7 +50,7 @@ use store::{
     ValueKey,
     registry::RegistryQuery,
     roaring::RoaringBitmap,
-    write::{Archive, ArchiveBytes, BatchBuilder},
+    write::{Archive, ArchiveBytes, AssignedIds, BatchBuilder},
 };
 use trc::{AddContext, StoreEvent};
 use types::{collection::Collection, field::SieveField};
@@ -115,9 +115,13 @@ pub enum LegacyVacationConflict {
     /// A script reachable from the active one includes the managed script,
     /// which the conversion would create.
     IncludedManaged,
-    /// A reachable include cannot be resolved safely (a dynamic name, or a
-    /// script that cannot be read or compiled).
+    /// A reachable include cannot be resolved safely (a dynamic name, a
+    /// script that is gone, or a program whose operations do not decode).
     UnsafeInclude,
+    /// The active script, or a script it reaches, has a stored program that
+    /// does not load and a source that is missing or does not compile, so
+    /// its includes cannot be read.
+    UncompilableScript,
 }
 
 impl LegacyVacationConflict {
@@ -134,6 +138,7 @@ impl LegacyVacationConflict {
             Self::IncludedLegacy => "included_legacy",
             Self::IncludedManaged => "included_managed",
             Self::UnsafeInclude => "unsafe_include",
+            Self::UncompilableScript => "uncompilable_script",
         }
     }
 }
@@ -179,35 +184,111 @@ impl LegacyVacationReport {
     }
 }
 
+/// What the startup does with the variable's value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupPlan {
+    /// The variable is unset.
+    Unset,
+    /// Set in bootstrap or recovery mode, where it is ignored.
+    Ignored,
+    /// Neither `check` nor `apply` (or not Unicode): startup is refused.
+    Invalid,
+    Run(LegacyVacationMode),
+}
+
+/// `value` is the variable as read (`Some("")` for a value that is not
+/// Unicode); `skip` is bootstrap or recovery mode.
+fn startup_plan(value: Option<&str>, skip: bool) -> StartupPlan {
+    match value {
+        None => StartupPlan::Unset,
+        Some(_) if skip => StartupPlan::Ignored,
+        Some(value) => {
+            LegacyVacationMode::parse(value.trim()).map_or(StartupPlan::Invalid, StartupPlan::Run)
+        }
+    }
+}
+
+/// What startup does after a run: `check` always exits (zero when clean),
+/// a clean `apply` continues, and any conflict or failure exits nonzero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupOutcome {
+    Continue,
+    ExitSuccess,
+    ExitFailure,
+}
+
+fn startup_outcome(mode: LegacyVacationMode, clean: bool) -> StartupOutcome {
+    match (clean, mode) {
+        (true, LegacyVacationMode::Check) => StartupOutcome::ExitSuccess,
+        (true, LegacyVacationMode::Apply) => StartupOutcome::Continue,
+        (false, _) => StartupOutcome::ExitFailure,
+    }
+}
+
+impl StartupOutcome {
+    fn exit_code(self) -> Option<ExitCode> {
+        match self {
+            StartupOutcome::Continue => None,
+            StartupOutcome::ExitSuccess => Some(ExitCode::SUCCESS),
+            StartupOutcome::ExitFailure => Some(ExitCode::FAILURE),
+        }
+    }
+}
+
 /// The startup hook: `None` continues startup, `Some` exits with the code.
 pub async fn legacy_vacation_startup(server: &Server, skip: bool) -> Option<ExitCode> {
-    let value = std::env::var(LEGACY_VACATION_ENV).ok()?;
-    if skip {
-        eprintln!("{LEGACY_VACATION_ENV} is ignored in bootstrap and recovery mode.");
-        return None;
-    }
-    let Some(mode) = LegacyVacationMode::parse(value.trim()) else {
-        eprintln!("{LEGACY_VACATION_ENV} must be \"check\" or \"apply\".");
-        trc::event!(
-            Server(trc::ServerEvent::StartupError),
-            Details = "Invalid legacy vacation conversion mode, aborting startup.",
-        );
-        return Some(ExitCode::FAILURE);
+    let value = match std::env::var(LEGACY_VACATION_ENV) {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => Some(String::new()),
     };
-    match (convert_legacy_vacation(server, mode).await, mode) {
-        (Ok(()), LegacyVacationMode::Check) => Some(ExitCode::SUCCESS),
-        (Ok(()), LegacyVacationMode::Apply) => None,
-        (Err(_), _) => Some(ExitCode::FAILURE),
+    match startup_plan(value.as_deref(), skip) {
+        StartupPlan::Unset => None,
+        StartupPlan::Ignored => {
+            eprintln!("{LEGACY_VACATION_ENV} is ignored in bootstrap and recovery mode.");
+            None
+        }
+        StartupPlan::Invalid => {
+            eprintln!("{LEGACY_VACATION_ENV} must be \"check\" or \"apply\".");
+            trc::event!(
+                Server(trc::ServerEvent::StartupError),
+                Details = "Invalid legacy vacation conversion mode, aborting startup.",
+            );
+            StartupOutcome::ExitFailure.exit_code()
+        }
+        StartupPlan::Run(mode) => {
+            let clean = convert_legacy_vacation(server, mode).await.is_ok();
+            startup_outcome(mode, clean).exit_code()
+        }
+    }
+}
+
+/// Where a run failed: in the read-only scan, with nothing written, or in
+/// the conversion after a clean scan, with the accounts before the failing
+/// one converted (a rerun finds them clean and converts the rest).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Scan,
+    Conversion,
+}
+
+impl Phase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Phase::Scan => "read",
+            Phase::Conversion => "conversion",
+        }
     }
 }
 
 /// Scans every account (`Check`), or scans and then converts (`Apply`).
-/// Returns an error on any conflict or read failure; `Apply` writes nothing
+/// Returns an error on any conflict or failure; `Apply` writes nothing
 /// unless the whole scan is clean.
 pub async fn convert_legacy_vacation(server: &Server, mode: LegacyVacationMode) -> trc::Result<()> {
-    let result = legacy_vacation_report(server, mode).await;
+    let mut report = LegacyVacationReport::default();
+    let result = scan_and_convert(server, mode, &mut report).await;
     match &result {
-        Ok(report) => {
+        Ok(()) => {
             for receipt in &report.conflicts {
                 eprintln!("{receipt}");
             }
@@ -223,26 +304,38 @@ pub async fn convert_legacy_vacation(server: &Server, mode: LegacyVacationMode) 
                 Value = summary,
             );
         }
-        Err(err) => {
+        Err((phase, err)) => {
             let account_id = err.value(trc::Key::AccountId).and_then(|v| v.to_uint());
             eprintln!(
-                "legacy vacation {}: read failure on account {}",
+                "legacy vacation {}: {} failure on account {}",
                 mode.as_str(),
+                phase.as_str(),
                 account_id.map_or_else(|| "unknown".to_string(), |id| id.to_string())
             );
+            // After a clean scan, the accounts converted so far are
+            // committed: the summary says how many.
+            let summary = (*phase == Phase::Conversion).then(|| {
+                let summary = report.summary(mode);
+                println!("{summary}");
+                summary
+            });
             trc::event!(
                 Server(trc::ServerEvent::StartupError),
-                Details = "Legacy vacation conversion failed",
+                Details = match phase {
+                    Phase::Scan => "Legacy vacation scan failed",
+                    Phase::Conversion => "Legacy vacation conversion failed",
+                },
                 AccountId = account_id,
+                Value = summary,
             );
         }
     }
     match result {
-        Ok(report) if report.conflicts.is_empty() => Ok(()),
-        Ok(_) => Err(StoreEvent::UnexpectedError
+        Ok(()) if report.conflicts.is_empty() => Ok(()),
+        Ok(()) => Err(StoreEvent::UnexpectedError
             .into_err()
             .details("Legacy vacation conflicts")),
-        Err(err) => Err(err),
+        Err((_, err)) => Err(err),
     }
 }
 
@@ -252,20 +345,30 @@ pub async fn legacy_vacation_report(
     server: &Server,
     mode: LegacyVacationMode,
 ) -> trc::Result<LegacyVacationReport> {
+    let mut report = LegacyVacationReport::default();
+    scan_and_convert(server, mode, &mut report)
+        .await
+        .map(|()| report)
+        .map_err(|(_, err)| err)
+}
+
+async fn scan_and_convert(
+    server: &Server,
+    mode: LegacyVacationMode,
+    report: &mut LegacyVacationReport,
+) -> Result<(), (Phase, trc::Error)> {
     let accounts = server
         .registry()
         .query::<RoaringBitmap>(RegistryQuery::new(ObjectType::Account))
         .await
-        .caused_by(trc::location!())?;
-    let mut report = LegacyVacationReport {
-        accounts: accounts.len(),
-        ..Default::default()
-    };
+        .caused_by(trc::location!())
+        .map_err(|err| (Phase::Scan, err))?;
+    report.accounts = accounts.len();
     let mut candidates = Vec::new();
     for account_id in &accounts {
         match inspect(server, account_id)
             .await
-            .map_err(|err| err.account_id(account_id))?
+            .map_err(|err| (Phase::Scan, err.account_id(account_id)))?
         {
             Inspection::Clean => {}
             Inspection::Conflict(receipt) => report.conflicts.push(receipt),
@@ -274,19 +377,19 @@ pub async fn legacy_vacation_report(
     }
     report.candidates = candidates.len() as u64;
     if mode == LegacyVacationMode::Check || !report.conflicts.is_empty() {
-        return Ok(report);
+        return Ok(());
     }
     for account_id in candidates {
         match convert_account(server, account_id)
             .await
-            .map_err(|err| err.account_id(account_id))?
+            .map_err(|err| (Phase::Conversion, err.account_id(account_id)))?
         {
             Converted::Done => report.converted += 1,
             Converted::Nothing => {}
             Converted::Conflict(receipt) => report.conflicts.push(receipt),
         }
     }
-    Ok(report)
+    Ok(())
 }
 
 enum Converted {
@@ -314,6 +417,7 @@ async fn convert_account(server: &Server, account_id: u32) -> trc::Result<Conver
             archive,
             vacation,
             selection,
+            walked,
             mut state,
         } = *candidate;
         state.script.set_vacation(vacation.clone());
@@ -321,6 +425,7 @@ async fn convert_account(server: &Server, account_id: u32) -> trc::Result<Conver
             document_id,
             archive,
             selection,
+            walked,
         };
         match managed_script_convert(server, changed_by, account_id, state, conversion).await? {
             Ok(_) => {
@@ -381,6 +486,8 @@ struct Candidate {
     archive: Archive<ArchiveBytes>,
     vacation: VacationResponse,
     selection: Option<u32>,
+    /// The personal scripts the include walk read, with their archives.
+    walked: Vec<(u32, Archive<ArchiveBytes>)>,
     state: ManagedScriptState,
 }
 
@@ -475,17 +582,20 @@ async fn inspect(server: &Server, account_id: u32) -> trc::Result<Inspection> {
     if is_enabled && state.script.runs_anything() {
         return fail(LegacyVacationConflict::DormantRules);
     }
-    if let Some(active) = selection.filter(|id| *id != document_id && *id != 0)
-        && let Some(kind) = walk_includes(server, account_id, active, document_id).await?
-    {
-        return fail(kind);
-    }
+    let walked = match selection.filter(|id| *id != document_id && *id != 0) {
+        Some(active) => match walk_includes(server, account_id, active, document_id).await? {
+            Ok(walked) => walked,
+            Err(kind) => return fail(kind),
+        },
+        None => Vec::new(),
+    };
 
     Ok(Inspection::Candidate(Box::new(Candidate {
         document_id,
         archive,
         vacation,
         selection,
+        walked,
         state,
     })))
 }
@@ -553,14 +663,17 @@ enum Node {
 /// the configured untrusted scripts), with a visited set per namespace.
 /// Optional and unresolved edges are followed when they resolve. The
 /// conversion must not change what any reachable include resolves to.
+/// Returns the personal scripts read, with the archives the conversion's
+/// transaction asserts, or the conflict.
 async fn walk_includes(
     server: &Server,
     account_id: u32,
     active: u32,
     legacy: u32,
-) -> trc::Result<Option<LegacyVacationConflict>> {
+) -> trc::Result<Result<Vec<(u32, Archive<ArchiveBytes>)>, LegacyVacationConflict>> {
     let managed_exists = read_archive(server, account_id, 0).await?.is_some();
     let mut visited = HashSet::new();
+    let mut walked = Vec::new();
     let mut stack = vec![Node::Personal(active)];
     while let Some(node) = stack.pop() {
         if !visited.insert(node.clone()) {
@@ -569,9 +682,15 @@ async fn walk_includes(
         let mut edges = Vec::new();
         let readable = match &node {
             Node::Personal(document_id) => {
-                let Some(bytecode) = personal_bytecode(server, account_id, *document_id).await?
-                else {
-                    return Ok(Some(LegacyVacationConflict::UnsafeInclude));
+                let bytecode = match personal_bytecode(server, account_id, *document_id).await? {
+                    Personal::Missing => return Ok(Err(LegacyVacationConflict::UnsafeInclude)),
+                    Personal::Uncompilable => {
+                        return Ok(Err(LegacyVacationConflict::UncompilableScript));
+                    }
+                    Personal::Bytecode { archive, bytecode } => {
+                        walked.push((*document_id, archive));
+                        bytecode
+                    }
                 };
                 Sieve::from_bytes(&bytecode)
                     .ok()
@@ -584,11 +703,11 @@ async fn walk_includes(
                 .is_some_and(|sieve| collect_includes(sieve, &mut edges)),
         };
         if !readable {
-            return Ok(Some(LegacyVacationConflict::UnsafeInclude));
+            return Ok(Err(LegacyVacationConflict::UnsafeInclude));
         }
         for edge in edges {
             match edge {
-                Edge::Dynamic => return Ok(Some(LegacyVacationConflict::UnsafeInclude)),
+                Edge::Dynamic => return Ok(Err(LegacyVacationConflict::UnsafeInclude)),
                 Edge::Global(name) => {
                     if server.core.sieve.untrusted_script(&name).is_some() {
                         stack.push(Node::Global(name));
@@ -596,7 +715,7 @@ async fn walk_includes(
                 }
                 Edge::Personal(name) if is_managed_script(&name) => {
                     if !managed_exists {
-                        return Ok(Some(LegacyVacationConflict::IncludedManaged));
+                        return Ok(Err(LegacyVacationConflict::IncludedManaged));
                     }
                 }
                 Edge::Personal(name) => {
@@ -612,7 +731,7 @@ async fn walk_includes(
                         .min();
                     match target {
                         Some(id) if id == legacy => {
-                            return Ok(Some(LegacyVacationConflict::IncludedLegacy));
+                            return Ok(Err(LegacyVacationConflict::IncludedLegacy));
                         }
                         Some(id) => stack.push(Node::Personal(id)),
                         None => {}
@@ -621,7 +740,7 @@ async fn walk_includes(
             }
         }
     }
-    Ok(None)
+    Ok(Ok(walked))
 }
 
 enum Edge {
@@ -645,36 +764,52 @@ fn collect_includes(sieve: &Sieve<'_>, edges: &mut Vec<Edge>) -> bool {
     true
 }
 
+enum Personal {
+    /// The script is gone.
+    Missing,
+    /// The stored program does not load, and the source is missing or does
+    /// not compile.
+    Uncompilable,
+    Bytecode {
+        archive: Archive<ArchiveBytes>,
+        bytecode: Vec<u8>,
+    },
+}
+
 /// The script's bytecode without writing: the stored program when it loads,
-/// otherwise a compilation of its source in memory.
+/// otherwise a compilation of its source in memory (the staleness test of
+/// `verified_script` in `ingest.rs`).
 async fn personal_bytecode(
     server: &Server,
     account_id: u32,
     document_id: u32,
-) -> trc::Result<Option<Vec<u8>>> {
+) -> trc::Result<Personal> {
     let Some(archive) = read_archive(server, account_id, document_id).await? else {
-        return Ok(None);
+        return Ok(Personal::Missing);
     };
     let script = archive
         .unarchive::<SieveScript>()
         .caused_by(trc::location!())?;
     if Sieve::from_bytes(script.script.as_ref()).is_ok() {
-        return Ok(Some(script.script.to_vec()));
+        let bytecode = script.script.to_vec();
+        return Ok(Personal::Bytecode { archive, bytecode });
     }
     let Some(source) = server
         .get_blob(script.blob_hash.0.as_ref(), 0..usize::MAX)
         .await
         .caused_by(trc::location!())?
     else {
-        return Ok(None);
+        return Ok(Personal::Uncompilable);
     };
-    Ok(server
-        .core
-        .sieve
-        .untrusted_compiler
-        .compile(&source)
-        .ok()
-        .map(|sieve| sieve.to_bytes()))
+    Ok(
+        match server.core.sieve.untrusted_compiler.compile(&source).ok() {
+            Some(sieve) => Personal::Bytecode {
+                archive,
+                bytecode: sieve.to_bytes(),
+            },
+            None => Personal::Uncompilable,
+        },
+    )
 }
 
 /// The archived legacy settings, kept by `sieve_script_recompile`.
@@ -692,6 +827,12 @@ pub(crate) fn legacy_fields(script: &ArchivedSieveScript) -> Option<LegacyFields
 /// (`adb417777`'s `crates/jmap/src/vacation/set.rs::build_script`), with a
 /// fresh MIME boundary when the response has an HTML part.
 pub(crate) fn legacy_source(fields: &LegacyFields) -> Vec<u8> {
+    legacy_source_parts(fields).0
+}
+
+/// The emit and the offset where the quoted MIME body starts (after the
+/// subject), where the generated `boundary=` parameter is.
+fn legacy_source_parts(fields: &LegacyFields) -> (Vec<u8>, usize) {
     let mut script = Vec::with_capacity(1024);
     script.extend_from_slice(b"require [\"vacation\", \"relational\", \"date\"];\r\n\r\n");
     let mut num_blocks = 0;
@@ -734,6 +875,7 @@ pub(crate) fn legacy_source(fields: &LegacyFields) -> Vec<u8> {
     let mut message_body = Vec::with_capacity(256);
     builder.write_body(&mut message_body).ok();
     script.push(b'"');
+    let body = script.len();
     for ch in message_body {
         if ch == b'\\' || ch == b'"' {
             script.push(b'\\');
@@ -744,7 +886,7 @@ pub(crate) fn legacy_source(fields: &LegacyFields) -> Vec<u8> {
     for _ in 0..num_blocks {
         script.extend_from_slice(b"}\r\n");
     }
-    script
+    (script, body)
 }
 
 const BOUNDARY_PARAM: &[u8] = b"boundary=\\\"";
@@ -752,17 +894,21 @@ const BOUNDARY_PARAM: &[u8] = b"boundary=\\\"";
 /// Whether `stored` is the released writer's source for `fields`, exactly,
 /// except that a multipart response keeps its original boundary, which must
 /// be a well-formed generated boundary and appear at the generated
-/// positions only.
+/// positions only. The boundary is looked for in the MIME body only, so a
+/// subject that contains `boundary="` is compared like any other byte.
 pub(crate) fn legacy_source_matches(fields: &LegacyFields, stored: &[u8]) -> bool {
     if fields.html_body.is_none() {
         return legacy_source(fields) == stored;
     }
     for _ in 0..8 {
-        let expected = legacy_source(fields);
-        let Some(generated) = generated_boundary(&expected) else {
+        let (expected, body) = legacy_source_parts(fields);
+        let Some(generated) = generated_boundary(&expected[body..]) else {
             return false;
         };
-        let positions = occurrences(&expected, generated);
+        let positions = occurrences(&expected[body..], generated)
+            .into_iter()
+            .map(|position| position + body)
+            .collect::<Vec<_>>();
         if positions.len() != 4 {
             continue;
         }
@@ -788,6 +934,8 @@ pub(crate) fn legacy_source_matches(fields: &LegacyFields, stored: &[u8]) -> boo
     false
 }
 
+/// The first `boundary=` parameter's value in `script` (the MIME body when
+/// matching, where the generated header comes first).
 fn generated_boundary(script: &[u8]) -> Option<&[u8]> {
     let start = script
         .windows(BOUNDARY_PARAM.len())
@@ -832,7 +980,7 @@ fn is_generated_boundary(boundary: &[u8]) -> bool {
 }
 
 /// Runs before the conversion's commit: the conversion is one transaction.
-pub(crate) async fn before_commit(batch: &BatchBuilder, account_id: u32) -> trc::Result<()> {
+pub(crate) async fn before_commit(batch: &mut BatchBuilder, account_id: u32) -> trc::Result<()> {
     if batch.has_commit_points() {
         return Err(StoreEvent::UnexpectedError
             .into_err()
@@ -841,13 +989,43 @@ pub(crate) async fn before_commit(batch: &BatchBuilder, account_id: u32) -> trc:
             .caused_by(trc::location!()));
     }
     #[cfg(feature = "test_mode")]
-    test_hooks::before_commit(account_id).await?;
+    test_hooks::before_commit(batch, account_id).await?;
     Ok(())
+}
+
+/// The conversion's commit: the store write and the local cache marks and
+/// queue wakeups of `Server::commit_batch`, without its cluster broadcasts
+/// and push notifications. At startup nothing reads the broadcast channel
+/// until services start, so with pub/sub configured a broadcast per account
+/// would block once the channel's buffer filled; `apply` runs with every
+/// other node stopped and before any client connects.
+pub(crate) async fn commit(server: &Server, mut batch: BatchBuilder) -> trc::Result<AssignedIds> {
+    let mut assigned_ids = server.store().write_batch(&mut batch).await?;
+    server.inner.mark_caches_stale_from(&assigned_ids);
+    if let Some(hash) = batch.last_archive_hash() {
+        assigned_ids.push_archive_hash(hash);
+    }
+    let queues = batch.queue_notify();
+    if !queues.task_types.is_empty() {
+        server.notify_task_types(queues.task_types);
+    }
+    if queues.search_index {
+        server.notify_index_queue();
+    }
+    Ok(assigned_ids)
+}
+
+/// After the conversion's commit: the account's active script is reread on
+/// this node (no cluster broadcast, as in `commit`).
+pub(crate) fn after_commit(server: &Server, account_id: u32) {
+    server.invalidate_local_caches(&[CacheInvalidation::ActiveSieveScript(account_id)]);
 }
 
 /// Appends the legacy script's deletion, from the archive the preflight
 /// observed (its assertion), to the conversion's batch, without a commit
-/// point.
+/// point, and asserts the archive of every personal script the include walk
+/// read, so an edit of one in the window (an include of the legacy script
+/// added) fails the commit and the retry decides again.
 pub(crate) async fn retire_legacy(
     server: &Server,
     batch: &mut BatchBuilder,
@@ -867,17 +1045,29 @@ pub(crate) async fn retire_legacy(
         changed_by,
         batch,
     )
-    .await
+    .await?;
+    for (document_id, archive) in &conversion.walked {
+        batch
+            .with_account_id(account_id)
+            .with_collection(Collection::SieveScript)
+            .with_document(*document_id)
+            .assert_value(SieveField::Archive, archive);
+    }
+    Ok(())
 }
 
-/// Test-mode hooks (absent from the shipping build), keyed by account id
-/// and one-shot: `COMMIT_PAUSE` holds a conversion after its batch is built
+/// Test-mode hooks (absent from the shipping build), keyed by account id:
+/// `COMMIT_PAUSE` (one-shot) holds a conversion after its batch is built
 /// and before its commit, so a test can race an edit; `COMMIT_FAIL_ONCE`
-/// fails it there, as an interruption before the commit would.
+/// (one-shot) fails it there, as an interruption before the commit would;
+/// `COMMIT_CONFLICT` (until cleared) adds an assertion that never holds to
+/// every conversion batch of the account, so every attempt loses.
 #[cfg(feature = "test_mode")]
 pub mod test_hooks {
     use std::sync::{Arc, Mutex};
+    use store::write::{BatchBuilder, assert::AssertValue};
     use tokio::sync::Notify;
+    use types::{collection::Collection, field::PrincipalField};
 
     pub struct Pause {
         pub account_id: u32,
@@ -897,6 +1087,7 @@ pub mod test_hooks {
 
     pub static COMMIT_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
     pub static COMMIT_FAIL_ONCE: Mutex<Option<u32>> = Mutex::new(None);
+    pub static COMMIT_CONFLICT: Mutex<Option<u32>> = Mutex::new(None);
 
     pub fn set_commit_pause(pause: Option<Arc<Pause>>) {
         *COMMIT_PAUSE.lock().unwrap_or_else(|e| e.into_inner()) = pause;
@@ -906,7 +1097,21 @@ pub mod test_hooks {
         *COMMIT_FAIL_ONCE.lock().unwrap_or_else(|e| e.into_inner()) = account_id;
     }
 
-    pub(super) async fn before_commit(account_id: u32) -> trc::Result<()> {
+    pub fn set_commit_conflict(account_id: Option<u32>) {
+        *COMMIT_CONFLICT.lock().unwrap_or_else(|e| e.into_inner()) = account_id;
+    }
+
+    pub(super) async fn before_commit(
+        batch: &mut BatchBuilder,
+        account_id: u32,
+    ) -> trc::Result<()> {
+        if *COMMIT_CONFLICT.lock().unwrap_or_else(|e| e.into_inner()) == Some(account_id) {
+            batch
+                .with_account_id(account_id)
+                .with_collection(Collection::Principal)
+                .with_document(0)
+                .assert_value(PrincipalField::ActiveScriptId, AssertValue::U32(u32::MAX));
+        }
         let pause = {
             let mut slot = COMMIT_PAUSE.lock().unwrap_or_else(|e| e.into_inner());
             if slot.as_ref().is_some_and(|p| p.account_id == account_id) {
@@ -1076,5 +1281,111 @@ mod tests {
                 "{name}: inserted"
             );
         }
+    }
+
+    /// A subject holding `boundary="` precedes the MIME header in the
+    /// script: the boundary is taken from the body, so the writer's own emit
+    /// still matches and edits are still refused.
+    #[test]
+    fn upgrade_legacy_vacation_subject_boundary() {
+        for name in ["html-only", "multipart"] {
+            for subject in [
+                "boundary=\"",
+                "see boundary=\"1_2_3\" here",
+                "boundary=\"abc_def_123",
+                "x boundary=\"0a_b",
+            ] {
+                let mut fields = fields(name);
+                fields.subject = Some(subject.into());
+                let stored = legacy_source(&fields);
+                assert!(
+                    legacy_source_matches(&fields, &stored),
+                    "{name} {subject:?}: emit"
+                );
+                let mut edited = stored.clone();
+                let at = stored.len() - 6;
+                edited[at] ^= 0x01;
+                assert!(
+                    !legacy_source_matches(&fields, &edited),
+                    "{name} {subject:?}: edit"
+                );
+                let mut other = fields.clone();
+                other.subject = Some(format!("{subject}!"));
+                assert!(
+                    !legacy_source_matches(&other, &stored),
+                    "{name} {subject:?}: other subject"
+                );
+            }
+        }
+    }
+
+    /// The variable's value: unset, ignored in bootstrap and recovery mode,
+    /// trimmed, case-sensitive, and anything else (or a value that is not
+    /// Unicode, read as empty) refused.
+    #[test]
+    fn upgrade_legacy_vacation_startup_plan() {
+        use LegacyVacationMode::{Apply, Check};
+        for skip in [false, true] {
+            assert_eq!(startup_plan(None, skip), StartupPlan::Unset);
+        }
+        for value in ["check", "apply", "bogus", "", " check "] {
+            assert_eq!(startup_plan(Some(value), true), StartupPlan::Ignored);
+        }
+        for (value, plan) in [
+            ("check", StartupPlan::Run(Check)),
+            ("apply", StartupPlan::Run(Apply)),
+            (" check\n", StartupPlan::Run(Check)),
+            ("\tapply ", StartupPlan::Run(Apply)),
+            ("", StartupPlan::Invalid),
+            ("Check", StartupPlan::Invalid),
+            ("APPLY", StartupPlan::Invalid),
+            ("1", StartupPlan::Invalid),
+            ("check,apply", StartupPlan::Invalid),
+        ] {
+            assert_eq!(startup_plan(Some(value), false), plan, "{value:?}");
+        }
+    }
+
+    /// `check` exits, zero when clean; a clean `apply` continues startup;
+    /// a conflict or failure exits nonzero in either mode.
+    #[test]
+    fn upgrade_legacy_vacation_startup_outcome() {
+        use LegacyVacationMode::{Apply, Check};
+        assert_eq!(startup_outcome(Check, true), StartupOutcome::ExitSuccess);
+        assert_eq!(startup_outcome(Apply, true), StartupOutcome::Continue);
+        assert_eq!(startup_outcome(Check, false), StartupOutcome::ExitFailure);
+        assert_eq!(startup_outcome(Apply, false), StartupOutcome::ExitFailure);
+        assert!(StartupOutcome::Continue.exit_code().is_none());
+        assert_eq!(
+            format!("{:?}", StartupOutcome::ExitSuccess.exit_code()),
+            format!("{:?}", Some(ExitCode::SUCCESS))
+        );
+        assert_eq!(
+            format!("{:?}", StartupOutcome::ExitFailure.exit_code()),
+            format!("{:?}", Some(ExitCode::FAILURE))
+        );
+    }
+
+    /// Every conflict kind has its own fixed name.
+    #[test]
+    fn upgrade_legacy_vacation_conflict_kinds() {
+        use LegacyVacationConflict::*;
+        let kinds = [
+            MultipleLegacy,
+            Repurposed,
+            MissingSource,
+            SourceMismatch,
+            Unrepresentable,
+            UnreadableDestination,
+            ExistingManagedVacation,
+            DormantRules,
+            IncludedLegacy,
+            IncludedManaged,
+            UnsafeInclude,
+            UncompilableScript,
+        ];
+        let names = kinds.iter().map(|k| k.as_str()).collect::<HashSet<_>>();
+        assert_eq!(names.len(), kinds.len());
+        assert_eq!(UncompilableScript.as_str(), "uncompilable_script");
     }
 }
