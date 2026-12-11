@@ -3579,12 +3579,16 @@ async fn calendar_writer_parity(test: &TestServer) {
         .request_with_headers("PROPFIND", &home, [("depth", "1")], "")
         .await
         .with_status(StatusCode::MULTI_STATUS);
-    let href = listing
+    // A JMAP-created event has a random name without an extension
+    // (`DavName::new_with_rand_name`), so take the one member that is not
+    // the collection.
+    let members = listing
         .hrefs()
         .into_iter()
-        .find(|href| href.ends_with(".ics"))
-        .expect("the JMAP event's href")
-        .to_string();
+        .filter(|href| !href.ends_with('/'))
+        .collect::<Vec<_>>();
+    assert_eq!(members.len(), 1, "the JMAP event's href: {members:?}");
+    let href = members[0].to_string();
     let body = dav
         .request("GET", &href, "")
         .await
