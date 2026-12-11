@@ -1908,7 +1908,11 @@ and server versions; codec and handler tests alone do not qualify them.
     for a key account.
 58. A JMAP write stores what the CalDAV write of the same tree stores.
     Nothing JMAP-only is stored for a key account except values release
-    1 lists as visible by design.
+    1 lists as visible by design. From the 1.2.3 upgrade the reference
+    is the CalDAV write as upstream's `EventWriter` and the fork's
+    pipeline perform it: a key account's event through the pipeline, an
+    ordinary account's through `EventWriter`, which asserts the
+    ordinary provisioning fence in every committing chunk.
 59. A key account's event holds no per-user data. Sealing refuses one
     that does.
 60. Text of a key account's event is matched only in process memory,
@@ -1936,7 +1940,12 @@ and server versions; codec and handler tests alone do not qualify them.
 68. An upstream validation step is neither copied into `groupware` nor
     moved out of its handler. A fork step of a key account's calendar
     write exists once, in the pipeline, and both protocols call it
-    (D17).
+    (D17). From the 1.2.3 upgrade, upstream moved the ordinary CalDAV
+    PUT and DELETE writes into `groupware`'s `EventWriter`; the key
+    account's branch stays in the CalDAV handlers ahead of it, and the
+    ordinary provisioning assertion moves with upstream's write into
+    `EventWriter`, where it commits. JMAP's ordinary writer keeps its
+    own assertion.
 69. A write of the token record that only removes entries asserts the
     record alone and stores no wrap (D21).
 70. The token record never holds more than 32 grants (D20).
@@ -1987,6 +1996,15 @@ Amendments:
 - **Upgrade design, "Per-user event data"**: stands, now enforced
   against a reachable path (D10).
 - **Search spec decision 1** stands.
+- **Invariants 58 and 68, the 1.2.3 upgrade**: the storage reference
+  for JMAP is the CalDAV writer of 1.2.3 (`EventWriter` for an ordinary
+  account, the pipeline for a key account), and the handler-location
+  rule reads the key branch in the CalDAV handlers and the ordinary
+  assertion where `EventWriter` commits. A reader of a shared key
+  calendar may set its own colour and order over CalDAV and its own
+  personal properties over JMAP, under `Read`, as upstream lets the
+  reader of an ordinary calendar (the project owner's decision); a
+  shared property still needs `Modify`.
 - **Invitations spec 6.1 and 6.2**: the drain's trigger gains the scope
   clause of 5.5. A DAV request drains only when its token's scope admits
   calendars, and a JMAP request as 5.5 says.
