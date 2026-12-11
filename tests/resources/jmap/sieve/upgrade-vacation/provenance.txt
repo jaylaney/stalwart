@@ -1,0 +1,36 @@
+Golden scripts of the released vacation writer (Stalwart 1.2.3 upgrade, Task 7)
+
+Writer
+  release        fork 0.4.0-beta.1 (prerelease release-0.4.0-beta-1, tag fork-v0.4.0-beta.1)
+  source         adb417777a40658ef54acaf06b527dce8c6f8682 (clean detached worktree)
+  writer code    crates/jmap/src/vacation/set.rs at that commit (VacationResponse/set,
+                 build_script), mail-builder 2.0.1, mail-parser 1.0.1
+  build          export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
+                 cargo build -p stalwart --no-default-features --features rocks
+                 (debug profile, `dev` [unoptimized + debuginfo]; rustc 1.100.0 (0ef1bc386 2026-11-09);
+                 macOS arm64; built 2026-12-11T14:08:45Z to 14:12:43Z)
+  binary sha256  91ac58e4ff62b8ef0f64694e7f7a5dec8bae04baaf7e0a7c097105e6495b0fb8
+  --version      Stalwart Server fork v0.4.0-beta.1 (upstream v1.0.3 8b32686532d34623e9ce8e1237cf2bed9554af38; source adb417777a40658ef54acaf06b527dce8c6f8682; clean)
+
+Capture
+  command        python3 -I capture.py <writer>/target/debug/stalwart <run dir> <this directory>
+                 (run 2026-12-11T14:15:31Z to 14:15:35Z on a fresh RocksDB store; recovery
+                 listener 127.0.0.1:18480, then one plain HTTP listener 127.0.0.1:18481;
+                 RUST_MIN_STACK=16777216, since the debug build's handlers overflow the
+                 default worker stack; both server processes stopped by their exact pids)
+  account        vacation-golden@example.com (synthetic, password credential)
+  method         per case: VacationResponse/set (update singleton), VacationResponse/get,
+                 SieveScript/get, then GET of the `vacation` script's blobId from the
+                 session's download path, written verbatim (CRLF line ends and the
+                 generated MIME boundaries as stored)
+  order          the cases in cases.json, in order, on one account (one `vacation`
+                 script, rewritten per case; `disabled` changes isEnabled alone, so its
+                 blob is the previous case's)
+
+Files
+  <case>.sieve   the stored script source of each case
+  cases.json     each case's input, the writer's VacationResponse/get readback (the five
+                 archived fields and isEnabled), the script id, activity, blob id, size
+                 and SHA-256
+  SHA256SUMS     per-file SHA-256 of the .sieve files
+  capture.py     the producing script
