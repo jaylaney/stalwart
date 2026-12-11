@@ -5411,22 +5411,17 @@ async fn calendar_acl(test: &TestServer) {
 
     // Updating and deleting should fail.
     // 1.0 checks a sharee's update by what it changes: an empty patch changes
-    // nothing and is accepted; a sharing change needs `Share`. Release 6 spec
-    // 6.7: a key account's writer asks for the right to modify the caller's
-    // own entry before it looks at the patch, and a grantee at the `view`
-    // level holds none, so even the empty patch is refused.
-    assert_eq!(
-        jane.jmap_update_account(
-            john,
-            MethodObject::Calendar,
-            [(&john_calendar_id, json!({}))],
-            Vec::<(&str, &str)>::new(),
-        )
-        .await
-        .not_updated(&john_calendar_id)
-        .typ(),
-        "forbidden"
-    );
+    // nothing and is accepted; a sharing change needs `Share`. From the 1.2.3
+    // upgrade a key account's writer follows upstream here (release 6 spec
+    // 6.7 as amended).
+    jane.jmap_update_account(
+        john,
+        MethodObject::Calendar,
+        [(&john_calendar_id, json!({}))],
+        Vec::<(&str, &str)>::new(),
+    )
+    .await
+    .updated(&john_calendar_id);
     assert_eq!(
         jane.jmap_update_account(
             john,
@@ -5440,22 +5435,31 @@ async fn calendar_acl(test: &TestServer) {
         // Release 6 spec 6.11: `shareWith` is refused for a key account.
         "forbidden"
     );
-    // Release 6 spec 6.7: at the `view` level a grantee may not change its
-    // own entry of the calendar either.
+    // From the 1.2.3 upgrade (release 6 spec 6.7 as amended): at the `view`
+    // level a grantee changes its own entry's personal properties, as
+    // upstream's reader does, and is refused a shared one.
+    jane.jmap_update_account(
+        john,
+        MethodObject::Calendar,
+        [(&john_calendar_id, json!({"sortOrder": 6}))],
+        Vec::<(&str, &str)>::new(),
+    )
+    .await
+    .updated(&john_calendar_id);
     assert_eq!(
         jane.jmap_update_account(
             john,
             MethodObject::Calendar,
             [(
                 &john_calendar_id,
-                json!({"name": "Jane's version of John's Calendar"}),
+                json!({"description": "Jane's description of John's Calendar"}),
             )],
             Vec::<(&str, &str)>::new(),
         )
         .await
         .not_updated(&john_calendar_id)
-        .typ(),
-        "forbidden"
+        .description(),
+        "You are not allowed to modify this calendar."
     );
     assert_eq!(
         jane.jmap_destroy_account(
