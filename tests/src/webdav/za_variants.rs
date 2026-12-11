@@ -816,10 +816,7 @@ pub async fn alarm_override(test: &TestServer) {
 /// UID holds its lease is refused, so one event and one scheduling item
 /// result.
 pub async fn calendar_writer_parity(test: &TestServer) {
-    use crate::utils::{
-        webdav::DummyWebDavClient,
-        za::{HookParked, key_accounts_mode},
-    };
+    use crate::utils::za::{HookParked, key_accounts_mode};
     use common::za::test_hooks;
     use serde_json::json;
     use types::id::Id;
@@ -1026,23 +1023,25 @@ DTSTART:20990105T090000Z\r\nDTEND:20990105T100000Z\r\nSUMMARY:{summary}\r\n\
                 .await
         })
         .await;
-        let competing =
-            DummyWebDavClient::new(john.account_id, owner.name(), owner.secret(), owner.name())
-                .request_with_headers(
-                    "PUT",
-                    &format!("{HOME}parity-race.ics"),
-                    [("content-type", "text/calendar")],
-                    ical(
-                        "za-parity-race",
-                        "parity race dav",
-                        "ORGANIZER:mailto:john@example.com\r\n\
+        // The PUT waits out the held lease's retries (about a second), past
+        // the DAV client's 500 ms timeout, so it takes the 5-second client.
+        let competing = crate::za::uid_lease::put(
+            owner.name(),
+            owner.secret(),
+            format!("{HOME}parity-race.ics"),
+            ical(
+                "za-parity-race",
+                "parity race dav",
+                "ORGANIZER:mailto:john@example.com\r\n\
 ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:jane@example.com\r\n",
-                    ),
-                )
-                .await
-                .status;
+            ),
+        )
+        .await;
         let created = parked.finish().await;
-        assert!(!competing.is_success(), "the competing create: {competing}");
+        assert!(
+            !(200..300).contains(&competing),
+            "the competing create: {competing}"
+        );
         let race_id = created.created_id(0).to_string();
         assert_eq!(
             uid_copies(test, john.account_id, "za-parity-race").await,

@@ -446,7 +446,9 @@ async fn update_own_entry(test: &TestServer, pair: &Pair, id: &str) {
     destroy(pair, id).await;
 }
 
-/// Spec 6.7: a grantee changes only its own entry, and only at `edit`.
+/// Spec 6.7: a grantee changes only its own entry. From the 1.2.3 upgrade
+/// a grantee at `view` changes its own personal properties too, as upstream
+/// lets the reader of an ordinary calendar; a shared property needs `edit`.
 async fn grantee_updates_only_its_entry(test: &TestServer, pair: &Pair) {
     const OWN: &str = "jmapcal-own-entry";
     let document_id = make_calendar(test, &pair.key, &pair.dav, OWN).await;
@@ -482,7 +484,17 @@ async fn grantee_updates_only_its_entry(test: &TestServer, pair: &Pair) {
     assert_eq!(calendar_entry(&pair.key, &pair.key, &id).await["name"], OWN);
 
     regrant(pair, OWN, "view").await;
-    let reply = calendar_set(&pair.key2, &pair.key, update).await;
+    let update = json!({ "update": { &id: { "name": "Viewer name canary", "sortOrder": 4 } } });
+    calendar_set(&pair.key2, &pair.key, update)
+        .await
+        .updated(&id);
+    assert_eq!(
+        calendar_entry(&pair.key2, &pair.key, &id).await["name"],
+        "Viewer name canary"
+    );
+    assert_eq!(calendar_entry(&pair.key, &pair.key, &id).await["name"], OWN);
+    let shared = json!({ "update": { &id: { "description": "Viewer description canary" } } });
+    let reply = calendar_set(&pair.key2, &pair.key, shared).await;
     assert_eq!(
         set_error(reply.not_updated(&id)).0,
         "forbidden",
@@ -1880,7 +1892,9 @@ async fn grantee_calendar_writes(test: &TestServer, pair: &Pair) {
     let reply = calendar_set(
         &pair.key2,
         &pair.key,
-        json!({ "update": { &default: { "name": "x" }, &viewed: { "name": "x" } } }),
+        // A shared property: from the 1.2.3 upgrade a `view` grantee sets its
+        // own personal ones (`grantee_updates_only_its_entry`).
+        json!({ "update": { &default: { "name": "x" }, &viewed: { "description": "x" } } }),
     )
     .await;
     assert_eq!(reply.error_type_at(0), None, "{reply:?}");

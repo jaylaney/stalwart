@@ -1397,7 +1397,12 @@ from the cache, as upstream does, and opens nothing.
 - **Update** edits the caller's own entry through the calendar's context
   and reseals it (`seal_calendar_changes`). A grantee changes only its
   own entry, and only at the `edit` level: a grantee at the `view` level
-  is refused with `forbidden`, as CalDAV's PROPPATCH refuses it. The
+  is refused with `forbidden`, as CalDAV's PROPPATCH refuses it. From
+  the 1.2.3 upgrade a grantee at the `view` level changes its own
+  personal properties (the ones upstream's `Calendar/set` lets the
+  reader of an ordinary calendar change), and only a shared property
+  needs `edit` (the project owner's decision; CalDAV's PROPPATCH
+  admits colour and order at `view`, as upstream's does). The
   handler never adds a preference entry: a grantee's
   entry exists from the grant, and a caller with no stored entry is
   refused.
@@ -2260,7 +2265,8 @@ Calls of this spec that change what a user or an operator sees:
   handling and context errors of 6.8 were approved by Jay, recorded
   2026-11-15; the earlier origin-inference candidate is superseded.
 - **6.7**: a grantee at the `view` level cannot rename or recolour its
-  own entry of a shared calendar from a JMAP client.
+  own entry of a shared calendar from a JMAP client. Closed by the
+  1.2.3 upgrade: it can, as upstream allows for an ordinary calendar.
 - **D11**: the `/set` answer does not carry the alerts the server wrote.
 - **6.4**: a text search without a time range holds the terms of every
   event of the account in memory for the request.

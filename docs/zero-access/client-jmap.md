@@ -133,8 +133,10 @@ can show, recorded so it is not mistaken for a client fault):
   in each override whose title differed from the master's when the defaults were written (Task 39,
   F1). An ordinary account's events show the same patch when their alarms carry different
   descriptions.
-- A grantee at the `view` level is refused every `Calendar/set` update of its own entry, its
-  visibility and subscription flags included (Task 39, F3).
+- A grantee at the `view` level is refused every `Calendar/set` update of a shared property (the
+  description, for one). From the 1.2.3 upgrade it changes its own entry's personal properties
+  (name, colour, sort order, time zone, default alerts, `includeInAvailability`, and the visibility and subscription flags), as upstream allows the reader
+  of an ordinary calendar; before, it was refused these too (Task 39, F3).
 - An attendee that creates, as its own copy, an event it does not organize and has already answered
   sends no reply from that create, and that copy does not schedule later edits either (R36-10, the
   final review's FC1-1; decided by the project owner on 2026-11-18 with no code change, spec 3.3). Accepting an invitation whose event is
