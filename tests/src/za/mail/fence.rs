@@ -3795,8 +3795,12 @@ END:VEVENT\r\nEND:VCALENDAR\r\n"
 /// (`DELETE_COMMIT_PAUSE`) and a PUT update held between its first and
 /// second commit chunk (`FORCE_COMMIT_SPLIT` with `SECOND_CHUNK_PAUSE`) each
 /// lose to a vault record planted while they wait: the held chunk commits no
-/// event change and queues no scheduling task, and the answer is 503. With
-/// the record cleared the same PUT and DELETE succeed, and upstream's UID
+/// event change and queues no scheduling task. The two held before their
+/// commit answer 503. The split update's first chunk, the event's, committed
+/// before the record, and its second chunk (alarms and the scheduling task)
+/// is refused; upstream's whole-request replay of an ordinary write that met
+/// an assertion failure (`dav/src/request.rs`) then finds the stored event
+/// equal to the body and answers 204 without writing. With the record cleared the same PUT and DELETE succeed, and upstream's UID
 /// conflict answers stand: the owner and an ordinary delegate are given the
 /// conflicting href of a public event, and the delegate is given none for a
 /// secret (`CLASS:CONFIDENTIAL`) event while the owner is.
@@ -3911,21 +3915,34 @@ ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:plainmail62@example.com\r\n";
 
     // A PUT update held between its commit chunks: the scheduling task is
     // queued after the event's last commit point, so a later chunk holds it.
+    // The event's chunk committed before the record; the replay of the
+    // refused write finds it stored and answers 204 without a commit.
     let split = ForceCommitSplit::new(id);
     let body = ical("parked-1", "parked one split", attendee);
     let parked = HookParked::start(id, test_hooks::set_second_chunk_pause, async move {
         parked_put(&client(), "parked-1.ics", body).await.status
     })
     .await;
+    let first_chunk = change_id().await;
+    assert_ne!(
+        first_chunk, before,
+        "the split update's first chunk did not commit"
+    );
     plant().await;
     let status = parked.finish().await;
     drop(split);
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        change_id().await,
+        first_chunk,
+        "a chunk or the replay committed after the record"
+    );
     assert_eq!(
         itip_tasks_for(test, id).await,
         tasks,
         "the losing chunk queued a scheduling task"
     );
+    assert!(summary("parked-1.ics").await.contains("parked one split"));
     clear().await;
 
     // The controls: the same writes succeed once the record is cleared.
