@@ -17,6 +17,7 @@ mod addrbook;
 pub mod delete;
 pub mod index;
 pub mod ingest;
+pub mod legacy_vacation;
 pub mod rules;
 
 #[derive(Debug)]

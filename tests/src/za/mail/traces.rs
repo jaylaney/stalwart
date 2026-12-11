@@ -110,6 +110,7 @@ pub async fn test(test: &mut TestServer) {
 
     delivery_leaves_no_content_in_events(test).await;
     delivery_sieve_runtime_error_is_redacted(test, &key, &plain).await;
+    aligned_redirect_from_is_redacted(test, &key, &plain).await;
     qr_fetch_error_is_redacted(test, &admin, &key, &plain).await;
     trusted_script_include_name_is_redacted(test).await;
     smtp_submission_by_a_key_account_is_redacted(test, &key, &plain).await;
@@ -439,6 +440,73 @@ async fn delivery_sieve_runtime_error_is_redacted(
                 &reasons,
                 "Included script \"subject-canary\" not found",
                 "control: the delivery-time Sieve error",
+            );
+        }
+        client.sieve_script_deactivate().await.unwrap();
+        client.sieve_script_destroy(&script_id).await.unwrap();
+    }
+}
+
+/// A personal Sieve script that redirects every message.
+const REDIRECT_SCRIPT: &str = "redirect \"redirect-target@remote.test\";\r\n";
+/// The From address of `aligned_redirect_from_is_redacted`'s message, in the
+/// accounts' organizational domain.
+const ALIGNED_FROM: &str = "from-canary@example.com";
+
+/// Mail spec 10 (the 1.2.3 upgrade's Task 3, routed to Task 7): an
+/// unauthenticated message whose From is in the account's organizational
+/// domain is not redirected by the account's own script, and the
+/// `Sieve(NotSupported)` event that says so carries the marker as its From
+/// for a key account; no event of that delivery names the address, and the
+/// message is filed by the implicit keep. The ordinary account's same
+/// delivery is the control: its event names the aligned From, so the path
+/// was reached.
+async fn aligned_redirect_from_is_redacted(test: &TestServer, key: &Account, plain: &Account) {
+    println!("aligned_redirect_from_is_redacted");
+    for account in [key, plain] {
+        let account_id = account.id().document_id();
+        let client = account.jmap_client().await;
+        let script_id = client
+            .sieve_script_create("za-traces-redirect", REDIRECT_SCRIPT, true)
+            .await
+            .unwrap()
+            .take_id();
+        let before = message_ids(test, account_id).await;
+        let message = format!(
+            "From: Aligned <{ALIGNED_FROM}>\r\n\
+             To: {}\r\n\
+             Subject: subject-canary\r\n\
+             Message-ID: <{:016x}.msgid-canary@example.org>\r\n\
+             \r\n\
+             body-canary\r\n",
+            account.name(),
+            store::rand::random::<u64>()
+        );
+        let traced = Traced::start(traced_types());
+        deliver(test, SENDER, account.name(), &message).await;
+        let events = traced.finish().await;
+        new_message(test, account_id, &before).await;
+        let froms = values(
+            &events,
+            EventType::Sieve(SieveEvent::NotSupported),
+            Key::From,
+        );
+        if account.name() == KEY {
+            assert_all_redacted(&froms, "a key account's unredirected aligned From");
+            assert_no_canary(&events, "a key account's unredirected delivery");
+            for event in &events {
+                assert!(
+                    !content(event).contains(ALIGNED_FROM),
+                    "{:?} carries the aligned From: {}",
+                    event.typ,
+                    event.text
+                );
+            }
+        } else {
+            assert_any_contains(
+                &froms,
+                ALIGNED_FROM,
+                "control: the unredirected aligned From",
             );
         }
         client.sieve_script_deactivate().await.unwrap();
