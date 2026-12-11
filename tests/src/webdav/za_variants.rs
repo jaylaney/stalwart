@@ -1067,6 +1067,21 @@ ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:jane@example.com\r\n",
             Some(race_id.as_str()),
             "{reply:?}"
         );
+        // Jane's pending items (the REQUEST and the CANCEL), by href.
+        let ids: Vec<u32> = inbox_ids(test, jane.account_id)
+            .await
+            .into_iter()
+            .filter(|id| !jane_items.contains(id))
+            .collect();
+        for id in ids {
+            jane.request(
+                "DELETE",
+                &format!("/dav/itip/jane@example.com/inbox/{id}.ics"),
+                "",
+            )
+            .await
+            .with_status(StatusCode::NO_CONTENT);
+        }
     }
 
     // Deleted over CalDAV; JMAP reads nothing.

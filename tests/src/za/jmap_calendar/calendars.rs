@@ -1905,7 +1905,7 @@ async fn grantee_calendar_writes(test: &TestServer, pair: &Pair) {
     );
     assert_eq!(
         set_error(reply.not_updated(&viewed)),
-        ("forbidden", None),
+        ("forbidden", Some(NOT_ALLOWED)),
         "{reply:?}"
     );
     assert_eq!(the_default(pair).await, default);
