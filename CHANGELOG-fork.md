@@ -24,6 +24,35 @@ account for passkey sign-in and registration, masked-address changes and invitat
 addresses. Run `setup-token` for the account again: it answers a 409 (usually `account already has
 credentials`, or an earlier data blocker) and withdraws the stale record.
 
+Vacation responses after the upgrade to Stalwart 1.2.3. 0.4.0-beta.1 kept each account's
+vacation response as a Sieve script named `vacation`; 1.2.3 keeps it in the account's managed
+Sieve script. Until it is converted, a vacation response set under 0.4.0-beta.1 keeps answering
+mail while `VacationResponse/get` and clients show the default settings, and a client's change
+creates a second responder. The conversion runs at startup, once, under the environment variable
+`STALWART_CONVERT_LEGACY_VACATION`:
+1. On a restored copy of the production store, start the 1.2.3 server once with
+   `STALWART_CONVERT_LEGACY_VACATION=check`. It scans every account without writing, prints one
+   line per conflict (`legacy vacation conflict: account <id> script <id> kind <kind>`) and a
+   summary, and exits: zero when every account converts, nonzero on a conflict or a read failure.
+   Resolve each conflict in the account (for example, remove a stray script or an include of the
+   `vacation` script) and check again until it exits zero.
+2. With inbound mail and client traffic held, start the production server once with
+   `STALWART_CONVERT_LEGACY_VACATION=apply`. It repeats the scan over every account, refuses to
+   start (nonzero exit, nothing written) on any conflict, then converts every account, each in
+   one transaction, and continues starting. An enabled response stays enabled, a disabled one
+   stays disabled, and the five settings read back unchanged.
+3. Remove the variable from the service's environment, so later starts skip the scan.
+
+The output names counts, account and script ids and fixed conflict kinds only, never a response's
+text, subject, addresses or dates. Senders already answered before the conversion may receive one
+more automatic reply (at most one) because the responder is rewritten; repeats after that, and
+mail from new senders after their first reply, are suppressed as before. Make the `apply` start
+the first 1.2.3 start that serves mail: a responder that answers mail on 1.2.3 before it is
+converted is recompiled on first use, which can allow each sender it already answered one more
+reply before the conversion's own. Bootstrap and recovery
+mode ignore the variable. Accounts with zero-access keys convert the same way, as vacation
+responses are stored unencrypted.
+
 Search after the upgrade to Stalwart 1.2.3. 1.2.3 indexes mail differently: an address's local
 part, its domain labels and parent domains are searchable; a Message-ID header search matches the
 identifier with or without angle brackets; and an impossible Date header (such as 31 February)

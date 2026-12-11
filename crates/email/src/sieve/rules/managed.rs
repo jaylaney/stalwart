@@ -14,7 +14,7 @@ use crate::sieve::{
 };
 use common::{
     Server,
-    auth::{AccessToken, AccountInfo},
+    auth::{AccessToken, AccountInfo, ChangedBy},
     ipc::CacheInvalidation,
     storage::index::ObjectIndexBuilder,
 };
@@ -73,6 +73,7 @@ enum Activation {
     Activate { observed: Option<u32> },
     Deactivate,
     Included(u32),
+    Keep { observed: Option<u32> },
 }
 
 #[derive(Debug)]
@@ -216,36 +217,113 @@ impl ManagedSieveScript for Server {
         account_id: u32,
         state: ManagedScriptState,
     ) -> trc::Result<Result<Option<u64>, SaveError>> {
+        save_managed(self, access_token.changed_by(), account_id, state, None).await
+    }
+}
+
+/// Zero-access fork (the legacy vacation conversion of the 1.2.3 upgrade, an
+/// invariant 9 exception): the observed legacy responder that a conversion
+/// save retires in its own transaction, with the active pointer it observed.
+pub(crate) struct LegacyConversion {
+    pub(crate) document_id: u32,
+    pub(crate) archive: Archive<ArchiveBytes>,
+    pub(crate) selection: Option<u32>,
+}
+
+/// The conversion mode of the managed writer: the ordinary save's path, with
+/// the legacy retirement appended to its single transaction.
+pub(crate) async fn managed_script_convert(
+    server: &Server,
+    changed_by: ChangedBy,
+    account_id: u32,
+    state: ManagedScriptState,
+    conversion: LegacyConversion,
+) -> trc::Result<Result<Option<u64>, SaveError>> {
+    save_managed(server, changed_by, account_id, state, Some(conversion)).await
+}
+
+/// The managed state as stored, without the activity the ordinary load
+/// derives from the cached active pointer and includes.
+pub(crate) async fn managed_state_stored(
+    server: &Server,
+    account_id: u32,
+) -> trc::Result<ManagedScriptState> {
+    let (script, stored) = read_stored(server, account_id).await?;
+    Ok(ManagedScriptState {
+        script,
+        stored,
+        activity: ManagedActivity::Unknown,
+    })
+}
+
+impl ManagedScriptState {
+    /// Whether document 0 holds a stored script the writer cannot decode.
+    pub(crate) fn is_undecodable(&self) -> bool {
+        matches!(self.stored, Stored::Undecodable { .. })
+    }
+}
+
+/// The managed script's source as the writer emits it for this account.
+pub(crate) async fn emit_managed(
+    server: &Server,
+    account_id: u32,
+    script: &ManagedScript,
+) -> trc::Result<(AccountInfo, String)> {
+    let account = server
+        .account_info(account_id)
+        .await
+        .caused_by(trc::location!())?;
+    let account_zone = if script.uses_account_zone() {
+        server
+            .account_time_zone(account_id)
+            .await
+            .caused_by(trc::location!())?
+    } else {
+        None
+    };
+    let forwarder = server
+        .core
+        .sieve
+        .untrusted_runtime
+        .can_edit_header(FORWARDED_BY_HEADER)
+        .then(|| ForwarderId::new(server.core.oauth.oauth_key.as_bytes(), account_id));
+    let text = script.emit(forwarder, account.addresses(), account_zone);
+    Ok((account, text))
+}
+
+async fn save_managed(
+    server: &Server,
+    changed_by: ChangedBy,
+    account_id: u32,
+    state: ManagedScriptState,
+    conversion: Option<LegacyConversion>,
+) -> trc::Result<Result<Option<u64>, SaveError>> {
+    // The ordinary save's body, kept at its indentation for a narrow diff.
+    {
+        let this = server;
         let ManagedScriptState {
             script,
             stored,
             activity,
         } = state;
-        let account = self
-            .account_info(account_id)
-            .await
-            .caused_by(trc::location!())?;
-        let account_zone = if script.uses_account_zone() {
-            self.account_time_zone(account_id)
-                .await
-                .caused_by(trc::location!())?
-        } else {
-            None
-        };
-        let forwarder = self
-            .core
-            .sieve
-            .untrusted_runtime
-            .can_edit_header(FORWARDED_BY_HEADER)
-            .then(|| ForwarderId::new(self.core.oauth.oauth_key.as_bytes(), account_id));
-        let text = script.emit(forwarder, account.addresses(), account_zone);
+        let (account, text) = emit_managed(this, account_id, &script).await?;
         let text_hash = BlobHash::generate(text.as_bytes());
-        let activation = match (script.runs_anything(), activity) {
-            (_, ManagedActivity::IncludedBy(document_id)) => Activation::Included(document_id),
-            (true, ManagedActivity::Inactive { active }) => {
+        let activation = match (&conversion, script.runs_anything(), activity) {
+            (Some(conversion), ..) if conversion.selection == Some(conversion.document_id) => {
+                Activation::Activate {
+                    observed: conversion.selection,
+                }
+            }
+            (Some(conversion), ..) => Activation::Keep {
+                observed: conversion.selection,
+            },
+            (None, _, ManagedActivity::IncludedBy(document_id)) => {
+                Activation::Included(document_id)
+            }
+            (None, true, ManagedActivity::Inactive { active }) => {
                 Activation::Activate { observed: active }
             }
-            (false, ManagedActivity::Active) => Activation::Deactivate,
+            (None, false, ManagedActivity::Active) => Activation::Deactivate,
             _ => Activation::Unchanged,
         };
         if let Stored::Decoded {
@@ -257,7 +335,7 @@ impl ManagedSieveScript for Server {
         {
             return Ok(Ok(None));
         }
-        let compiled = match self.core.sieve.untrusted_compiler.compile(text.as_bytes()) {
+        let compiled = match this.core.sieve.untrusted_compiler.compile(text.as_bytes()) {
             Ok(compiled) => compiled,
             Err(err) => return Ok(Err(SaveError::Invalid(RuleError::Compile(err.to_string())))),
         };
@@ -265,7 +343,7 @@ impl ManagedSieveScript for Server {
             Ok(instructions) => instructions,
             Err(err) => return Ok(Err(SaveError::Invalid(err))),
         };
-        let cpu_limit = self.core.sieve.untrusted_runtime.cpu_limit();
+        let cpu_limit = this.core.sieve.untrusted_runtime.cpu_limit();
         if instructions > cpu_limit {
             return Ok(Err(SaveError::Invalid(RuleError::TooManyInstructions {
                 instructions,
@@ -282,18 +360,21 @@ impl ManagedSieveScript for Server {
                 keep_copy,
             } => (Some(archive), Some((reason, keep_copy))),
         };
+        if conversion.is_some() && decode_failure.is_some() {
+            return Ok(Err(SaveError::Conflict));
+        }
         let current = current
             .as_ref()
             .map(|archive| archive.to_unarchived::<SieveScript>())
             .transpose()
             .caused_by(trc::location!())?;
-        let (blob_hash, blob_hold) = self
+        let (blob_hash, blob_hold) = this
             .hold_blob(
                 account_id,
                 text_hash,
                 text.as_bytes(),
                 60,
-                &self.core.blob.email,
+                &this.core.blob.email,
             )
             .await?;
 
@@ -303,7 +384,7 @@ impl ManagedSieveScript for Server {
             .with_collection(Collection::SieveScript);
         let recovered = match (&decode_failure, &current) {
             (Some((_, true)), Some(current)) => {
-                keep_recovered_copy(self, &mut batch, access_token, &account, current.inner).await?
+                keep_recovered_copy(this, &mut batch, changed_by, &account, current.inner).await?
             }
             _ => false,
         };
@@ -330,10 +411,16 @@ impl ManagedSieveScript for Server {
                 ObjectIndexBuilder::new()
                     .with_current_opt(current)
                     .with_changes(changes)
-                    .with_changed_by(access_token.changed_by()),
+                    .with_changed_by(changed_by),
             )
             .caused_by(trc::location!())?;
         blob_hold.release(&mut batch);
+        if let Some(conversion) = &conversion {
+            crate::sieve::legacy_vacation::retire_legacy(
+                this, &mut batch, changed_by, account_id, conversion,
+            )
+            .await?;
+        }
 
         let active_changed = match activation {
             Activation::Activate { observed } => {
@@ -364,10 +451,23 @@ impl ManagedSieveScript for Server {
                     .assert_value(PrincipalField::ActiveScriptId, document_id);
                 false
             }
+            Activation::Keep { observed } => {
+                batch
+                    .with_collection(Collection::Principal)
+                    .with_document(0)
+                    .assert_value(
+                        PrincipalField::ActiveScriptId,
+                        observed.map_or(AssertValue::None, AssertValue::U32),
+                    );
+                false
+            }
             Activation::Unchanged => false,
         };
+        if conversion.is_some() {
+            crate::sieve::legacy_vacation::before_commit(&batch, account_id).await?;
+        }
 
-        match self.commit_batch(batch).await {
+        match this.commit_batch(batch).await {
             Ok(ids) => {
                 if let Some((reason, keep_copy)) = decode_failure {
                     trc::error!(
@@ -389,8 +489,8 @@ impl ManagedSieveScript for Server {
                             .caused_by(trc::location!())
                     );
                 }
-                if active_changed {
-                    self.invalidate_caches(CacheInvalidation::ActiveSieveScript(account_id).into())
+                if active_changed || conversion.is_some() {
+                    this.invalidate_caches(CacheInvalidation::ActiveSieveScript(account_id).into())
                         .await
                         .caused_by(trc::location!())?;
                 }
@@ -432,7 +532,7 @@ impl ManagedScriptState {
 async fn keep_recovered_copy(
     server: &Server,
     batch: &mut BatchBuilder,
-    access_token: &AccessToken,
+    changed_by: ChangedBy,
     account: &AccountInfo,
     current: &ArchivedSieveScript,
 ) -> trc::Result<bool> {
@@ -472,7 +572,7 @@ async fn keep_recovered_copy(
                     script: current.script.to_vec(),
                     metadata_flags: 0,
                 })
-                .with_changed_by(access_token.changed_by()),
+                .with_changed_by(changed_by),
         )
         .caused_by(trc::location!())?;
     Ok(true)

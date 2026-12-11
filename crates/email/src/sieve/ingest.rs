@@ -1318,7 +1318,9 @@ impl SieveScriptIngest for Server {
             name: script_object.name.to_string(),
             blob_hash: BlobHash::from(&script_object.blob_hash),
             size: script_object.size.to_native(),
-            _vacation: None,
+            // Zero-access fork: a legacy vacation script keeps its settings for
+            // the startup conversion (crate::sieve::legacy_vacation).
+            _vacation: crate::sieve::legacy_vacation::legacy_fields(script_object),
             script: script.to_bytes(),
             metadata_flags: script_object.metadata_flags,
         };

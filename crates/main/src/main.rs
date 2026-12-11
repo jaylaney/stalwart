@@ -84,6 +84,16 @@ async fn async_main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    // Zero-access fork (the 1.2.3 upgrade): STALWART_CONVERT_LEGACY_VACATION.
+    if let Some(code) = email::sieve::legacy_vacation::legacy_vacation_startup(
+        &init.inner.build_server(),
+        init.bootstrap.registry.is_bootstrap_mode() || init.bootstrap.registry.is_recovery_mode(),
+    )
+    .await
+    {
+        return code;
+    }
+
     // Init services
     init.start_services().await;
     init.start_queue_manager();
