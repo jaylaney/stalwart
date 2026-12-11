@@ -814,7 +814,9 @@ pub async fn alarm_override(test: &TestServer) {
 /// sees a private event's private view only, a revoked reader sees nothing,
 /// and in key mode a CalDAV create of a UID while a JMAP create of the same
 /// UID holds its lease is refused, so one event and one scheduling item
-/// result.
+/// result, and in reverse a JMAP create of a UID while a CalDAV create holds
+/// its lease is refused on that object only (`notCreated`, upstream's
+/// "please try again"), the method's other object created.
 pub async fn calendar_writer_parity(test: &TestServer) {
     use crate::utils::za::{HookParked, key_accounts_mode};
     use common::za::test_hooks;
@@ -1067,6 +1069,116 @@ ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:jane@example.com\r\n",
             Some(race_id.as_str()),
             "{reply:?}"
         );
+        // Jane's pending items (the REQUEST and the CANCEL), by href.
+        let ids: Vec<u32> = inbox_ids(test, jane.account_id)
+            .await
+            .into_iter()
+            .filter(|id| !jane_items.contains(id))
+            .collect();
+        for id in ids {
+            jane.request(
+                "DELETE",
+                &format!("/dav/itip/jane@example.com/inbox/{id}.ics"),
+                "",
+            )
+            .await
+            .with_status(StatusCode::NO_CONTENT);
+        }
+
+        // The reverse race: JMAP loses. A CalDAV create holds the UID lease
+        // at its commit; a JMAP create of the same UID is refused on that
+        // object only, and the method's other object is created.
+        let jane_items = inbox_ids(test, jane.account_id).await;
+        let parked = HookParked::start(
+            john.account_id,
+            test_hooks::set_commit_pause,
+            crate::za::uid_lease::put(
+                owner.name(),
+                owner.secret(),
+                format!("{HOME}parity-race-dav.ics"),
+                ical(
+                    "za-parity-race-dav",
+                    "parity race dav wins",
+                    "ORGANIZER:mailto:john@example.com\r\n\
+ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:jane@example.com\r\n",
+                ),
+            ),
+        )
+        .await;
+        let event = |uid: &str, title: &str| {
+            json!({
+                "@type": "Event",
+                "uid": uid,
+                "title": title,
+                "start": "2099-01-07T10:00:00",
+                "duration": "PT1H",
+                "timeZone": "Etc/UTC",
+                "calendarIds": { &calendar_id: true },
+            })
+        };
+        let reply = owner
+            .jmap_method_call(
+                "CalendarEvent/set",
+                json!({ "accountId": owner.id_string(), "create": {
+                    "loser": event("za-parity-race-dav", "parity race jmap loses"),
+                    "other": event("za-parity-race-other", "parity race other"),
+                } }),
+            )
+            .await;
+        let created = parked.finish().await;
+        let answer = &reply.0["methodResponses"][0];
+        assert_eq!(answer[0], "CalendarEvent/set", "{reply:?}");
+        assert_eq!(
+            answer[1]["notCreated"]["loser"]["type"], "forbidden",
+            "{reply:?}"
+        );
+        assert_eq!(
+            answer[1]["notCreated"]["loser"]["description"],
+            "Another process modified this calendar event, please try again.",
+            "{reply:?}"
+        );
+        let other_id = answer[1]["created"]["other"]["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the other object was not created: {reply:?}"))
+            .to_string();
+        assert_eq!(created, 201, "the CalDAV create that held the lease");
+        assert_eq!(
+            uid_copies(test, john.account_id, "za-parity-race-dav").await,
+            1,
+            "one event of the UID JMAP lost"
+        );
+        assert_eq!(
+            uid_copies(test, john.account_id, "za-parity-race-other").await,
+            1
+        );
+        let body = john
+            .request("GET", &format!("{HOME}parity-race-dav.ics"), "")
+            .await
+            .with_status(StatusCode::OK)
+            .body
+            .unwrap();
+        assert!(body.contains("SUMMARY:parity race dav wins"), "{body}");
+        assert_eq!(
+            new_inbox_items(test, jane.account_id, &jane_items)
+                .await
+                .len(),
+            1,
+            "one scheduling item, the CalDAV create's"
+        );
+        let reply = owner
+            .jmap_method_call(
+                "CalendarEvent/set",
+                json!({ "accountId": owner.id_string(), "destroy": [&other_id] }),
+            )
+            .await;
+        assert_eq!(
+            reply.0["methodResponses"][0][1]["destroyed"][0].as_str(),
+            Some(other_id.as_str()),
+            "{reply:?}"
+        );
+        john.request("DELETE", &format!("{HOME}parity-race-dav.ics"), "")
+            .await
+            .with_status(StatusCode::NO_CONTENT);
         // Jane's pending items (the REQUEST and the CANCEL), by href.
         let ids: Vec<u32> = inbox_ids(test, jane.account_id)
             .await

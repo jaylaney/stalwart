@@ -127,6 +127,7 @@ pub async fn test(test: &mut TestServer) {
     grantee_held_to_effective_privacy(test, &fixture).await;
     grantee_answers_of_upstreams_checks(test, &fixture).await;
     reader_sets_its_own_colour_and_order(&fixture).await;
+    reader_sets_personal_properties_and_availability(test, &fixture).await;
 
     // Each case leaves a completed boundary, the two setup events and the view grant.
     let owner = &fixture.pair.key;
@@ -3435,5 +3436,133 @@ async fn reader_sets_its_own_colour_and_order(f: &Sharing) {
         read(&f.pair.dav).await,
         owner_before,
         "the owner's colour moved"
+    );
+}
+
+/// The 1.2.3 upgrade's Task 8 fix wave (W4): a view grantee sets every
+/// personal property upstream lets a reader set over JMAP (`calendar/set.rs`:
+/// only `description` among the updatable properties is shared), not only
+/// colour and order: here its default alerts, its visibility and its
+/// availability inclusion, each read back on its own entry while the owner's
+/// entry keeps its values. Including the shared key calendar in its
+/// availability exposes none of the owner's events: `Principal/getAvailability`
+/// skips every key account's calendars (`principal/availability.rs`, spec 9),
+/// whether the plain administrator asks about the grantee or the owner, the
+/// grantee asks about itself, or the grant holder asks about the owner; and a
+/// plain account's scheduling free-busy request naming either answers 3.7.
+/// The case leaves the reader's entry changed; the module's end revokes the
+/// grant and deletes the calendar.
+async fn reader_sets_personal_properties_and_availability(test: &TestServer, f: &Sharing) {
+    println!("reader_sets_personal_properties_and_availability");
+    let calendar_id = id(f.shared);
+    let (owner, reader) = (&f.pair.key, &f.reader);
+    let read = async |caller: &Account| {
+        let reply = caller
+            .jmap_method_call(
+                "Calendar/get",
+                json!({ "accountId": owner.id_string(), "ids": [&calendar_id],
+                    "properties": ["defaultAlertsWithTime", "isVisible",
+                        "includeInAvailability"] }),
+            )
+            .await;
+        reply.list()[0].clone()
+    };
+    let owner_before = read(owner).await;
+    let reply = calendar_update(
+        reader,
+        owner,
+        &calendar_id,
+        json!({
+            "defaultAlertsWithTime": { "r1": alert("display", "-PT20M") },
+            "isVisible": false,
+            "includeInAvailability": "all",
+        }),
+    )
+    .await;
+    assert_set(
+        &reply,
+        "updated",
+        &calendar_id,
+        "the reader's personal properties",
+    );
+    let entry = read(reader).await;
+    assert_eq!(entry["isVisible"], false, "{entry}");
+    assert_eq!(entry["includeInAvailability"], "all", "{entry}");
+    assert_eq!(
+        entry["defaultAlertsWithTime"]["r1"]["trigger"]["offset"], "-PT20M",
+        "{entry}"
+    );
+    assert_eq!(read(owner).await, owner_before, "the owner's entry moved");
+
+    // No caller learns the owner's events through the grantee's inclusion.
+    let admin = test.account("admin@example.com");
+    for (caller, principal) in [
+        (admin, reader),
+        (reader, reader),
+        (reader, owner),
+        (admin, owner),
+    ] {
+        let reply = caller
+            .jmap_method_calls(json!([[
+                "Principal/getAvailability",
+                {
+                    "accountId": caller.id_string(),
+                    "id": principal.id_string(),
+                    "utcStart": "2099-03-01T00:00:00Z",
+                    "utcEnd": "2099-03-02T00:00:00Z",
+                },
+                "0"
+            ]]))
+            .await;
+        assert_eq!(
+            reply.list_array(),
+            &json!([]),
+            "{} asked about {}: {reply:?}",
+            caller.name(),
+            principal.name()
+        );
+    }
+    let plain = test.account("plain@example.com");
+    let plain_dav = DummyWebDavClient::new(
+        plain.id().document_id(),
+        plain.name(),
+        plain.secret(),
+        plain.name(),
+    );
+    let response = plain_dav
+        .request_with_headers(
+            "POST",
+            "/dav/itip/plain%40example.com/outbox/",
+            [crate::za::fanout::CONTENT_TYPE],
+            format!(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nMETHOD:REQUEST\r\n\
+BEGIN:VFREEBUSY\r\nUID:jmapcal-sharing-fb\r\nDTSTAMP:20240101T000000Z\r\n\
+DTSTART:20990301T000000Z\r\nDTEND:20990302T000000Z\r\n\
+ORGANIZER:mailto:plain@example.com\r\nATTENDEE:mailto:{READER}\r\n\
+ATTENDEE:mailto:{}\r\nEND:VFREEBUSY\r\nEND:VCALENDAR\r\n",
+                owner.name()
+            ),
+        )
+        .await
+        .with_status(StatusCode::OK);
+    let statuses = response
+        .xml
+        .iter()
+        .filter(|(key, _)| {
+            matches!(
+                key.as_str(),
+                "A:schedule-response.A:response.A:request-status"
+                    | "A:schedule-response.A:response.A:calendar-data"
+            )
+        })
+        .map(|(_, value)| value.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        statuses,
+        [
+            "3.7;Invalid calendar user or insufficient permissions",
+            "3.7;Invalid calendar user or insufficient permissions"
+        ],
+        "{response:?}"
     );
 }

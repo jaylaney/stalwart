@@ -2151,6 +2151,44 @@ pub async fn itip_tasks_for(test: &TestServer, account_id: u32) -> usize {
     count
 }
 
+/// `CalendarAlarmEmail` and `CalendarAlarmNotification` tasks of
+/// `account_id` in the task queue.
+pub async fn alarm_tasks_for(test: &TestServer, account_id: u32) -> usize {
+    let mut count = 0;
+    test.server
+        .store()
+        .iterate(
+            IterateParams::new(
+                ValueKey::from(ValueClass::TaskQueue(TaskQueueClass::Task {
+                    id: TaskId::Assigned(0),
+                })),
+                ValueKey::from(ValueClass::TaskQueue(TaskQueueClass::Task {
+                    id: TaskId::Assigned(u64::MAX),
+                })),
+            )
+            .ascending(),
+            |_, value| {
+                match Task::deserialize(value)? {
+                    Task::CalendarAlarmEmail(task)
+                        if task.account_id.document_id() == account_id =>
+                    {
+                        count += 1
+                    }
+                    Task::CalendarAlarmNotification(task)
+                        if task.account_id.document_id() == account_id =>
+                    {
+                        count += 1
+                    }
+                    _ => {}
+                }
+                Ok(true)
+            },
+        )
+        .await
+        .unwrap();
+    count
+}
+
 /// UID creation lease keys in the data store (invitations spec 6.3).
 pub async fn za_uid_leases(test: &TestServer) -> usize {
     let (from, to) = lease_key_range();

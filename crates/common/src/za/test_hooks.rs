@@ -214,8 +214,10 @@
 //!   is the pause's, after the first is written. Defined in `store::za_test`;
 //!   its setter is re-exported here.
 //! - `KNOWN_EVENT_READS` (the 1.2.3 upgrade, Task 8): a witness of the
-//!   archived-event read in `itip_updates_known_event` (`groupware::calendar::
-//!   itip`), counted per account; `known_event_reads` answers the count.
+//!   UID lookup in `itip_updates_known_event` (`groupware::calendar::itip`),
+//!   before its archived-event read, counted per account;
+//!   `known_event_reads` answers the count and `clear_known_event_reads`
+//!   forgets an account's.
 //! - `DELETE_COMMIT_PAUSE` also holds an ordinary account's `EventWriter`
 //!   delete before its commit (the 1.2.3 upgrade, Task 8).
 //! - `PROPFIND_ADMITTED_PAUSE` (upgrade ruling 142): in a foreign key
@@ -806,6 +808,14 @@ pub fn known_event_reads(account_id: u32) -> usize {
         .iter()
         .filter(|read| **read == account_id)
         .count()
+}
+
+/// Forgets the account's recorded reads, so a later case counts from zero.
+pub fn clear_known_event_reads(account_id: u32) {
+    KNOWN_EVENT_READS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|read| *read != account_id);
 }
 
 pub async fn calendar_delete_fence_pause_point(account_id: u32) {

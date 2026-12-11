@@ -6105,6 +6105,80 @@ async fn calendar_availability(test: &TestServer) {
         .await;
     response.list_array().assert_is_equal(json!([]));
 
+    // The 1.2.3 upgrade's Task 8 fix wave (W6): an ordinary group John
+    // belongs to contributes its busy periods to his availability (upstream's
+    // `DefaultFreeBusy` over the principal's member accounts), while his own
+    // key calendars stay withheld.
+    let admin = test.account("admin@example.com");
+    let sales = test.account("sales@example.com");
+    let sales_id = sales.id();
+    admin
+        .registry_update_object(
+            ObjectType::Account,
+            john.id(),
+            json!({ "memberGroupIds": { sales_id: true } }),
+        )
+        .await;
+    let reply = john
+        .jmap_method_call(
+            "Calendar/set",
+            json!({ "accountId": sales.id_string(), "create": { "g": {
+                "name": "Sales Calendar", "includeInAvailability": "all" } } }),
+        )
+        .await;
+    let group_calendar = reply.0["methodResponses"][0][1]["created"]["g"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the group calendar: {reply:?}"))
+        .to_string();
+    let reply = john
+        .jmap_method_call(
+            "CalendarEvent/set",
+            json!({ "accountId": sales.id_string(), "create": { "e": {
+                "@type": "Event", "uid": "za-availability-group", "title": "group busy",
+                "start": "2006-01-06T09:00:00", "duration": "PT1H", "timeZone": "Etc/UTC",
+                "calendarIds": { &group_calendar: true } } } }),
+        )
+        .await;
+    assert!(
+        reply.0["methodResponses"][0][1]["created"]["e"].is_object(),
+        "the group event: {reply:?}"
+    );
+    for caller in [jane, john] {
+        let response = caller
+            .jmap_method_calls(json!([[
+                "Principal/getAvailability",
+                {
+                    "accountId": caller.id_string(),
+                    "id": &john_id,
+                    "utcStart": "2006-01-01T00:00:00Z",
+                    "utcEnd": "2006-01-08T00:00:00Z",
+                },
+                "0"
+            ]]))
+            .await;
+        response.list_array().assert_is_equal(json!([{
+            "utcStart": "2006-01-06T09:00:00Z",
+            "utcEnd": "2006-01-06T10:00:00Z",
+            "busyStatus": "confirmed",
+            "event": null,
+            "accountId": null
+        }]));
+    }
+    john.jmap_method_calls(json!([
+        ["Calendar/get", { "accountId": sales.id_string(), "ids": (), "properties": ["id"] }, "R1"],
+        ["Calendar/set", { "accountId": sales.id_string(),
+            "#destroy": { "resultOf": "R1", "name": "Calendar/get", "path": "/list/*/id" },
+            "onDestroyRemoveEvents": true }, "R2"]
+    ]))
+    .await;
+    admin
+        .registry_update_object(
+            ObjectType::Account,
+            john.id(),
+            json!({ "memberGroupIds": { sales_id: false } }),
+        )
+        .await;
+
     // Cleanup
     john.destroy_all_calendars().await;
     test.assert_is_empty().await;

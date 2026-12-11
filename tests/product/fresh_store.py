@@ -597,8 +597,10 @@ class Gate:
         history, leaves no queued work behind, and makes no recovery copy.
 
         Upstream gates its deleted-item archive on `enterprise`, which the shipping build
-        leaves out: no archived item is listed (or the object type is not served), and no
-        restore task exists. For a key account the deleted event is gone for its owner too.
+        leaves out: `x:ArchivedItem/query` answers `unknownMethod`, as for a method the
+        server does not serve. The restore task (`RestoreArchivedItem`) is compiled out of
+        the shipping build's task type, so no such task can exist and none is looked for.
+        For a key account the deleted event is gone for its owner too.
         """
         for name in (ORDINARY, ALPHA):
             path = self.calendar_path(name, PREFS_CALENDAR)
@@ -630,15 +632,11 @@ class Gate:
             "methodCalls": [["x:ArchivedItem/query",
                              {"accountId": self.server.account_id}, "0"]],
         })
-        replies = response.get("methodResponses") or [[None, {}, "0"]]
-        method, result = replies[0][0], replies[0][1]
-        expect(method == "error" or result.get("ids") == [],
-               "the deletion created an archived item")
-        self.log("archived items: " + ("the object type is not served" if method == "error"
-                                       else "none listed"))
-        restores = [task_kind(task) for task in self.server.objects("Task")
-                    if "Restore" in str(task.get("@type"))]
-        expect(not restores, "a restore task exists: " + ", ".join(restores))
+        replies = response.get("methodResponses")
+        expect(replies == [["error", {"type": "unknownMethod",
+                                      "description": "x:ArchivedItem/query"}, "0"]],
+               f"x:ArchivedItem/query was served: {replies!r}")
+        self.log("archived items: x:ArchivedItem/query answers unknownMethod")
         self.passed_check("calendar disposal: tombstones and state kept, no recovery copy")
 
     def check_no_exchange(self):

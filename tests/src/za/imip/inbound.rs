@@ -2388,15 +2388,15 @@ fn summary_of(ical: &ICalendar) -> Option<String> {
 /// - A key organizer invites both: each resource books the event and its
 ///   REPLY reaches the organizer as a sealed pending item; the organizer's
 ///   event is unchanged until the keyed drain applies both, once, across a
-///   failed first attempt.
+///   failed first attempt that writes nothing.
 /// - A key account named as the room's delegate reads the room's calendar.
 /// - A plain organizer invites a key account and the room: the room books
 ///   it and the organizer's copy shows its acceptance, while the key
 ///   account holds one sealed pending item and no event.
 /// - With `trustReplies` on, a REPLY classified as spam for a key recipient
-///   never reaches the archived-event read (invariant 44), directly or
-///   through delivery, while an ordinary recipient's known event still
-///   overrides the classification.
+///   never reaches the UID lookup or the archived-event read (invariant 44),
+///   directly or through delivery, and leaves no pending item, while an
+///   ordinary recipient's known event still overrides the classification.
 async fn resource_booking_and_trusted_reply(
     test: &TestServer,
     admin: &Account,
@@ -2510,21 +2510,48 @@ async fn resource_booking_and_trusted_reply(
             "a background write changed the organizer's event"
         );
     }
-    // The drain applies both replies, once, after a failed first commit.
+    // The drain applies both replies, once, after a failed first commit:
+    // the failed pass writes nothing (both items stay, the calendar's change
+    // id holds), the retry applies both, and a further pass changes nothing.
     {
+        let calendar_change = async || {
+            test.server
+                .store()
+                .get_last_change_id(key.id, types::collection::SyncCollection::Calendar.into())
+                .await
+                .unwrap()
+        };
         let _drain = DrainOn::new();
         test_hooks::set_drain_retry_override(Some(0));
         test_hooks::set_drain_fail_once(Some(key.id));
+        let unapplied = calendar_change().await;
         drain(key).await;
-        assert!(
-            !pending_ids(test, key.id).await.is_empty(),
-            "the failed commit drained every reply"
+        assert_eq!(
+            pending_ids(test, key.id).await.len(),
+            2,
+            "the failed commit drained a reply"
+        );
+        assert_eq!(
+            calendar_change().await,
+            unapplied,
+            "the failed commit changed the organizer's calendar"
         );
         drain(key).await;
         test_hooks::set_drain_retry_override(None);
         assert!(
             pending_ids(test, key.id).await.is_empty(),
             "the retry left a reply pending"
+        );
+        let applied_change = calendar_change().await;
+        assert!(
+            applied_change > unapplied,
+            "the retry did not change the organizer's calendar"
+        );
+        drain(key).await;
+        assert_eq!(
+            calendar_change().await,
+            applied_change,
+            "a later pass applied a reply again"
         );
         let applied = body(&key.client, &href).await;
         for name in [ROOM, EQUIPMENT] {
@@ -2607,6 +2634,12 @@ async fn resource_booking_and_trusted_reply(
         )
     };
     let key_reply = reply(key.name, uid);
+    let (key_reads, plain_id) = (
+        test_hooks::known_event_reads(key.id),
+        plain.id().document_id(),
+    );
+    let plain_reads = test_hooks::known_event_reads(plain_id);
+    let key_items = inbox_ids(test, key.id).await;
     assert!(
         !test
             .server
@@ -2625,16 +2658,26 @@ async fn resource_booking_and_trusted_reply(
     .await;
     assert_eq!(
         test_hooks::known_event_reads(key.id),
-        0,
-        "a key recipient's archived event was read"
+        key_reads,
+        "a key recipient's UID index or archived event was read"
     );
+    // Spam is never an iMIP part for the drain: no pending item, and with
+    // the drain on the organizer's event keeps the room's acceptance.
     assert_eq!(
-        partstat_of(&key.client, &href, ROOM).await.as_deref(),
-        Some("ACCEPTED"),
-        "the spam reply changed the key organizer's event"
+        new_inbox_items(test, key.id, &key_items).await.len(),
+        0,
+        "the spam reply became a pending item"
     );
+    {
+        let _drain = DrainOn::new();
+        drain(key).await;
+        assert_eq!(
+            partstat_of(&key.client, &href, ROOM).await.as_deref(),
+            Some("ACCEPTED"),
+            "the spam reply changed the key organizer's event"
+        );
+    }
     // The ordinary recipient's known event overrides the classification.
-    let plain_id = plain.id().document_id();
     let inbox = test
         .server
         .get_cached_messages(plain_id)
@@ -2650,7 +2693,9 @@ async fn resource_booking_and_trusted_reply(
         &itip_mail(ROOM, PLAIN, "REPLY", &reply(PLAIN, plain_uid)),
     )
     .await;
-    assert!(test_hooks::known_event_reads(plain_id) >= 1);
+    assert!(test_hooks::known_event_reads(plain_id) > plain_reads);
+    test_hooks::clear_known_event_reads(key.id);
+    test_hooks::clear_known_event_reads(plain_id);
     assert_eq!(
         test.server
             .get_cached_messages(plain_id)

@@ -1399,10 +1399,14 @@ from the cache, as upstream does, and opens nothing.
   own entry, and only at the `edit` level: a grantee at the `view` level
   is refused with `forbidden`, as CalDAV's PROPPATCH refuses it. From
   the 1.2.3 upgrade a grantee at the `view` level changes its own
-  personal properties (the ones upstream's `Calendar/set` lets the
-  reader of an ordinary calendar change), and only a shared property
-  needs `edit` (the project owner's decision; CalDAV's PROPPATCH
-  admits colour and order at `view`, as upstream's does). The
+  personal properties, the ones upstream's `Calendar/set` lets the
+  reader of an ordinary calendar change (`name`, `color`, `sortOrder`,
+  `timeZone`, `isSubscribed`, `isVisible`, `includeInAvailability`,
+  `defaultAlertsWithTime`, `defaultAlertsWithoutTime` and JSON-pointer
+  patches), and only a shared property (`description`) needs `edit`
+  (the project owner's decision; CalDAV's PROPPATCH admits only
+  `calendar-color` and `calendar-order` at `view`, as upstream's does).
+  The
   handler never adds a preference entry: a grantee's
   entry exists from the grant, and a caller with no stored entry is
   refused.
@@ -2006,10 +2010,16 @@ Amendments:
   account, the pipeline for a key account), and the handler-location
   rule reads the key branch in the CalDAV handlers and the ordinary
   assertion where `EventWriter` commits. A reader of a shared key
-  calendar may set its own colour and order over CalDAV and its own
-  personal properties over JMAP, under `Read`, as upstream lets the
-  reader of an ordinary calendar (the project owner's decision); a
-  shared property still needs `Modify`.
+  calendar may set its own `calendar-color` and `calendar-order` over
+  CalDAV and its own `name`, `color`, `sortOrder`, `timeZone`,
+  `isSubscribed`, `isVisible`, `includeInAvailability`,
+  `defaultAlertsWithTime` and `defaultAlertsWithoutTime` over JMAP,
+  under `Read`, as upstream lets the reader of an ordinary calendar
+  (the project owner's decision); a shared property still needs
+  `Modify`. Including a shared key calendar in a grantee's
+  availability exposes nothing: `Principal/getAvailability` skips every
+  key account's calendars, and the scheduling free-busy lookup answers
+  3.7 for a key account and reads only the target's own calendars.
 - **Invitations spec 6.1 and 6.2**: the drain's trigger gains the scope
   clause of 5.5. A DAV request drains only when its token's scope admits
   calendars, and a JMAP request as 5.5 says.

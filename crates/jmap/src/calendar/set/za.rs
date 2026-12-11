@@ -570,7 +570,15 @@ impl ZaCalendarWriter<'_> {
             new_calendar.sync_owner_preferences(account_id, personal_id);
         }
         // Upstream's ACL rule (`calendar/set.rs`); `shareWith` is refused above.
-        if self.is_shared && changes.shared_properties && !acl.contains(Acl::Modify) {
+        // Read from the archive the batch asserts, not the first read above,
+        // so a grant narrowed in between is the one applied.
+        if self.is_shared
+            && changes.shared_properties
+            && !stored
+                .acls
+                .effective_acl(self.access_token)
+                .contains(Acl::Modify)
+        {
             return Ok(Err(SetError::forbidden()
                 .with_description("You are not allowed to modify this calendar.")));
         }

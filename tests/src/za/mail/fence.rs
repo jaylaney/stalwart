@@ -3792,22 +3792,27 @@ END:VEVENT\r\nEND:VCALENDAR\r\n"
 /// Task 8 of the 1.2.3 upgrade: upstream's ordinary `EventWriter` carries the
 /// vault-absence assertion in every commit chunk. A PUT update held before
 /// its commit (`UPDATE_COMMIT_PAUSE`), a DELETE held before its commit
-/// (`DELETE_COMMIT_PAUSE`) and a PUT update held between its first and
-/// second commit chunk (`FORCE_COMMIT_SPLIT` with `SECOND_CHUNK_PAUSE`) each
-/// lose to a vault record planted while they wait: the held chunk commits no
-/// event change and queues no scheduling task. The two held before their
-/// commit answer 503. The split update's first chunk, the event's, committed
-/// before the record, and its second chunk (alarms and the scheduling task)
-/// is refused; upstream's whole-request replay of an ordinary write that met
-/// an assertion failure (`dav/src/request.rs`) then finds the stored event
-/// equal to the body and answers 204 without writing. With the record cleared the same PUT and DELETE succeed, and upstream's UID
-/// conflict answers stand: the owner and an ordinary delegate are given the
-/// conflicting href of a public event, and the delegate is given none for a
-/// secret (`CLASS:CONFIDENTIAL`) event while the owner is.
+/// (`DELETE_COMMIT_PAUSE`), and a PUT update and a PUT create each held
+/// between their first and second commit chunk (`FORCE_COMMIT_SPLIT` with
+/// `SECOND_CHUNK_PAUSE`) lose to a vault record planted while they wait: the
+/// held chunk commits nothing. The two held before their commit answer 503.
+/// A split write's first chunk committed before the record; its refused
+/// second chunk is lost, and upstream's whole-request replay of an ordinary
+/// write that met an assertion failure (`dav/src/request.rs`) finds the
+/// stored event equal to the body and answers 204 without writing (a
+/// recorded residual: the fence under upstream's replay, not a 503). The
+/// split update's second chunk held its alarm and scheduling task, so the
+/// stored event carries a VALARM with no alarm task (until a later write
+/// changes the alarm) and its invitation is never queued; the split create's held its scheduling task only (its
+/// alarm task is in the event's chunk). With the record cleared the same PUT
+/// and DELETE succeed, and upstream's UID conflict answers stand: the owner
+/// and an ordinary delegate are given the conflicting href of a public
+/// event, and the delegate is given none for a secret (`CLASS:CONFIDENTIAL`)
+/// event while the owner is.
 async fn parked_calendar_writes_lose_to_provisioning(test: &TestServer) -> (Account, Account) {
     use crate::utils::{
         webdav::DummyWebDavClient,
-        za::{HookParked, hold_task_consumer, itip_tasks_for},
+        za::{HookParked, alarm_tasks_for, hold_task_consumer, itip_tasks_for},
     };
     use common::za::test_hooks::{self, ForceCommitSplit};
     use hyper::StatusCode;
@@ -3823,6 +3828,12 @@ DTSTART:20991021T090000Z\r\nDTEND:20991021T100000Z\r\nSUMMARY:{summary}\r\n\
     };
     let attendee = "ORGANIZER:mailto:plainmail61@example.com\r\n\
 ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:plainmail62@example.com\r\n";
+    // An email alarm in 2099: its task stays pending through the case.
+    let alarmed = format!(
+        "{attendee}BEGIN:VALARM\r\nACTION:EMAIL\r\nSUMMARY:parked\r\n\
+DESCRIPTION:parked\r\nATTENDEE:mailto:plainmail61@example.com\r\n\
+TRIGGER:-PT15M\r\nEND:VALARM\r\n"
+    );
     let admin = test.account("admin@example.com").clone();
     let writer = admin
         .create_user_account(PARKED_WRITER, STRONG, "Parked", &[], user_permissions())
@@ -3913,12 +3924,14 @@ ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:plainmail62@example.com\r\n";
     assert!(summary("parked-2.ics").await.contains("parked two"));
     clear().await;
 
-    // A PUT update held between its commit chunks: the scheduling task is
-    // queued after the event's last commit point, so a later chunk holds it.
-    // The event's chunk committed before the record; the replay of the
-    // refused write finds it stored and answers 204 without a commit.
+    // A PUT update held between its commit chunks: the alarm and the
+    // scheduling task are written after the event's commit point, so a later
+    // chunk holds them. The event's chunk committed before the record; the
+    // replay of the refused write finds it stored and answers 204 without a
+    // commit, so the alarm and the invitation are lost (the residual).
+    let alarms = alarm_tasks_for(test, id).await;
     let split = ForceCommitSplit::new(id);
-    let body = ical("parked-1", "parked one split", attendee);
+    let body = ical("parked-1", "parked one split", &alarmed);
     let parked = HookParked::start(id, test_hooks::set_second_chunk_pause, async move {
         parked_put(&client(), "parked-1.ics", body).await.status
     })
@@ -3942,14 +3955,68 @@ ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:plainmail62@example.com\r\n";
         tasks,
         "the losing chunk queued a scheduling task"
     );
-    assert!(summary("parked-1.ics").await.contains("parked one split"));
+    assert_eq!(
+        alarm_tasks_for(test, id).await,
+        alarms,
+        "the losing chunk scheduled an alarm"
+    );
+    let stored = summary("parked-1.ics").await;
+    assert!(
+        stored.contains("parked one split") && stored.contains("BEGIN:VALARM"),
+        "the first chunk did not store the event: {stored}"
+    );
+    clear().await;
+
+    // A PUT create held between its commit chunks: the event and its alarm
+    // task are the first chunk, the scheduling task the second.
+    let split = ForceCommitSplit::new(id);
+    let body = ical("parked-3", "parked three split", &alarmed);
+    let created_before = change_id().await;
+    let parked = HookParked::start(id, test_hooks::set_second_chunk_pause, async move {
+        parked_put(&client(), "parked-3.ics", body).await.status
+    })
+    .await;
+    let create_chunk = change_id().await;
+    assert_ne!(
+        create_chunk, created_before,
+        "the split create's first chunk did not commit"
+    );
+    assert_eq!(
+        alarm_tasks_for(test, id).await,
+        alarms + 1,
+        "the split create's first chunk scheduled no alarm"
+    );
+    plant().await;
+    let status = parked.finish().await;
+    drop(split);
+    assert_eq!(status, StatusCode::NO_CONTENT, "the split create's replay");
+    assert_eq!(
+        change_id().await,
+        create_chunk,
+        "a create chunk or the replay committed after the record"
+    );
+    assert_eq!(
+        itip_tasks_for(test, id).await,
+        tasks,
+        "the losing create chunk queued a scheduling task"
+    );
+    assert_eq!(alarm_tasks_for(test, id).await, alarms + 1);
+    assert!(summary("parked-3.ics").await.contains("parked three split"));
     clear().await;
 
     // The controls: the same writes succeed once the record is cleared.
     put(
         &dav,
         "parked-1.ics",
-        ical("parked-1", "parked one updated", attendee),
+        // A changed trigger: the stored event already carries the lost
+        // alarm, and upstream writes an alarm task only when the next alarm
+        // differs from the stored event's, so the same alarm would stay
+        // unscheduled (the residual persists until the alarm changes).
+        ical(
+            "parked-1",
+            "parked one updated",
+            &alarmed.replace("TRIGGER:-PT15M", "TRIGGER:-PT30M"),
+        ),
     )
     .await
     .with_status(StatusCode::NO_CONTENT);
@@ -3958,8 +4025,18 @@ ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:plainmail62@example.com\r\n";
         tasks + 1,
         "control: the update queued no scheduling task"
     );
+    assert_eq!(
+        alarm_tasks_for(test, id).await,
+        alarms + 2,
+        "control: the update scheduled no alarm"
+    );
+    // Its CANCEL is queued behind the held consumer and runs below.
+    dav.request("DELETE", &format!("{HOME}parked-3.ics"), "")
+        .await
+        .with_status(StatusCode::NO_CONTENT);
     drop(held);
-    test.wait_for_tasks().await;
+    // The alarm left on `parked-1` is due in 2099.
+    test.wait_for_tasks_skip_not_due().await;
     assert!(summary("parked-1.ics").await.contains("parked one updated"));
     dav.request("DELETE", &format!("{HOME}parked-2.ics"), "")
         .await
@@ -3997,6 +4074,12 @@ ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:plainmail62@example.com\r\n";
             "{who}'s conflict with {uid}: {body}"
         );
     }
+    // The event with a pending alarm task goes, so no 2099 task outlives it.
+    dav.request("DELETE", &format!("{HOME}parked-1.ics"), "")
+        .await
+        .with_status(StatusCode::NO_CONTENT);
+    assert_eq!(alarm_tasks_for(test, id).await, alarms);
+    test.wait_for_tasks_skip_not_due().await;
     // The accounts' destruction removes their calendars, events and items.
     (writer, delegate)
 }

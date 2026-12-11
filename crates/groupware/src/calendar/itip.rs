@@ -253,6 +253,8 @@ impl ItipIngest for Server {
         let Some(uid) = itip.uids().next() else {
             return Ok(false);
         };
+        #[cfg(feature = "test_mode")]
+        common::za::test_hooks::known_event_read(account_id);
         let Some(document_id) = self
             .document_ids_matching(
                 account_id,
@@ -267,8 +269,6 @@ impl ItipIngest for Server {
         else {
             return Ok(false);
         };
-        #[cfg(feature = "test_mode")]
-        common::za::test_hooks::known_event_read(account_id);
         let Some(content) = self
             .store()
             .get_value::<Archive<ArchiveBytes>>(ValueKey::property(
