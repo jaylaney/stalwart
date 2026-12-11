@@ -482,33 +482,68 @@ script (document 0). `STALWART_CONVERT_LEGACY_VACATION=check|apply` (no alias; n
 reader of the target uses the name) is read by `main` after `verify_schema_version` and before
 services and listeners, and ignored in bootstrap and recovery mode
 (`crates/email/src/sieve/legacy_vacation.rs`). `check` scans every account read-only and exits:
-zero when clean, nonzero on a conflict or a read failure. `apply` runs the same scan over every
+zero when clean, nonzero on a conflict or a failure. `apply` runs the same scan over every
 account before writing anything, refuses to start on any conflict, then converts each candidate
 in one unsplit transaction of the managed writer's conversion mode (`managed_script_convert` in
 `crates/email/src/sieve/rules/managed.rs`, the ordinary save's own body, which asserts the
-observed archives and active pointer and retries on a conflict; the legacy script's deletion is
-`sieve_script_delete_ops` in `delete.rs`), and continues startup. An active legacy responder makes
-the managed script active; an inactive one is imported disabled and the active pointer is kept.
-Conflicts (fixed kinds): several legacy scripts, a repurposed name, a missing or mismatched source
-(the released writer's emit is re-derived byte for byte, MIME boundary aside), unrepresentable
-settings, an undecodable document 0, an existing managed vacation response, dormant managed rules
-or sender lists an enabled import would wake, and a reachable include of the legacy script, of
-`managed` while document 0 is absent, or one that cannot be resolved statically. Output, traces and
-errors carry counts, account ids, script ids and fixed conflict kinds only, never script source,
-reply text, subject, addresses or dates. Suppression: Sieve's duplicate-reply memory
-(`SeenIdHash`) is keyed by the script archive's hash, so a sender answered before the conversion
-gets at most one more reply, and a fresh sender exactly one; a lazy recompile of a released
-program before the conversion (a 1.2.3 start that served mail with the flag unset) is a rewrite
-too, since upstream's `sieve_script_recompile` returns the version it read, so it can add one
-more. Removal condition: when no supported
-upgrade source predates 1.2.3 (every deployment of `0.4.0-beta.1` or earlier has run one `apply`
-start, and the fork stops supporting upgrades from those releases), remove the flag, the module,
-its call in `main`, the `_vacation` preservation in `sieve_script_recompile`, the conversion mode
-of the managed writer and the invariant 9 exception above. Tests: `upgrade_legacy_vacation_source`
-(the email crate's unit test, against the golden scripts the released writer emitted,
-`tests/resources/jmap/sieve/upgrade-vacation/`) and `upgrade_legacy_vacation_conversion`
-(`tests/src/jmap/mail/legacy_vacation.rs`, run from `jmap_tests`' vacation test in both modes;
-its test hooks `COMMIT_PAUSE` and `COMMIT_FAIL_ONCE` are in the module's `test_hooks`).
+observed archives (document 0, the legacy script and every personal script the include walk
+read) and the active pointer, and retries on a conflict up to three times; the legacy script's
+deletion is `sieve_script_delete_ops` in `delete.rs`), and continues startup. The conversion
+commits through `legacy_vacation::commit` and invalidates the active script on the local node
+only: `Server::commit_batch`'s cluster broadcasts would block before services start drain the
+channel (pub/sub configured, more than about 512 accounts), so `apply` runs with every other node
+stopped. A failure after a clean scan leaves the earlier accounts converted; it prints the
+summary with their count as a `conversion failure`, and a rerun is safe. An active legacy
+responder makes the managed script active; an inactive one is imported disabled and the active
+pointer is kept. The supported source is `0.4.0-beta.1`'s writer (mail-builder 2.0.1): an HTML
+responder last saved under `0.2.0-beta.1` or `0.3.0-beta.1` (mail-builder 2.0.0's extra CRLF after
+the multipart header) reports `source_mismatch`, by decision (production holds no legacy
+responder). Conflicts (fixed kinds; `CHANGELOG-fork.md` has a remedy for each): several legacy
+scripts, a repurposed name, a missing or mismatched source (the released writer's emit is
+re-derived byte for byte, MIME boundary aside, the boundary taken from the MIME body so a subject
+holding `boundary="` cannot shadow it), unrepresentable settings, an undecodable document 0, an
+existing managed vacation response, dormant managed rules or sender lists an enabled import would
+wake, a reachable include of the legacy script, of `managed` while document 0 is absent, or one
+that cannot be resolved statically (`unsafe_include`), and a reachable script, the active one
+included, whose program does not load and whose source is missing or does not compile
+(`uncompilable_script`). Residual: the name index is not asserted, so a script created or renamed
+in the window to a name a reachable include names is not seen; `apply` runs before listeners with
+the other nodes stopped. Output, traces and errors carry counts, account ids, script ids and fixed
+conflict kinds only, never script source, reply text, subject, addresses or dates. Suppression:
+Sieve's duplicate-reply memory (`SeenIdHash`) is keyed by the script archive's hash, so a sender
+answered before the conversion gets one more reply, and a fresh sender exactly one; a lazy
+recompile of a released program before the conversion (a 1.2.3 start that served mail with the
+flag unset) is a rewrite too, since upstream's `sieve_script_recompile` returns the version it
+read, so it adds one more. Merge hotspots: `crates/email/src/sieve/rules/managed.rs` (upstream's
+since `v1.2.0`: `managed_script_save`'s body moved into `save_managed` under `let this = server`
+at its indentation, with the conversion's `Activation::Keep`, the retirement call, the
+`before_commit`/`commit`/`after_commit` branch and the decode-failure refusal), `delete.rs` (the
+extracted `sieve_script_delete_ops`, the SEL snippet moved with it), `ingest.rs` (the `_vacation`
+line in `sieve_script_recompile`) and `crates/main/src/main.rs` (the call). Silent dependencies:
+`walk_includes` mirrors `sieve_script_get_by_name` and the runtime's include resolution
+(`ingest.rs`, `managed` in any case is document 0, otherwise the lowest-numbered script of the
+lowercase name, globals through `untrusted_script`); `personal_bytecode` mirrors
+`verified_script`'s staleness test (`Sieve::from_bytes`); the conversion relies on
+`save_managed`'s equal-source early return not firing for `Activate` and `Keep`;
+`legacy_vacation::commit` mirrors `commit_batch`'s local steps (`mark_caches_stale_from`, the
+archive hash, the queue wakeups), so a local step upstream adds there needs a re-read;
+`legacy_source` uses the workspace's mail-builder (a bump changes the regenerated MIME body; the
+goldens' unit test catches it); and `legacy_vacation/html.rs` re-implements mail-parser 1.0.1's
+HTML-to-text step but takes its entity table from the workspace's mail-parser, which the goldens
+exercise with one entity only. Removal condition: when no supported upgrade source predates 1.2.3
+(every deployment of `0.4.0-beta.1` or earlier has run one `apply` start, and the fork stops
+supporting upgrades from those releases), remove the flag, the module, its call in `main`, the
+`_vacation` preservation in `sieve_script_recompile`, the conversion mode of the managed writer
+and the invariant 9 exception above. Tests: the email crate's unit tests
+`upgrade_legacy_vacation_source` (against the golden scripts the released writer emitted,
+`tests/resources/jmap/sieve/upgrade-vacation/`), `upgrade_legacy_vacation_subject_boundary`,
+`upgrade_legacy_vacation_startup_plan` and `upgrade_legacy_vacation_startup_outcome` (the
+variable's parse, the bootstrap and recovery skip, the exit mapping), and
+`upgrade_legacy_vacation_conversion` (`tests/src/jmap/mail/legacy_vacation.rs`, run from
+`jmap_tests`' vacation test in both modes: the conflict kinds, includes, races on the active
+pointer, the legacy archive, document 0 and a walked script, retry exhaustion, selections and
+suppression; its test hooks `COMMIT_PAUSE`, `COMMIT_FAIL_ONCE` and `COMMIT_CONFLICT` are in the
+module's `test_hooks`).
 
 Search retry fixtures `keymail-pr84-retry@example.com`,
 `keymail-pr84-retry-state@example.com`, `keymail-pr84-account-pass@example.com`

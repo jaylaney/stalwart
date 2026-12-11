@@ -29,29 +29,58 @@ vacation response as a Sieve script named `vacation`; 1.2.3 keeps it in the acco
 Sieve script. Until it is converted, a vacation response set under 0.4.0-beta.1 keeps answering
 mail while `VacationResponse/get` and clients show the default settings, and a client's change
 creates a second responder. The conversion runs at startup, once, under the environment variable
-`STALWART_CONVERT_LEGACY_VACATION`:
+`STALWART_CONVERT_LEGACY_VACATION`. It accepts the scripts 0.4.0-beta.1's writer produced. A
+text-only response last saved under 0.2.0-beta.1 or 0.3.0-beta.1 converts too, but one with an
+HTML body last saved under those releases reports `source_mismatch` (their mail builder wrote one
+more line break); its remedy is in the table below.
 1. On a restored copy of the production store, start the 1.2.3 server once with
    `STALWART_CONVERT_LEGACY_VACATION=check`. It scans every account without writing, prints one
    line per conflict (`legacy vacation conflict: account <id> script <id> kind <kind>`) and a
-   summary, and exits: zero when every account converts, nonzero on a conflict or a read failure.
-   Resolve each conflict in the account (for example, remove a stray script or an include of the
-   `vacation` script) and check again until it exits zero.
-2. With inbound mail and client traffic held, start the production server once with
+   summary, and exits: zero when every account converts, nonzero on a conflict or a failure.
+2. Resolve each conflict on production, with 0.4.0-beta.1 still serving, through JMAP (the table
+   below): a fix made on the restored copy does not reach production, and a 1.2.3 start without
+   the variable serves mail before the conversion (see the last paragraph). Then restore a new
+   copy and check again, until `check` exits zero.
+3. Stop every node, and hold inbound mail and client traffic. Start one 1.2.3 node with
    `STALWART_CONVERT_LEGACY_VACATION=apply`. It repeats the scan over every account, refuses to
    start (nonzero exit, nothing written) on any conflict, then converts every account, each in
    one transaction, and continues starting. An enabled response stays enabled, a disabled one
-   stays disabled, and the five settings read back unchanged.
-3. Remove the variable from the service's environment, so later starts skip the scan.
+   stays disabled, and the five settings read back unchanged. Start the other nodes after it,
+   without the variable: the conversion does not notify other nodes.
+4. Remove the variable from the service's environment, so later starts skip the scan.
+
+If `apply` fails after a clean scan (`legacy vacation apply: conversion failure on account <id>`,
+nonzero exit), the accounts before that one are converted and its summary line gives their count.
+Starting again with `apply` is safe: converted accounts scan clean, and the rest convert.
+`read failure` means the scan failed and nothing was written.
+
+| Kind | Meaning | Remedy |
+| --- | --- | --- |
+| `multiple_legacy` | Several scripts carry vacation settings; the receipt names a second one | Destroy the extra script, or re-create it under another name if it is the user's |
+| `repurposed` | The marked script was renamed, or a lower-numbered script took the name `vacation` | Destroy the marked script, or rename the other script |
+| `missing_source` | The script's source is missing from the blob store | Destroy the script |
+| `source_mismatch` | The script is not what 0.4.0-beta.1 wrote for its settings: edited since, an HTML response saved under an earlier release, or the user's own script named `vacation` adopted when the response was only switched on or off | The user's own script: keep its content and re-create it under another name. Otherwise destroy it |
+| `unrepresentable` | The managed script cannot hold the settings unchanged (for example, a subject with a line break) | Destroy the script |
+| `unreadable_destination` | The managed script exists and cannot be read | Destroy the managed script (its rules are lost), or destroy the `vacation` script |
+| `existing_managed_vacation` | A 1.2.3 client already set a vacation response in the managed script | Destroy the `vacation` script |
+| `dormant_rules` | The response is on, and switching to the managed script would start its inactive rules or sender lists | Clear those rules and lists, or switch the response off (it then converts off) |
+| `included_legacy` | A script the active one reaches includes the `vacation` script | Remove the include, or destroy the `vacation` script |
+| `included_managed` | A script the active one reaches includes `managed`, which the conversion would create | Remove the include |
+| `unsafe_include` | An include the active script reaches has a computed name, names a script that is gone, or cannot be decoded | Replace it with a literal name, or remove it |
+| `uncompilable_script` | The active script, or one it reaches, no longer compiles | Fix or destroy that script, or deactivate it |
+
+Destroy scripts with `SieveScript/set` destroy: an update keeps the vacation settings archived
+with the script, so editing or renaming it does not clear a conflict. Where a remedy destroys the
+`vacation` script, the user sets the response again after the upgrade.
 
 The output names counts, account and script ids and fixed conflict kinds only, never a response's
-text, subject, addresses or dates. Senders already answered before the conversion may receive one
-more automatic reply (at most one) because the responder is rewritten; repeats after that, and
-mail from new senders after their first reply, are suppressed as before. Make the `apply` start
-the first 1.2.3 start that serves mail: a responder that answers mail on 1.2.3 before it is
-converted is recompiled on first use, which can allow each sender it already answered one more
-reply before the conversion's own. Bootstrap and recovery
-mode ignore the variable. Accounts with zero-access keys convert the same way, as vacation
-responses are stored unencrypted.
+text, subject, addresses or dates. A sender already answered before the conversion may be
+answered once more (at most once) because the responder is rewritten; repeats after that, and
+mail from new senders after their first reply, are suppressed as before. Make the `apply` start the first 1.2.3
+start that serves mail: a responder that answers mail on 1.2.3 before it is converted is
+recompiled on first use, which can allow each sender it already answered one more reply before
+the conversion's own. Bootstrap and recovery mode ignore the variable. Accounts with zero-access keys
+convert the same way, as vacation responses are stored unencrypted.
 
 Search after the upgrade to Stalwart 1.2.3. 1.2.3 indexes mail differently: an address's local
 part, its domain labels and parent domains are searchable; a Message-ID header search matches the
