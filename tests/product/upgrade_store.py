@@ -2025,9 +2025,16 @@ def pin_view(pins):
 
 
 def registry_grants(server, account_registry):
-    """The account's OAuth grants: {client id: grant id}."""
+    """The account's OAuth grants: {client id: grant id}. A get without ids lists only the
+    caller's own, so the ids come from a query filtered by account."""
+    ids = server.jmap("x:OAuthGrant/query", {"filter": {"accountId": account_registry}}).get(
+        "ids")
+    expect(isinstance(ids, list), "x:OAuthGrant/query returned no ids")
+    found = server.jmap("x:OAuthGrant/get", {"ids": ids}).get("list") if ids else []
+    expect(isinstance(found, list) and len(found) == len(ids),
+           "x:OAuthGrant/get did not return every queried grant")
     grants = {}
-    for grant in server.objects("OAuthGrant"):
+    for grant in found:
         if grant.get("accountId") == account_registry:
             expect(grant.get("clientId") not in grants, "two grants of one client")
             grants[grant.get("clientId")] = grant["id"]
