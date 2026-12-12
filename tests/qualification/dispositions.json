@@ -1187,6 +1187,17 @@
     "exists__tests__default"
    ],
    "evidence": "The 1.2.3 upgrade adds the workspace member `upgrade-passkey-client` (`tests/passkey-client`, first committed in a4dd95376), the passkey test client the tests crate uses as a dev-dependency. The workspace unit step (`cargo test --workspace --exclude tests --exclude scim --exclude scim-proto --lib --bins --features \"$UNIT_TEST_FEATURES\"`) does not exclude it, so it builds the helper's library and binary. The Task 10 listing capture lists and selects its two unit tests there, `tests::registration_round_trips_as_none_attestation` (the CBOR registration round trip) and `tests::assertion_round_trips_as_der_signature` (the signature round trip), and its binary (`src/main.rs`) lists none. The same capture lists the new members `exchange`, `exchange-proto` and `fdb` in that step, beside the existing exclusions `tests`, `scim` and `scim-proto` only. The upstream-verifier test `utils::passkey::fixture_matches_upstream_verifier` belongs to the tests crate: the capture lists it in the tests crate's unfiltered listing (exists__tests__default and every tests-crate step's UNFILTERED section), and no suite filter selects it; it ran under Task 2's explicit selector (`task2-fixture-verifier.log` in the execution ledger). From Task 10 part B the zero-access job selects it by exact name in its own step, `Passkey Verifier Interop Test` (`cargo test -p tests utils::passkey::fixture_matches_upstream_verifier -- --exact --nocapture`, beside the leak scanner's unit-test step). That step has no capture configuration or coverage-net step (`ci_steps.py` gives it `capture=False`, as the cache swap step), so its listing evidence stays the tests crate's unfiltered section. None of these tests is in the 0.16.27 baseline, so no gate requirement covers them."
+  },
+  {
+   "id": "store-inspector-workspace-unit-tests",
+   "subject": {
+    "package": "upgrade-store-inspector",
+    "crate": "tests/store-inspector"
+   },
+   "configurations": [
+    "test.yml__unit-tests__workspace-unit-tests"
+   ],
+   "evidence": "The 1.2.3 upgrade's Task 11 part A adds the workspace member `upgrade-store-inspector` (`tests/store-inspector`), the read-only offline RocksDB inspector of the two-binary upgrade harness (`tests/product/upgrade_store.py`). It is not a dependency of any other crate and not a default member, so the product build never compiles it. The workspace unit step (`cargo test --workspace --exclude tests --exclude scim --exclude scim-proto --lib --bins --features \"$UNIT_TEST_FEATURES\"`) does not exclude it, so it builds the inspector's library and binary and lists and selects its three unit tests there, `tests::field_152_is_recognised_only_at_principal_document_zero`, `tests::principal_links_are_told_from_other_link_shapes` and `tests::the_report_ends_with_its_counts`; its binary (`src/main.rs`) lists none. The Python decoder of its report is covered by `tests/product/test_upgrade_store.py`, which no CI step runs until Task 11 part D wires the harness. None of these tests is in the 0.16.27 baseline, so no gate requirement covers them."
   }
  ]
 }

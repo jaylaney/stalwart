@@ -1,0 +1,13 @@
+[package]
+name = "upgrade-store-inspector"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# A read-only offline inspector of a stopped RocksDB store, for the two-binary upgrade
+# harness (tests/product/upgrade_store.py). It is not part of the product build.
+[dependencies]
+rocksdb = { version = "0.25", features = ["multi-threaded-cf"] }
+
+[lints]
+workspace = true

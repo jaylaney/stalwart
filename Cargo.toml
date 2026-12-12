@@ -43,6 +43,7 @@ members = [
     "crates/fdb",
     "tests",
     "tests/passkey-client",
+    "tests/store-inspector",
 ]
 default-members = [
     "crates/main",
