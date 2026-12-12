@@ -155,7 +155,15 @@ impl SendDsn for Server {
                         SpanId = message.span_id,
                         To = rcpt.address.clone(),
                         Hostname = response.entity.clone(),
-                        Details = response.details.to_compact_string(),
+                        // Decision B5: a protected local recipient's reason
+                        // (its script's `ereject`) is redacted, fail closed.
+                        Details = if &*response.entity != "localhost"
+                            || matches!(self.za_is_protected_rcpt(rcpt.address()).await, Ok(false))
+                        {
+                            trc::Value::from(response.details.to_compact_string())
+                        } else {
+                            trc::Value::redacted()
+                        },
                         Total = rcpt.retry.inner,
                     );
                 }

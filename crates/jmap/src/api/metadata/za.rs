@@ -112,9 +112,10 @@ mod tests {
         for capability in Capability::all_capabilities() {
             // Ordinary account, ordinary caller: upstream's capabilities.
             assert!(!za_hidden_capability(false, false, *capability));
-            let metadata = *capability == Capability::Metadata;
-            // A key account: no metadata. Spec 6.10: the calendar
-            // capabilities are offered, so nothing but metadata is hidden.
+            let metadata = matches!(*capability, Capability::Metadata | Capability::Mdn);
+            // A key account: no metadata, and no MDN (the 1.2.3 upgrade's
+            // MDN row). Spec 6.10: the calendar capabilities are offered,
+            // so nothing else is hidden.
             assert_eq!(
                 za_hidden_capability(true, false, *capability),
                 metadata,
@@ -125,7 +126,8 @@ mod tests {
                 metadata,
                 "{capability:?}"
             );
-            // An ordinary account read by a key account: no metadata only.
+            // An ordinary account read by a key account: no metadata or MDN
+            // only.
             assert_eq!(
                 za_hidden_capability(false, true, *capability),
                 metadata,

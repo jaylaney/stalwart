@@ -64,7 +64,15 @@ CHECKS = (
     "keyless refusal",
     "calendar disposal: tombstones and state kept, no recovery copy",
     "no Exchange endpoint, with the Exchange setting enabled",
+    "mail boundaries: rules, MDN, ranges and the queue permission matrix",
 )
+JMAP_MAIL = ("urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail")
+JMAP_MDN = JMAP_MAIL + ("urn:ietf:params:jmap:mdn",)
+JMAP_REGISTRY = ("urn:ietf:params:jmap:core", "urn:stalwart:jmap")
+MDN_CAPABILITY = "urn:ietf:params:jmap:mdn"
+# The blob id alphabet (encodify's STALWART base32: RFC 4648 bit order, no padding).
+B32_RFC = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+B32_STALWART = "abcdefghijklmnopqrstuvwxyz792013"
 DEFAULT_TIMEOUT = 900
 DRAIN_TIMEOUT = 180
 STOP_TIMEOUT = 60
@@ -265,9 +273,9 @@ class Gate:
         expect(isinstance(data, dict), f"/api/vault/{endpoint} returned a non-object")
         return data
 
-    def jmap(self, auth, account_id, method, arguments):
+    def jmap(self, auth, account_id, method, arguments, using=JMAP_MAIL):
         status, body = http(self.server.url + "/jmap/", "POST", json.dumps({
-            "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+            "using": list(using),
             "methodCalls": [[method, {"accountId": account_id, **arguments}, "0"]],
         }), {"Content-Type": "application/json"}, auth)
         expect(status == 200, f"JMAP {method} answered HTTP {status}")
@@ -296,7 +304,7 @@ class Gate:
 
     # Create.
     def create(self):
-        domain = self.server.domain(DOMAIN)
+        domain = self.domain_id = self.server.domain(DOMAIN)
         for name, key in ((ORDINARY, False), (ALPHA, True), (BETA, True)):
             self.users[name] = self.server.account(domain, DOMAIN, name, key=key)
             self.log(f"created {'key' if key else 'ordinary'} account {name}"
@@ -478,6 +486,8 @@ class Gate:
         self.check_keyless()
         self.check_calendar_disposal()
         self.check_no_exchange()
+        # Last: it adds mail, which the checks above count.
+        self.check_mail_boundaries()
 
     def check_mail(self):
         for group, names in (("ordinary", (ORDINARY,)), ("key", (ALPHA, BETA))):
@@ -651,12 +661,279 @@ class Gate:
             expect(status == 404, f"the Exchange endpoint {path} answered HTTP {status}")
         self.passed_check("no Exchange endpoint, with the Exchange setting enabled")
 
+    def check_mail_boundaries(self):
+        """The 1.2.3 upgrade's delivery, rules and blobs row on the shipping binary, each
+        case beside its ordinary control: a managed filing rule at delivery, MDN refused
+        for a key account and its caller and hidden from its session, byte ranges of a
+        sealed message and their refusal without keys, and the queue-issued blob id's
+        permission matrix around a held submission and its release.
+        """
+        self.check_managed_rule()
+        self.check_mdn()
+        self.check_ranges()
+        self.check_queue_matrix()
+        self.passed_check("mail boundaries: rules, MDN, ranges and the queue permission matrix")
+
+    def registry_account(self, who):
+        status, body = http(self.server.url + "/jmap/session", auth=self.user(who))
+        expect(status == 200, f"JMAP session for {who} answered HTTP {status}")
+        primary = json.loads(body).get("primaryAccounts", {})
+        return runner.response_string(primary, "urn:stalwart:jmap", "JMAP session")
+
+    def check_managed_rule(self):
+        token = uuid.uuid4().hex
+        mailboxes = {}
+        for name in (ORDINARY, ALPHA):
+            method, result = self.jmap(self.user(name), self.mail_ids[name], "Mailbox/set",
+                                       {"create": {"rules": {"name": f"Fresh rules {token}"}}})
+            mailbox = (result.get("created") or {}).get("rules", {}).get("id")
+            expect(method == "Mailbox/set" and isinstance(mailbox, str),
+                   f"{name}: the rule's mailbox was not created")
+            mailboxes[name] = mailbox
+            rule = {"name": "fresh-file", "isEnabled": True, "position": 0,
+                    "conditions": {"matchAll": {"0": {"@type": "Subject",
+                                                      "operator": "contains",
+                                                      "values": {f"rule-{token}": True}}}},
+                    "actions": {"moveTo": {mailbox: True}, "stopProcessing": True}}
+            method, result = self.jmap(self.user(name), self.registry_account(name),
+                                       "x:MailRule/set", {"create": {"rule": rule}},
+                                       JMAP_REGISTRY)
+            expect(method == "x:MailRule/set" and "rule" in (result.get("created") or {}),
+                   f"{name}: x:MailRule/set did not create the rule")
+        subject = f"Fresh rule-{token}"
+        raw = nested_message(self.user(ORDINARY)[0], self.user(ALPHA)[0], subject,
+                             binary_attachment("rule"))
+        self.submit(ORDINARY, [self.user(ORDINARY)[0], self.user(ALPHA)[0]], raw)
+        self.wait_for_drain()
+        for name in (ORDINARY, ALPHA):
+            connection = self.imap(name)
+            try:
+                status, _ = connection.select(f'"Fresh rules {token}"', readonly=True)
+                expect(status == "OK", f"{name}: IMAP SELECT of the rule's mailbox "
+                       f"answered {status}")
+                status, data = connection.uid("FETCH", "1:*", "(BODY.PEEK[])")
+                expect(status == "OK", f"{name}: IMAP FETCH answered {status}")
+                found = [item[1] for item in data if isinstance(item, tuple)
+                         and subject_of(item[1]) == subject]
+            finally:
+                connection.logout()
+            expect(len(found) == 1, f"{name}: the rule did not file the delivered message")
+        self.log("managed rules: the filing rule filed the message for both accounts")
+
+    def submit(self, who, recipients, raw, mail_options=()):
+        try:
+            with smtplib.SMTP_SSL("127.0.0.1", self.server.smtp_port,
+                                  context=tls_context(), timeout=30) as smtp:
+                smtp.login(*self.user(who))
+                refused = smtp.sendmail(self.user(who)[0], recipients, raw,
+                                        mail_options=list(mail_options))
+        except (smtplib.SMTPException, OSError) as error:
+            raise GateError(f"SMTP submission failed: {type(error).__name__}") from None
+        expect(not refused, "SMTP submission refused a recipient")
+
+    def message_blob(self, who, owner, subject_prefix):
+        method, result = self.jmap(self.user(who), self.mail_ids[owner], "Email/get",
+                                   {"ids": None, "properties": ["subject", "blobId"]})
+        expect(method == "Email/get", f"{who}: Email/get of {owner}'s mail was refused")
+        found = [email["blobId"] for email in result.get("list", [])
+                 if str(email.get("subject", "")).startswith(subject_prefix)]
+        expect(found, f"{who}: no message of {owner} to read")
+        return found[0]
+
+    def check_mdn(self):
+        alpha_blob = self.message_blob(ALPHA, ALPHA, "Fresh SMTP")
+        ordinary_blob = self.message_blob(ORDINARY, ORDINARY, "Fresh SMTP")
+        for name in (ORDINARY, ALPHA):
+            status, body = http(self.server.url + "/jmap/session", auth=self.user(name))
+            expect(status == 200, f"JMAP session for {name} answered HTTP {status}")
+            session = json.loads(body)
+            offered = [account_id for account_id, account
+                       in (session.get("accounts") or {}).items()
+                       if MDN_CAPABILITY in (account.get("accountCapabilities") or {})]
+            primary = (session.get("primaryAccounts") or {}).get(MDN_CAPABILITY)
+            if name == ALPHA:
+                expect(not offered and primary is None,
+                       "a key account's session offers MDN")
+            else:
+                expect(primary == self.mail_ids[name] and primary in offered,
+                       "control: the ordinary account's session does not offer MDN")
+        send = {"identityId": self.mail_ids[ALPHA], "send": {"k1": {
+            "forEmailId": self.mail_ids[ALPHA], "subject": "Fresh receipt",
+            "disposition": {"actionMode": "manual-action",
+                            "sendingMode": "mdn-sent-manually", "type": "displayed"}}}}
+        refusals = (
+            (self.user(ALPHA), self.mail_ids[ALPHA], "MDN/parse", {"blobIds": [alpha_blob]}),
+            (self.user(ALPHA), self.mail_ids[ALPHA], "MDN/send", send),
+            (self.server.admin, self.mail_ids[ALPHA], "MDN/parse", {"blobIds": [alpha_blob]}),
+            (self.server.admin, self.mail_ids[ALPHA], "MDN/send", send),
+        )
+        for auth, account_id, method, arguments in refusals:
+            answer, result = self.jmap(auth, account_id, method, arguments, JMAP_MDN)
+            expect(answer == "error" and result.get("type") == "forbidden",
+                   f"{method} for a key account answered {answer} {result.get('type')}")
+        answer, result = self.jmap(self.user(ORDINARY), self.mail_ids[ORDINARY], "MDN/parse",
+                                   {"blobIds": [ordinary_blob, alpha_blob]}, JMAP_MDN)
+        expect(answer == "MDN/parse" and result.get("notParsable") == [ordinary_blob]
+               and result.get("notFound") == [alpha_blob],
+               "control: the ordinary account's MDN/parse was not served as expected")
+        answer, result = self.jmap(self.server.admin, self.mail_ids[ORDINARY], "MDN/parse",
+                                   {"blobIds": [ordinary_blob]}, JMAP_MDN)
+        expect(answer == "MDN/parse" and result.get("notParsable") == [ordinary_blob],
+               "control: the administrator's MDN/parse of ordinary mail was not served")
+        self.log("MDN: refused for the key account and hidden from its session; "
+                 "ordinary controls served")
+
+    def download(self, auth, account_id, blob_id, headers=None):
+        request_headers = dict(headers or {})
+        request_headers["Authorization"] = "Basic " + base64.b64encode(
+            ":".join(auth).encode()).decode()
+        request = urllib.request.Request(
+            f"{self.server.url}/jmap/download/{account_id}/{blob_id}/blob",
+            headers=request_headers)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(request, timeout=15) as response:
+                return (response.status, {k.lower(): v for k, v in response.headers.items()},
+                        response.read())
+        except urllib.error.HTTPError as error:
+            try:
+                return (error.code, {k.lower(): v for k, v in error.headers.items()},
+                        error.read())
+            finally:
+                error.close()
+        except (urllib.error.URLError, OSError) as error:
+            raise GateError(f"download failed: {type(error).__name__}") from None
+
+    def expect_denied(self, answer, statuses, content, label):
+        status, headers, body = answer
+        expect(status in statuses, f"{label} answered HTTP {status}")
+        for name in ("etag", "content-range", "accept-ranges"):
+            expect(name not in headers, f"{label} carried {name}")
+        probe = content[:24]
+        expect(not probe or probe not in body, f"{label} carried content")
+
+    def check_ranges(self):
+        for name in (ALPHA, ORDINARY):
+            account_id = self.mail_ids[name]
+            blob = self.message_blob(name, name, "Fresh SMTP")
+            status, headers, full = self.download(self.user(name), account_id, blob)
+            expect(status == 200 and "etag" in headers, f"{name}: the full download "
+                   f"answered HTTP {status}")
+            total = len(full)
+            split = full.index(b"\r\n\r\n") + 2
+            for value, piece in (("bytes=0-99", full[:100]), ("bytes=-64", full[-64:]),
+                                 (f"bytes={split - 4}-{split + 4}", full[split - 4:split + 5])):
+                for if_range in (None, headers["etag"]):
+                    extra = {"Range": value}
+                    if if_range is not None:
+                        extra["If-Range"] = if_range
+                    status, answer, body = self.download(self.user(name), account_id, blob,
+                                                         extra)
+                    expect(status == 206 and body == piece,
+                           f"{name}: the range {value} answered HTTP {status} or other bytes")
+            status, _, body = self.download(self.user(name), account_id, blob,
+                                            {"Range": "bytes=0-9", "If-Range": '"stale"'})
+            expect(status == 200 and body == full,
+                   f"{name}: a nonmatching If-Range did not serve the whole")
+            status, answer, _ = self.download(self.user(name), account_id, blob,
+                                              {"Range": f"bytes={total + 10}-"})
+            expect(status == 416 and answer.get("content-range") == f"bytes */{total}",
+                   f"{name}: an unsatisfiable range answered HTTP {status}")
+            if name == ALPHA:
+                for auth, statuses, label in ((self.server.admin, (403,), "keyless"),
+                                              (self.user(ORDINARY), (404,), "no access")):
+                    for value in (None, "bytes=0-9", f"bytes={total + 10}-"):
+                        extra = {"Range": value} if value else {}
+                        self.expect_denied(self.download(auth, account_id, blob, extra),
+                                           statuses, full,
+                                           f"{label} read of the key account's message")
+        self.log("ranges: sealed slices match the decrypted bytes; refusals carry no "
+                 "validator, size or content; ordinary 206 and 416 kept")
+
+    def check_queue_matrix(self):
+        domain = self.domain_id
+        operator = f"operator@{DOMAIN}"
+        password = secrets.token_urlsafe(32)
+        self.server.redactor.credentials(operator, password)
+        self.server.create("Account", {
+            "@type": "User", "name": "operator", "domainId": domain,
+            "credentials": {"0": {"@type": "Password", "secret": password}},
+            "permissions": {"@type": "Merge", "enabledPermissions": {"fetchAnyBlob": True},
+                            "disabledPermissions": {}}})
+        self.users["operator"] = (operator, password)
+        token = uuid.uuid4().hex
+        held = {}
+        for name in (ALPHA, ORDINARY):
+            subject = f"Fresh held {name} {token}"
+            raw = nested_message(self.user(ORDINARY)[0], self.user(name)[0], subject,
+                                 binary_attachment("held-" + name))
+            self.submit(ORDINARY, [self.user(name)[0]], raw, ("HOLDFOR=600",))
+            held[name] = subject
+        entries = {}
+        for entry in self.server.objects("QueuedMessage"):
+            recipients = json.dumps(entry.get("recipients"))
+            for name in held:
+                if (entry.get("returnPath") == self.user(ORDINARY)[0]
+                        and self.user(name)[0] in recipients):
+                    entries[name] = entry
+        expect(set(entries) == set(held), "a held message is not in the queue")
+        reads = {}
+        for name, entry in entries.items():
+            blob = runner.response_string(entry, "blobId", "x:QueuedMessage/get")
+            status, _, raw = self.download(self.server.admin, self.server.account_id, blob)
+            expect(status == 200 and held[name].encode() in raw,
+                   f"the queue grant did not read the message held for {name}")
+            for who in (ORDINARY, name, "operator"):
+                self.expect_denied(self.download(self.user(who), self.mail_ids.get(who, "a"),
+                                                 blob), (404,), raw,
+                                   f"{who}'s read of the queue id held for {name}")
+            reads[name] = (entry["id"], blob, raw)
+        for object_id, _, _ in reads.values():
+            self.server.update("QueuedMessage", object_id,
+                               {"nextRetry": "2020-01-01T00:00:00Z"})
+        self.wait_for_drain()
+        for name, (_, blob, raw) in reads.items():
+            self.expect_denied(self.download(self.server.admin, self.server.account_id, blob),
+                               (404,), raw, f"the queue grant after {name}'s delivery")
+            status, _, body = self.download(self.user("operator"), "a",
+                                            superuser_blob_id(blob))
+            expect(status == 200 and body == raw,
+                   f"the operator's read of {name}'s delivered message answered HTTP "
+                   f"{status} or other bytes")
+        self.log("queue: the queue id is served only to the queue grant while queued; "
+                 "the superuser class serves the same bytes to FetchAnyBlob")
+
     def sync_token(self, who, path, token):
         status, body = self.dav(who, path, "REPORT", sync_collection(token), {"Depth": "1"})
         expect(status == 207, f"{who}: the sync-collection REPORT answered {status}")
         value = parse_xml(body).findtext(f"{{{DAV}}}sync-token")
         expect(bool(value), f"{who}: the sync-collection REPORT returned no sync token")
         return value
+
+
+def leb128(value):
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def superuser_blob_id(blob_id):
+    """The superuser-class blob id (`BlobClass::default()`) of a blob id's hash."""
+    text = blob_id.translate(str.maketrans(B32_STALWART, B32_RFC))
+    try:
+        raw = base64.b32decode(text + "=" * (-len(text) % 8))
+    except ValueError:
+        raise GateError("a blob id did not decode") from None
+    expect(len(raw) > 33 and raw[0] & 0x70 == 0x30, "the queue's blob id is not queue-class")
+    data = bytes([0x20]) + raw[1:33] + leb128(2 ** 32 - 1) + leb128(2 ** 64 - 1)
+    return (base64.b32encode(data).decode().rstrip("=")
+            .translate(str.maketrans(B32_RFC, B32_STALWART)))
 
 
 def sync_collection(token):

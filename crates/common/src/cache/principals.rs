@@ -825,6 +825,18 @@ impl Server {
         }
     }
 
+    /// Decision B5 (the 1.2.3 upgrade): whether `address` resolves to a
+    /// protected account (pending or enrolled), quietly.
+    pub async fn za_is_protected_rcpt(&self, address: &str) -> trc::Result<bool> {
+        match self
+            .account_id_from_email_inner(address, false, true)
+            .await?
+        {
+            Some(account_id) => self.za_is_protected_account(account_id).await,
+            None => Ok(false),
+        }
+    }
+
     // Zero-access fork: `quiet` skips the cache events that carry the
     // address's domain or local part.
     async fn account_id_from_email_inner(

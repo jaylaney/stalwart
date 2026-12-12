@@ -292,13 +292,18 @@ pub fn allowed_capabilities(access_token: &AccessToken, using: CapabilityIds) ->
 ///   caller (`api::metadata::za_metadata_refused`), so it is not offered
 ///   either; when no account offers it, upstream's rule drops the session's
 ///   own metadata capability.
+/// - The 1.2.3 upgrade (design, MDN row): `MDN/send` and `MDN/parse` answer
+///   `forbidden` for a key account and for a key caller, so MDN is not
+///   offered either. The session's own MDN capability stays, since an
+///   ordinary account may still offer it. A pending account (setup token
+///   issued, not yet enrolled) still lists MDN, which it is refused.
 pub(crate) fn za_hidden_capability(
     account_is_key: bool,
     caller_is_key: bool,
     capability: Capability,
 ) -> bool {
     match capability {
-        Capability::Metadata => account_is_key || caller_is_key,
+        Capability::Metadata | Capability::Mdn => account_is_key || caller_is_key,
         _ => false,
     }
 }

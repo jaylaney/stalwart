@@ -1040,13 +1040,9 @@ impl RequestHandler for Server {
             },
             RequestMethod::MdnSend(mut req) => {
                 resolve_account_id(&mut req.account_id, method_name.obj, access_token)?;
+                crate::mdn::za::za_mdn_refuse_caller(self, access_token).await?;
                 access_token.assert_is_member(req.account_id)?;
-                // Mail spec 5.7: MDN/send reads the message's metadata and raw
-                // blob outside the unsealing reader, so a key account's is
-                // refused.
-                if self.za_is_key_account(req.account_id.document_id()).await? {
-                    return Err(trc::JmapEvent::AccountNotSupportedByMethod.into_err());
-                }
+                crate::mdn::za::za_mdn_refuse_account(self, req.account_id).await?;
                 access_token.enforce_permission(Permission::EmailSend)?;
                 access_token.enforce_permission(Permission::JmapEmailUpdate)?;
                 if !using.contains(Capability::Mail) {
@@ -1061,8 +1057,9 @@ impl RequestHandler for Server {
             }
             RequestMethod::MdnParse(mut req) => {
                 resolve_account_id(&mut req.account_id, method_name.obj, access_token)?;
+                crate::mdn::za::za_mdn_refuse_caller(self, access_token).await?;
                 access_token.assert_has_access(req.account_id, Collection::Email)?;
-                za_assert_mail_keys(self, access_token, req.account_id).await?;
+                crate::mdn::za::za_mdn_refuse_account(self, req.account_id).await?;
 
                 self.mdn_parse(*req, access_token).await?.into()
             }

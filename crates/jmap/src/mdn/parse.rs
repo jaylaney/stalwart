@@ -39,6 +39,7 @@ impl MdnParse for Server {
             not_found: vec![],
         };
 
+        let mut za_seen = Vec::new();
         for blob_id in request.blob_ids {
             let blob_id = match blob_id {
                 MaybeIdReference::Id(blob_id) => blob_id,
@@ -47,6 +48,10 @@ impl MdnParse for Server {
                     continue;
                 }
             };
+            if super::za::za_mdn_source_protected(self, &blob_id, &mut za_seen).await? {
+                response.not_found.push(MaybeInvalid::Value(blob_id));
+                continue;
+            }
             let Some(blob) = self.blob_download(&blob_id, access_token).await? else {
                 response.not_found.push(MaybeInvalid::Value(blob_id));
                 continue;

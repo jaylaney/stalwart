@@ -513,6 +513,7 @@ impl MailDelivery for Server {
                         },
                     };
 
+                    let err = super::za::reject::za_redact_rejection(self, account_id, err).await;
                     trc::error!(
                         err.ctx(trc::Key::To, rcpt.address)
                             .span_id(message.session_id)
