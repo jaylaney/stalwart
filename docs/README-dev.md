@@ -4,8 +4,8 @@ See the [release policy](releases.md) for independent versioning, tags, upstream
 provenance, and the release checklist. Record fork release changes in the
 [fork changelog](../CHANGELOG-fork.md); the root `CHANGELOG.md` remains upstream history.
 
-- Base: upstream Stalwart `v1.0.3` (commit `8b32686532d34623e9ce8e1237cf2bed9554af38`). The fork's own version is independent of it: `fork-release.toml` records both, the shipping `stalwart` package carries the fork version, and the internal crates keep upstream's `1.0.3` (the fork-owned `vault` crate keeps `0.16.25`). `stalwart --version` prints the fork version, the upstream tag and commit, and the source commit.
-- Fresh stores only. A 1.0-based build cannot open a store written by upstream 0.16 or by the fork's 0.16-based releases (`0.1.x`), and there is no conversion: the server stamps a new store with its schema version and edition and refuses any other. Old stores are unsupported; move an installation by provisioning a fresh store (new setup tokens, new enrolment), keeping the old store and binary for rollback. The local-server scripts default to `.run-1.0/` for this reason.
+- Base: upstream Stalwart `v1.2.3` (commit `a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e`), merged through the `v1.1.1` checkpoint. The fork's own version is independent of it: `fork-release.toml` records both, the shipping `stalwart` package carries the fork version (`0.5.0-beta.1`, a candidate not yet published; the last published release is `0.4.0-beta.1` on upstream `v1.0.3`), and the internal crates keep upstream's `1.2.3` (the fork-owned `vault` crate keeps `0.16.25`). `stalwart --version` prints the fork version, the upstream tag and commit, and the source commit.
+- Stores: one in-place upgrade is supported, from a store written by `0.4.0-beta.1` (OSS, single RocksDB node) to `0.5.0-beta.1`; its compatibility is pending the 1.2.3 upgrade's Tasks 11 and 12, and `CHANGELOG-fork.md` gives the operator's steps (backup, the vacation check and apply, the reindex order, rollback by restoring the completed snapshot with the old binary). The schema marker is unchanged (base 7), so it does not tell the two apart or stop an older binary opening a newer store. Any other source starts on a fresh store: a 1.x build cannot open a store written by upstream 0.16 or by the fork's 0.16-based releases (`0.1.x`), there is no conversion, and an installation moves by provisioning a fresh store (new setup tokens, new enrolment), keeping the old store and binary for rollback. The local-server scripts default to `.run-1.0/`, which a 1.2.3 build also opens.
 - Package names: `-p http` is ambiguous (the dependency graph also holds the crates.io `http` crate, through hyper, reqwest, axum and others); select the fork's with `-p http@1.2.3`. `cargo fmt` rejects that form, so format it with `cargo fmt --manifest-path crates/http/Cargo.toml`.
 - Toolchain: stable Rust via rustup. Xcode command line tools for RocksDB.
 - On this machine rustup is installed via Homebrew (keg-only): `export PATH="/opt/homebrew/opt/rustup/bin:$PATH"` before using cargo. The curl installer in the plan is not needed.
@@ -34,8 +34,8 @@ provenance, and the release checklist. Record fork release changes in the
 - Provisioning: an administrator with `sysAccountUpdate` calls `POST /api/vault/setup-token` with `{ "account": "<address>" }` for a user account that has no password credential and holds no data (the 409 reasons are in `CLAUDE.md`'s "Where release 3 lives"; at 1.0 they include "account already holds object metadata"); the response carries a one-time token (7 days). The user then calls `POST /api/vault/setup` with `{ "username", "token", "password" }` and receives the recovery key, shown once. No administrator ever chooses or sees the password.
 - Marker: a key account's registry password credential holds the literal `$za$` instead of a hash. It classifies the account; the real verifier and key wraps live in the vault record. Credential edits through the registry API are refused for key accounts; password, recovery key, app passwords and TOTP are managed only through `/api/vault/*`.
 - Corrupt or missing vault record: a key account whose marker has no usable record cannot log in (the refusal names `zero-access vault record missing` in the log). This only arises from data loss; recovery is operator intervention (restore the record from backup). There is no in-band reset: the server cannot recreate the keys.
-- Key cache: unlocked keys are held per node in process memory only, never shared across a cluster or written to disk. Each node applies `ZA_KEY_IDLE_SECS` (sliding idle timeout, 900), `ZA_KEY_MAX_AGE_SECS` (hard cap from login, 3600) and `ZA_KEY_MAX_ENTRIES` (LRU bound, 10000), swept every 30 seconds; a node logs the effective values at startup. The cache also holds the keys of Bearer tokens that carry a secret, keyed by the fingerprint of the token as presented, suffix included, under the same idle and age limits. `SessionKeys` are attached by the HTTP layer for one request, from HTTP Basic or from a Bearer token that carries a secret, and by the IMAP and POP3 login handlers for the life of the authenticated connection (mail spec 3.3; mail logins do not use the key cache: each derives afresh and the keys live in the connection's own state); WebSocket, EventSource, ManageSieve and SMTP sessions never hold them.
-- Browser sign-in (release 6 spec section 4): an OAuth token of a key account issued through the authorization-code flow carries the account's keys. Each token string is upstream's token, a `~` and a 32-byte secret in URL-safe base64, so a keyed access token is about 45 characters longer than upstream's. The device-code flow and the Bearer logins of IMAP, POP3, SMTP and ManageSieve stay keyless (D9). A token that carries a secret whose entry is gone, expired or does not open answers 401, as an invalid token does, and the refusal is not counted for banning (D7, D27); a client that refreshes on 401 then gets a new entry. Only a credential change ends the account's browser sessions: a password change, a recovery or a second-factor change (D19). Revoking an app password, a new recovery key, the self-check's repair and the first pin's rewrap do not; each still evicts resident keys, which the next request opens again from the token record (a request that crossed the write gets one 401, D23). A second-factor change (an enrolment, a replacement or a removal) ends the browser sessions for good: it also draws a fresh salt, so removing a second factor again does not bring back the tokens its enrolment ended. A grant's deletion ends that grant's sessions: a browser sign-out that revokes its grant evicts the token's cached entry and the account's resident keys from the HTTP key cache, on this node at once and on each other node by the broadcast, before the token record's cleanup; IMAP and POP3 connections keep theirs. A request that crosses the revocation is served but caches nothing, and a keyed sign-in's cached entry ends shortly before its token's signed expiry (up to two seconds before; with one second left nothing is cached), so a client should refresh before `expires_in` (release 6 spec 4.6). After any grant deletion of the account, each of its password clients (a CalDAV client with HTTP Basic, say) verifies its password again on its next request. After an upgrade to release 6, every key account's existing OAuth token is refused once (the credential version changes from the vault revision to the binding), and the user signs in again. The token record is principal field 153 (`PrincipalField::ZeroAccessTokens`); the maintenance task's daily purge sweeps it and removes expired entries, superseded refresh entries and the entries of grants destroyed through the registry (D8), so such an entry opens nothing after the next run. At most 32 browser sign-ins of an account hold keys at once; the 33rd ends the one used least recently (D20). How long a browser stays signed in is upstream's refresh-token lifetime, thirty days without use by default; the release adds no setting.
+- Key cache: unlocked keys are held per node in process memory only, never shared across a cluster or written to disk. Each node applies `ZA_KEY_IDLE_SECS` (sliding idle timeout, 900), `ZA_KEY_MAX_AGE_SECS` (hard cap from login, 3600) and `ZA_KEY_MAX_ENTRIES` (LRU bound, 10000), swept every 30 seconds; a node logs the effective values at startup. The cache also holds the keys of Bearer tokens that carry a secret, keyed by the fingerprint of the token as presented, suffix included, under the same idle and age limits. `SessionKeys` are attached by the HTTP layer for one request, from HTTP Basic or from a Bearer token that carries a secret, and by the IMAP and POP3 login handlers for the authenticated connection (mail spec 3.3; mail logins do not use the key cache: each derives afresh and the keys live in the connection's own state); WebSocket, EventSource, ManageSieve and SMTP sessions never hold them. From the 1.2.3 upgrade a connection lives only as long as the credential that verified it: a password session ends at a password, recovery or second-factor change, an app-password session when that app password is revoked, and an OAuth session at its signed expiry, its grant's deletion or a credential change. The session renews before its next command and is refused then (IMAP `* BYE`, SMTP 421, POP3 a silent close, ManageSieve `NO` then close); a WebSocket or EventSource stream is rechecked before each push and closed (WebSocket close 1008 "Authorization revoked"). An idle connection keeps its keys until its next command, wake or timeout (jaylaney/stalwart#111). A key login over HTTP is cached as a pair (a resident key-cache entry and an HTTP half keyed by its fill) fenced by per-account epochs; `CLAUDE.md`'s Caches paragraph has the layout.
+- Browser sign-in (release 6 spec section 4): an OAuth token of a key account issued through the authorization-code flow carries the account's keys. Each token string is upstream's token, a `~` and a 32-byte secret in URL-safe base64, so a keyed access token is about 45 characters longer than upstream's. The device-code flow and the Bearer logins of IMAP, POP3, SMTP and ManageSieve stay keyless (D9). A token that carries a secret whose entry is gone, expired or does not open answers 401, as an invalid token does, and the refusal is not counted for banning (D7, D27); a client that refreshes on 401 then gets a new entry. Only a credential change ends the account's browser sessions: a password change, a recovery or a second-factor change (D19). Revoking an app password, a new recovery key, the self-check's repair and the first pin's rewrap do not; each still evicts resident keys, which the next request opens again from the token record (a request that crossed the write gets one 401, D23). A second-factor change (an enrolment, a replacement or a removal) ends the browser sessions for good: it also draws a fresh salt, so removing a second factor again does not bring back the tokens its enrolment ended. A grant's deletion ends that grant's sessions: a browser sign-out that revokes its grant evicts the token's cached entry and the account's resident keys from the HTTP key cache, on this node at once and on each other node by the broadcast, before the token record's cleanup; from the 1.2.3 upgrade a mail connection signed in with that grant's token ends at its next renewal. A request that crosses the revocation is served but caches nothing, and a keyed sign-in's cached entry ends shortly before its token's signed expiry (up to two seconds before; with one second left nothing is cached), so a client should refresh before `expires_in` (release 6 spec 4.6). After any grant deletion of the account, each of its password clients (a CalDAV client with HTTP Basic, say) verifies its password again on its next request. After an upgrade to release 6, every key account's existing OAuth token is refused once (the credential version changes from the vault revision to the binding), and the user signs in again. The token record is principal field 153 (`PrincipalField::ZeroAccessTokens`); the maintenance task's daily purge sweeps it and removes expired entries, superseded refresh entries and the entries of grants destroyed through the registry (D8), so such an entry opens nothing after the next run. At most 32 browser sign-ins of an account hold keys at once; the 33rd ends the one used least recently (D20). How long a browser stays signed in is upstream's refresh-token lifetime, thirty days without use by default; the release adds no setting.
 - Deleting a key account's calendar (`Calendar/set` destroy or a CalDAV collection `DELETE`) is all-or-nothing on RocksDB, SQLite, PostgreSQL and MySQL: the calendar and its events go in one transaction, or nothing changes (release 6 spec 5.3); the store behaviour this relies on is pinned by a test on RocksDB and SQLite, and for PostgreSQL and MySQL it was read, not run. A calendar too large for one transaction (more than 5,000,000 bytes of deletions by the server's own count) is refused before any cancellation is sent: JMAP answers `forbidden` with "This calendar holds too many events to delete at once. Delete some of its events first.", CalDAV 403; the remedy is to delete some of its events first, then the calendar. A delete that meets a concurrent write to the account's calendars answers "try again" (JMAP `forbidden` with "Another process modified this calendar, please try again.", CalDAV 503), possibly after its cancellations went out, so attendees can hold a cancellation for an event that still exists until the delete is retried; a retry converges. It also answers "try again" when an event moved while the delete was prepared. The delete takes the calendar's members from the stored event records, so it also removes a second document stored at one name, and it removes every name an event has under the calendar. On FoundationDB and with a read replica (and the ephemeral store of web bootstrap mode) the delete is chunked and not fenced, as before: a failure in a later chunk leaves the earlier chunks' events deleted.
 - A CalDAV `COPY` onto another name in the same calendar is refused for a key account (403 `no-uid-conflict`), as for an ordinary one.
 - Invitations and token scopes: a token whose scope excludes calendars does not import pending invitations, on CalDAV or JMAP; only a password client, an app password or a token whose scope admits calendars runs the drain (spec 5.5). An account used only through a mail-only or contacts-only browser client therefore applies no invitation until such a client connects.
@@ -246,10 +246,77 @@ still ends below a boundary above its last event change, and its next call is re
 event is written, the client syncs in one page, or it takes its state from `/get` or `/query`
 (spec 6.8).
 
+## Invariant 9 exceptions at 1.2.3
+
+Invariant 9 says ordinary accounts take upstream's code paths; `CLAUDE.md` lists the exceptions.
+The 1.2.3 upgrade's Task 3 reviewed each against upstream `v1.2.3`. Its outcome note's
+"Invariant 9 dispositions" table gives the call sites and regression tests; the decisions and
+what an ordinary account sees:
+
+| Exception | Decision | Effect on an ordinary account |
+| --- | --- | --- |
+| IMAP SAVE resolves composite `$` sequences against the captured previous result | keep | A composite such as `$,5` resolves against the last result without waiting for the command's own result; upstream resolves only a bare `$` |
+| Permanent destruction runs the search inventory cleanup | keep | One full blob-link scan per destruction of an account with neither vault nor manifest |
+| Key harvest decided per recipient after the delivery outcome | keep | Refused, failed, duplicate and no-write Sieve outcomes no longer contribute keys |
+| Pre-authentication masking of raw protocol input (issue #20) | keep | Raw input before login traces `[redacted]` on IMAP, POP3, ManageSieve, SMTP and the OAuth form |
+| No Bearer value in an authentication error (ruling 171) | retire as a fork exception | None beyond upstream: upstream 1.2.2 no longer attaches an undecodable token to the error; a test stays as a guard |
+| `authorization`, `proxy-authorization` and `cookie` headers redacted in traces | keep | These headers trace `[redacted]` |
+| `RuleExpansionError` carries ids, not the stored tree | keep | The trace names the account and document ids |
+| Reads holding an RCPT and a DATA or BDAT command masked (R41) | keep | Such a pipelined read traces `[redacted]` |
+| Vacation compile reason names its position only | keep | The reason reads `compile error at line N, column M` |
+| Vault-absence assertion on every ordinary writer | keep, and extended to upstream's shared CalDAV writer | One assertion read per commit chunk |
+| `CalendarIdentity` (250) log record beside each calendar or event deletion, rename or move | keep | One extra `Logs` row per such change |
+| `~` suffix stripped from a token with the server's header | keep | An ordinary token with a `~` suffix opens as the token without it, then meets upstream's checks (401 on a forged suffix) |
+| A successful token-endpoint answer is untraced | keep | Granted token answers are not traced |
+| `code` query values masked in traced URLs and `Referer` | keep | Traced URLs read `code=[redacted]` |
+| `is_server_code` shape check | retire | A malformed device code answers upstream's `invalid_grant` instead of `expired_token`; a well-formed missing device code still answers `expired_token`, a missing authorization code `invalid_grant`, a valid pending device code `authorization_pending` |
+| A consent token with a 43-character suffix accepted for an ordinary account (FA-11) | keep, as a residual | The suffix is stripped and the consent token accepted |
+
+The upgrade adds three exceptions, each in `CLAUDE.md` with its reason and removal condition:
+the legacy vacation conversion (temporary; every account's legacy vacation script is converted at
+an `apply` start), stale-read trace redaction (a session's raw reads trace `[redacted]` between an
+invalidation of its account's credentials and its renewal), and the registry fence of masked
+addresses and working hours (an ordinary write that loses the race to setup is refused; each
+working-hours write pays a fresh vault read and an uncached Account read). Task 5's per-request
+costs for every account are listed after the exceptions in `CLAUDE.md`.
+
+### Test accounts of the 1.2.3 upgrade
+
+The upgrade's new za modules use synthetic accounts named
+`upgrade-<module>-<case>-<role>@example.com`, with the module components `passkey`, `masked`,
+`hours`, `auth`, `search`, `vacation`, `imip`, `dav`, `jmap`, `imap`, `mail` and `product`, and
+external senders at `remote.test`. Each case owns its names across the shared suite; check the
+module before adding one. Allocated so far:
+
+- `upgrade-passkey-*` and `upgrade-masked-*`: `tests/src/za/upgrade_passkey_masked.rs` and its
+  `upgrade_passkey_masked/` modules (owners, controls and the protected-state fixtures), with the
+  catch-all domain `upgrade-masked-catchall.test` and the senders `dmarc-masked-mail` and
+  `dmarc-masked-refresh` at `remote.test`; the product check `tests/product/upgrade_passkey_masked.py`.
+- `upgrade-auth-*`: `tests/src/za/upgrade_http_auth_cache.rs`,
+  `upgrade_open_session_renewal.rs` and `upgrade_stream_renewal.rs` (`-key`, `-plain` and
+  `-target` roles per case).
+- `wh-*` (working hours, Task 4, before the naming rule was applied): `tests/src/za/upgrade_working_hours.rs`
+  and its `upgrade_working_hours/` modules.
+- `mdn-*`: key-mode `jmap_tests`' `za_variants::protected_mdn` (`mdn-pending`,
+  `mdn-pending-caller`, `mdn-plain`).
+- The ordinary resources `imip-room` and `imip-equipment` and the passwordless
+  `imip-resource-pending`, in `imip::inbound`.
+- Search (Task 6) and the mail and calendar tasks kept the release 3 numbered families:
+  `keymail69` to `keymail75` and `plainmail60` are the search upgrade cases in
+  `tests/src/za/mail/{search,index}.rs`; the legacy vacation cases in
+  `tests/src/jmap/mail/legacy_vacation.rs` use the suite's own users with senders at
+  `remote.org`. The next free `keymail` and `plainmail` numbers are 78 and 66 (`CLAUDE.md` lists
+  who holds 61 to 65, 76 and 77).
+
 ## Merging upstream
 
-The current integrated upstream base is Stalwart `v1.0.3`, commit
-`8b32686532d34623e9ce8e1237cf2bed9554af38`, on fresh stores only; the fork version is recorded in `fork-release.toml`. The fork moved from `v0.16.27` through v1.0.1 by the plan
+The current integrated upstream base is Stalwart `v1.2.3`, commit
+`a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e`, merged from `v1.0.3` through the `v1.1.1`
+checkpoint by the plan
+[`2026-12-07-stalwart-1.2.3-upgrade.md`](superpowers/plans/2026-12-07-stalwart-1.2.3-upgrade.md),
+whose [outcome note](superpowers/plans/2026-12-07-stalwart-1.2.3-upgrade-outcome.md) holds the
+conflict ledger, the hook censuses and the decisions; it supports a direct upgrade of a
+`0.4.0-beta.1` store. The fork version is recorded in `fork-release.toml`. The fork moved from `v0.16.27` through v1.0.1 by the plan
 [`2026-10-27-stalwart-1-upgrade.md`](superpowers/plans/2026-10-27-stalwart-1-upgrade.md); its
 [outcome note](superpowers/plans/2026-10-27-stalwart-1-upgrade-outcome.md) records the merge, the hook
 inventory, the conflict ledger and the qualification. The 0.16-based line (`0.1.x`) is not
@@ -257,13 +324,13 @@ maintained, and its stores do not open on 1.0.
 
 Plan each future upstream integration separately. Merge a verified release tag, never the
 tip of `main`, in an isolated branch/worktree; never rebase the published branch or add an
-`upstream` remote. For example, when integrating the next 1.0 release:
+`upstream` remote. For example, when integrating the next 1.2 release:
 
 ```sh
-git fetch https://github.com/stalwartlabs/stalwart.git tag v1.0.4 --no-tags
-git rev-parse 'v1.0.4^{commit}'
+git fetch https://github.com/stalwartlabs/stalwart.git tag v1.2.4 --no-tags
+git rev-parse 'v1.2.4^{commit}'
 # Verify the commit against upstream's published release before merging.
-git merge --no-ff v1.0.4
+git merge --no-ff v1.2.4
 ```
 
 Then, in the same branch:
@@ -290,8 +357,10 @@ Then, in the same branch:
 
 Qualification uses public upstream and fork tests, with no private upstream suite dependency
 (upstream's `stalwart-tests` slots compile only under `--cfg stalwart_tests`, which no build
-here sets). Record exact candidate commands and results. A merge that changes the store's
-schema version needs a fresh store again; there is no conversion. Back up the database, blob
+here sets). Record exact candidate commands and results. A merge decides, before it ships,
+whether it supports an in-place upgrade from the released fork, as the 1.2.3 upgrade did with a
+two-binary upgrade test; a merge that changes the store's schema version needs a fresh store
+again unless it ships a conversion. Back up the database, blob
 store and configuration and verify restoration before testing existing data; replacing only
 the binary is not a rollback guarantee.
 
@@ -299,8 +368,9 @@ Merge hotspots: `CLAUDE.md` lists them per release, and the upgrade outcome note
 inventory gives each fork hook in an upstream file with its contract and guarding tests.
 The two oldest remain the most conflict-prone: `crates/common/src/auth/authentication.rs`
 (the marker diversion in `route_auth_request`) and `crates/http/src/auth/authenticate.rs`
-(the resident-key lookup, the generation fence and the impersonation marker inside
-upstream's auth cache).
+(the keyed cache pair, the generation fence and the impersonation marker inside upstream's
+auth cache). The 1.2.3 upgrade's re-read lists, by task, are in `CLAUDE.md` (paragraphs headed
+"The 1.2.3 upgrade's ..."), and its outcome note's "Hook census" names every hook that moved.
 
 Storage checks at every merge (preserve stored struct layouts and verify upstream
 migration effects explicitly; ciphertext rides in existing fields and moves with them):
@@ -312,12 +382,16 @@ migration effects explicitly; ciphertext rides in existing fields and moves with
   login, so lazy re-sealing is possible. At 1.0 dead properties no longer ride in the
   `X-ZA-EXTRA` bundle: they are object-metadata containers (`seal::container`), so a change
   to `types::metadata` needs the same check.
-- Numeric collisions: three values sit in gaps upstream has not used; confirm the merge did
-  not take any of them. `PrincipalField::ZeroAccessVault = 150` and
-  `PrincipalField::ZeroAccessPins = 151` are in `crates/types/src/field.rs`;
+- Numeric collisions: these values sit in gaps upstream has not used; confirm the merge did
+  not take any of them. `PrincipalField::ZeroAccessVault = 150`,
+  `PrincipalField::ZeroAccessPins = 151`, `PrincipalField::ZeroAccessSearch = 152` and
+  `PrincipalField::ZeroAccessTokens = 153` are in `crates/types/src/field.rs`;
   `ACCOUNT_IS_KEY_ACCOUNT = 1 << 9` is in `crates/common/src/auth/mod.rs`. `VanishedCollection::CalendarIdentity = 250`
   (`crates/types/src/collection.rs`) separately reserves a log-collection byte; preserve
-  existing 251–254 and check this reservation at the same merge gate.
+  existing 251–254 and check this reservation at the same merge gate. The UID lease's first
+  byte, `ZA_UID_LEASE_PREFIX = 27` in `Subspace::System`, is checked at compile time against
+  upstream's `SystemKind` bytes (`system_kind_byte`, an exhaustive match in
+  `crates/common/src/za/lease.rs`).
 - Visibility policy: upstream code that derives data (time ranges, alarms, the UID index,
   the privacy flags from `CLASS` under field policy 2) reads only properties the policy
   keeps visible; a merge that adds a new derived value must be checked against
