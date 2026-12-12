@@ -6716,7 +6716,7 @@ pub async fn protected_mdn(test: &TestServer) {
                 "accountId": admin_id,
                 "update": {
                     mailbox_id.as_str(): {
-                        "shareWith": { john_id.as_str(): { "mayRead": true } }
+                        "shareWith": { john_id.as_str(): { "mayReadItems": true } }
                     }
                 }
             }),
@@ -6954,5 +6954,6 @@ pub async fn protected_mdn(test: &TestServer) {
         .await;
     admin.destroy_account(pending).await;
     test.destroy_all_mailboxes(admin).await;
+    test.blob_expire_all().await;
     test.assert_is_empty().await;
 }
