@@ -161,6 +161,13 @@ STEPS = [
          "Zero-access Leak Scanner Unit Test",
          "cargo test -p tests za::leak::tests::try_archive_short_values_are_not_archives "
          "-- --exact --nocapture", net="leak-unit-test"),
+    Step(None, "zero-access", "Passkey Verifier Interop Test",
+         "cargo test -p tests utils::passkey::fixture_matches_upstream_verifier "
+         "-- --exact --nocapture",
+         capture=False,
+         note="new at the 1.2.3 upgrade (Task 2's passkey test client): no baseline "
+              "configuration or net step; its test is listed in the tests binary's unfiltered "
+              "sections"),
     Step("test.yml__zero-access__zero-access-tests", "zero-access", "Zero-access Tests",
          "cargo test -p tests za::za_tests -- --nocapture", rerun="same", net="za-tests"),
     Step("test.yml__zero-access__zero-access-tests-filesystem-blob-store", "zero-access",

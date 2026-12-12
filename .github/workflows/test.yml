@@ -349,6 +349,13 @@ jobs:
         # za_tests filter below does not select.
         run: cargo test -p tests za::leak::tests::try_archive_short_values_are_not_archives -- --exact --nocapture
 
+      - name: Passkey Verifier Interop Test
+        if: ${{ !cancelled() }}
+        # A plain test (tests/src/utils/passkey.rs) that the passkey test client's
+        # registration and assertion pass upstream's verifier. No suite filter
+        # selects it.
+        run: cargo test -p tests utils::passkey::fixture_matches_upstream_verifier -- --exact --nocapture
+
       - name: Zero-access Tests
         if: ${{ !cancelled() }}
         # One rerun, as the CalDAV steps have: on a hosted runner a request
