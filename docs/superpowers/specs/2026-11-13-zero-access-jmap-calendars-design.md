@@ -105,6 +105,12 @@ by name. Jay's decisions are stated as decided. Decisions of this spec are
 marked **D1** to **D29**, each with its reason; section 12 lists the ones
 Jay should check.
 
+The Stalwart 1.2.3 upgrade (design `2026-12-06-stalwart-1.2.3-upgrade-design.md`; outcome note
+`../plans/2026-12-07-stalwart-1.2.3-upgrade-outcome.md`) amended this spec on 2026-12-08 to 2026-12-10: invariants 58 and
+68 and 6.7's reader rule (Task 8), 4.8's D9 on mail connections and 6.1's WebSocket case
+(Task 5), and section 10 on self-registered OAuth clients (the project owner's decision A3).
+Each amendment is marked where it applies.
+
 This spec adds four terms:
 
 - **Token secret.** Thirty-two random bytes that the server appends to an
@@ -895,6 +901,12 @@ sign-in or a refresh writes over it.
   today. An IMAP or POP3 connection keeps its keys for its whole life,
   which would outlast the access token that opened it. A mail client
   still signs in with a password or an app password.
+  *Amended by the 1.2.3 upgrade (the project owner's decision A4,
+  2026-12-08):* an IMAP or POP3 connection no longer keeps its keys for
+  its whole life whatever happens to its credential: it ends at its next
+  command once the password or app password that verified it is no
+  longer valid. A bearer login on ManageSieve or SMTP stays keyless and
+  is held to its token's signed expiry, its grant and the binding.
 - **API keys and impersonation**, as before.
 
 ### 4.9 What a client must tolerate
@@ -1197,6 +1209,13 @@ are not available to this session." The reason is that the text release
 (`crates/jmap/src/changes/get.rs`), which the dispatcher does not gate.
 
 The methods of 6.11 keep `accountNotSupportedByMethod`.
+
+*Amended by the 1.2.3 upgrade (Task 5, 2026-12-09).* A master-user WebSocket opened on an
+account before its `setup-token` no longer answers the keyless `forbidden` above once the
+account is a key account: it is refused renewal under the upgrade design's version-zero rule
+and closes at its next request or push. A stream (WebSocket or EventSource) of a key account
+is rechecked before each dispatch, push flush and emission and closes (WebSocket code 1008,
+"Authorization revoked") once its credential no longer authorizes it.
 
 ### 6.2 The method table
 
@@ -2099,6 +2118,17 @@ Amendments:
   owner's or initial request when choosing the continuation format;
   reuse the calendar admission classification where available. There is
   no per-page log read to infer the origin.
+- **Self-registered OAuth clients, the 1.2.3 upgrade** (the project
+  owner's decision A3, 2026-12-08, no code). Upstream 1.2 lets a
+  self-registered (anonymous, stateless) client request the full scope
+  and use the device flow. The full scope is not a union of the named
+  scopes: it removes the scope filter, so its token carries the
+  account's whole role. On the default user role the only permissions no
+  named scope covers are `SysArchivedItem{Get,Update,Destroy,Query}`.
+  Device grants stay keyless for key accounts (D9), and anonymous
+  registration has no switch, only upstream's anonymous rate limit. So a
+  key account should hold no administrative or extra permissions, and
+  each upstream merge checks for new permissions that no scope maps.
 
 ## 11. Merge hotspots and silent dependencies
 
