@@ -19,9 +19,11 @@
 //!   an id (`hash | u64`, 40 bytes), temporary links (`hash | account | until u64`, 44 bytes)
 //!   and commits (`hash`, 32 bytes) have other lengths.
 //!
-//! `leak` holds the leak scan's decoder and report, and `tokens` field 153's reader.
+//! `leak` holds the leak scan's decoder and report, `raw` the raw pass over the store's files,
+//! and `tokens` field 153's reader.
 
 pub mod leak;
+pub mod raw;
 pub mod tokens;
 
 pub const PROPERTY_CF: &str = "p";

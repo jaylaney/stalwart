@@ -4,23 +4,27 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
-//! `upgrade-store-inspector [tokens | leak-scan --markers <file>] --db <rocksdb directory>
-//! --scratch <empty directory>`
+//! `upgrade-store-inspector [tokens | leak-scan --markers <file> | raw-scan --markers <file>]
+//! --db <rocksdb directory> --scratch <empty directory>`
 //!
 //! Opens a stopped store read-only. Without a subcommand it prints field 152 of every account
 //! (presence, length, first byte) and every Principal/document-0 blob link, in the format of
 //! `render`. `tokens` prints the grant ids of every account's token record (field 153), in the
 //! format of `render_tokens`. `leak-scan` walks every column family's keys and values, decodes
 //! the server's value encodings and counts the markers of the marker file by label, in the
-//! format of `Scan::render`. RocksDB's info log goes to the scratch directory, so the store's
-//! own files are left as they were.
+//! format of `Scan::render`. `raw-scan` reads every file under the store directory byte by
+//! byte, without opening the store, and counts the markers by label and kind of file, in the
+//! format of `RawScan::render`. RocksDB's info log goes to the scratch directory, so the
+//! store's own files are left as they were.
 
 use rocksdb::{DB, IteratorMode, Options};
 use std::{path::PathBuf, process::ExitCode};
 use upgrade_store_inspector::{
     BLOB_LINK_CF, PROPERTY_CF,
     leak::{Decoder, Scan, parse_markers},
-    manifest, principal_link, render,
+    manifest, principal_link,
+    raw::RawScan,
+    render,
     tokens::{TokenGrants, render_tokens, token_record_account, token_record_grants},
 };
 
@@ -29,6 +33,7 @@ enum Command {
     Inspect,
     Tokens,
     LeakScan,
+    RawScan,
 }
 
 struct Arguments {
@@ -43,6 +48,7 @@ fn arguments() -> Result<Arguments, String> {
     let command = match args.peek().map(String::as_str) {
         Some("tokens") => Command::Tokens,
         Some("leak-scan") => Command::LeakScan,
+        Some("raw-scan") => Command::RawScan,
         _ => Command::Inspect,
     };
     if command != Command::Inspect {
@@ -54,13 +60,15 @@ fn arguments() -> Result<Arguments, String> {
         match flag.as_str() {
             "--db" => db = Some(PathBuf::from(value)),
             "--scratch" => scratch = Some(PathBuf::from(value)),
-            "--markers" if command == Command::LeakScan => markers = Some(PathBuf::from(value)),
+            "--markers" if matches!(command, Command::LeakScan | Command::RawScan) => {
+                markers = Some(PathBuf::from(value))
+            }
             _ => return Err("unknown flag".into()),
         }
     }
     let db = db.ok_or("--db is required")?;
     let scratch = scratch.ok_or("--scratch is required")?;
-    if command == Command::LeakScan && markers.is_none() {
+    if matches!(command, Command::LeakScan | Command::RawScan) && markers.is_none() {
         return Err("--markers is required".into());
     }
     if !db.join("CURRENT").is_file() {
@@ -147,8 +155,60 @@ fn leak_scan(db: &DB, families: &[String], markers: &PathBuf) -> Result<String, 
     Ok(scan.render())
 }
 
+/// Every regular file under `directory`, by path relative to it, sorted.
+fn files(
+    directory: &std::path::Path,
+    prefix: &str,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), String> {
+    let mut entries = std::fs::read_dir(directory)
+        .map_err(|_| "a store directory is unreadable")?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "a store directory is unreadable")?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| "a store file name is not UTF-8")?;
+        let kind = entry
+            .file_type()
+            .map_err(|_| "a store file is unreadable")?;
+        let relative = format!("{prefix}{name}");
+        if kind.is_dir() {
+            files(&entry.path(), &format!("{relative}/"), out)?;
+        } else if kind.is_file() {
+            out.push((relative, entry.path()));
+        } else {
+            return Err(format!("{relative} is neither a file nor a directory"));
+        }
+    }
+    Ok(())
+}
+
+fn raw_scan(directory: &std::path::Path, markers: &PathBuf) -> Result<String, String> {
+    let text = std::fs::read_to_string(markers).map_err(|_| "the marker file is unreadable")?;
+    let markers = parse_markers(&text)?;
+    let decoder = Decoder::new()?;
+    let mut paths = Vec::new();
+    files(directory, "", &mut paths)?;
+    let mut scan = RawScan::default();
+    for (relative, path) in paths {
+        let data = std::fs::read(&path).map_err(|_| format!("{relative} is unreadable"))?;
+        let name = relative.rsplit('/').next().unwrap_or(&relative);
+        scan.add(&decoder, &markers, name, &data);
+    }
+    Ok(scan.render())
+}
+
 fn run() -> Result<String, String> {
     let arguments = arguments()?;
+    if arguments.command == Command::RawScan {
+        return raw_scan(
+            &arguments.db,
+            arguments.markers.as_ref().ok_or("--markers is required")?,
+        );
+    }
     let (db, families) = open(&arguments)?;
     match arguments.command {
         Command::Inspect => inspect(&db),
@@ -158,6 +218,7 @@ fn run() -> Result<String, String> {
             &families,
             arguments.markers.as_ref().ok_or("--markers is required")?,
         ),
+        Command::RawScan => Err("the raw scan does not open the store".into()),
     }
 }
 
