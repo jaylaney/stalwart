@@ -106,17 +106,9 @@ pub async fn test(test: &mut TestServer) {
         .create_user_account(MIXED_PLAIN, STRONG, "Plain mail", &[], user_permissions())
         .await;
     grouped_ingest_mixed_key_and_plain(test, &mixed_key, &mixed_plain).await;
-    let (rules_key, rules_plain) = managed_rules_delivery(test).await;
+    let rules_key = managed_rules_delivery(test).await;
 
-    for account in [
-        &key,
-        &plain,
-        &pending,
-        &mixed_key,
-        &mixed_plain,
-        &rules_key,
-        &rules_plain,
-    ] {
+    for account in [&key, &plain, &pending, &mixed_key, &mixed_plain, &rules_key] {
         test.destroy_all_mailboxes(account).await;
     }
     admin
@@ -913,7 +905,7 @@ async fn filed(
 /// the scan is validated by the ordinary copy of a mixed message, which it
 /// finds, and by a marker planted in a rule's name, which it finds in the
 /// stored rule state.
-async fn managed_rules_delivery(test: &mut TestServer) -> (Account, Account) {
+async fn managed_rules_delivery(test: &mut TestServer) -> Account {
     println!("managed_rules_delivery");
     let admin = test.account("admin@example.com").clone();
     let key = admin
@@ -1113,5 +1105,11 @@ async fn managed_rules_delivery(test: &mut TestServer) -> (Account, Account) {
             account.registry_destroy_all(object).await;
         }
     }
-    (key, plain)
+    // The managed Sieve script (document 0) outlives its last rule, so the
+    // ordinary account goes; the key account goes with the suite's key
+    // accounts.
+    test.destroy_all_mailboxes(&plain).await;
+    admin.destroy_account(plain).await;
+    test.wait_for_tasks().await;
+    key
 }

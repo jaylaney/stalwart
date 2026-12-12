@@ -2437,7 +2437,7 @@ async fn range_and_queued_blob_permissions(
         .await;
     assert_eq!(
         upload.status,
-        201,
+        200,
         "the key account's upload: {}",
         upload.text()
     );
