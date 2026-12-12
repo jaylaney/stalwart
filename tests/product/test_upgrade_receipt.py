@@ -1,0 +1,269 @@
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+"""Failure controls of the upgrade run's receipt, with the standard library only.
+
+Run with `python3 -B -m unittest discover -s tests/product -p test_upgrade_receipt.py -v`.
+
+A complete synthetic run passes and its receipt carries none of the record's secrets, paths or
+addresses; each missing or contradicting piece of evidence fails closed.
+"""
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+
+import upgrade_receipt
+import upgrade_store
+
+OLD = "67b04788560ad8e0b03a532d380838ff15305cc140205ee550397c3786cca2d6"
+NEW = "73e55be631c98b58059f6ae6d2ddee7873d1bc70f8bb7b3d3c0f58f08ceb05aa"
+SOURCE = "b93725d2846fdb7eba2a3750aaca26b407183fb2"
+SEED = "bb" * 32
+SECRETS = ("Secret-Password-1", "o1@upgrade-store.test", "/home/runner/work/state",
+           "grant-refresh-token", "private needle text")
+INPUTS = {"old_sha256": OLD, "candidate_sha256": NEW, "candidate_source": SOURCE,
+          "candidate_run": None, "writer_archive_sha256": None}
+
+
+def identity(fork, upstream, source, sha):
+    return {"fork": fork, "upstream": upstream, "upstream_commit": "c" * 40, "source": source,
+            "state": "clean", "sha256": sha, "path": SECRETS[2] + "/stalwart"}
+
+
+def record():
+    accounts = {"o1": {"address": SECRETS[1], "key": False, "mail": "e", "number": 4}}
+    for number, name in enumerate(("k1", "k2", "k3"), 1):
+        accounts[name] = {"address": f"{name}@upgrade-store.test", "key": True, "number": number}
+    return {
+        "evidence": "pinned-digest",
+        "writer": identity("0.4.0-beta.1", "v1.0.3", "a" * 40, OLD),
+        "candidate": identity("0.5.0-beta.1", "v1.2.3", SOURCE, NEW),
+        "seed_digest": SEED,
+        "negative": {"digest": "cc" * 32,
+                     "accounts": {name: {"password": SECRETS[0]} for name in
+                                  ("n-control", "n-edited", "n-include-managed",
+                                   "n-key-included")}},
+        "lanes": list(upgrade_receipt.LANES),
+        "accounts": accounts,
+        "base": {"accounts": ["keyalpha", "keybeta", "ordinary"]},
+        "vacation": {"accounts": {name: {"password": SECRETS[0]} for name in
+                                  ("v-on", "v-off", "v-key-on", "v-key-off", "v-rules")},
+                     "rollback": {name: "dd" * 32 for name in
+                                  ("calendar", "keyed", "logins", "mail", "scripts")}},
+        "o1": {"needle": "eaaaaab", "needle_uid": 1, "decoy": "iaaaaac",
+               "needle_text": SECRETS[4]},
+        "keys": {name: {"needle": "eaaaaab"} for name in ("k1", "k2", "k3")},
+        "production": {"grants": {"normal": {"refresh": SECRETS[3]}}},
+        "observations": {
+            "matrix": [{"case": "MDN", "evidence": "shipping binary",
+                        "control": "served for " + SECRETS[1]}],
+            "production leak scan": scan(), "matrix leak scan": scan(),
+            "vacation replies": [
+                {"phase": phase, "responder": "v-on", "sender": "answered", "enabled": True,
+                 "deliveries": 2, "replies": 1, "address": SECRETS[1]}
+                for phase in ("writer", "converted", "recompile")],
+            "vacation interrupted apply": [{"probe": 1, "outcome": "complete", "remaining": 0,
+                                            "delay_us": 1}],
+        },
+    }
+
+
+def scan():
+    return {"families": {"b": {"values": 10, "unscanned": 0}},
+            "hits": {"control-mail c": {"keys": 0, "values": 1}}, "logs": 3,
+            "raw": {"hits": {"control-mail sst": 1},
+                    "kinds": {"sst": {"files": 4, "unscanned": 0}}}}
+
+
+def log_lines():
+    lines = ["writer: fork 0.4.0-beta.1 ...", "step: seed the store with the writer"]
+    lines += [f"{key} under the writer: served after 0 unavailable answers, needle eaaaaab"
+              for key in ("k1", "k2", "k3")]
+    for lane in upgrade_receipt.LANES:
+        if lane in upgrade_receipt.DRAIN_LANES:
+            lines.append(f"{lane}: Email index queue drained in 1 rounds (P = 2)")
+            lines.append(f"{lane}: final calculateTotal query answered total 0")
+        if lane in upgrade_receipt.CONTROL_LANES:
+            lines.append(f"{lane}: positive control after the reindex: JMAP eaaaaab and IMAP "
+                         "UID 1; the decoy never matched")
+        for key in upgrade_receipt.EPOCH_LANES.get(lane, ()):
+            lines.append(f"{lane}: {key}: served after 0 unavailable answers; the writer's "
+                         "state answers cannotCalculateChanges")
+        for key in upgrade_receipt.BOUNDARIES.get(lane, ()):
+            lines.append(f"{lane}: {key}: no second boundary across the restart")
+        if lane == "matrix":
+            lines.append("matrix: the control matrix passed, 1 rows")
+        if lane == "rollback":
+            lines.append(f"rollback: restored the untouched seed (tree sha256 {SEED}) with its "
+                         "configuration")
+            lines.append("rollback: the old binary on the restored seed: every old login "
+                         "read back as recorded; the candidate-only changes are absent")
+        if lane == "remedy":
+            lines.append("remedy: offline: K1 holds a version 1 manifest again")
+        lines.append(f"seed unchanged after lane {lane}")
+    lines.append("PASSED: seed and lanes " + ", ".join(upgrade_receipt.LANES)
+                 + " (pinned-digest evidence)")
+    return lines
+
+
+def notes():
+    items = [{"kind": "note", "step": f"lane {lane}", "seconds": 1.5}
+             for lane in upgrade_receipt.LANES]
+    items += [{"kind": "note", "step": f"{lane}: queue drain", "page_size": 2, "rounds": 1,
+               "transcript": [{"ids": [], "round": 1}]}
+              for lane in upgrade_receipt.DRAIN_LANES]
+    return items
+
+
+class ReceiptTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="upgrade-receipt-test-"))
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def write(self, data=None, lines=None, items=None):
+        logs = self.root / "logs"
+        logs.mkdir(exist_ok=True)
+        (logs / "record.json").write_text(json.dumps(record() if data is None else data))
+        (logs / "upgrade-store.log").write_text("".join(
+            f"2026-12-12T00:00:00Z {line}\n" for line in (log_lines() if lines is None
+                                                          else lines)))
+        (logs / "evidence.jsonl").write_text("".join(
+            json.dumps(item) + "\n" for item in (notes() if items is None else items)))
+        return logs
+
+    def receipt(self, **kwargs):
+        return upgrade_receipt.build(self.write(**kwargs), INPUTS)
+
+    def assertFails(self, receipt, text):
+        self.assertTrue(any(text in problem for problem in receipt["problems"]),
+                        receipt["problems"])
+
+    def test_the_lane_list_is_the_harness_list(self):
+        self.assertEqual(list(upgrade_receipt.LANES), list(upgrade_store.LANES))
+
+    def test_a_complete_run_passes_and_carries_no_secret(self):
+        receipt = self.receipt()
+        self.assertEqual(receipt["problems"], [])
+        text = json.dumps(receipt)
+        for secret in SECRETS + ("password", "address", "path", "refresh"):
+            self.assertNotIn(secret, text)
+        self.assertEqual(receipt["queue"][0]["total"], 0)
+        self.assertEqual(receipt["rollback"]["restored_digest"], SEED)
+
+    def test_the_command_writes_the_receipt_and_exits_by_its_problems(self):
+        logs = self.write()
+        output = self.root / "receipt.json"
+        arguments = ["--log-dir", str(logs), "--output", str(output), "--old-sha256", OLD,
+                     "--candidate-sha256", NEW, "--candidate-source", SOURCE]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(upgrade_receipt.main(arguments), 0)
+        self.assertEqual(json.loads(output.read_text())["verdict"], "PASSED")
+        output.unlink()
+        arguments[arguments.index(NEW)] = "ee" * 32
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(upgrade_receipt.main(arguments), 1)
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            upgrade_receipt.main(arguments[:-1] + ["not a commit"])
+
+    def test_missing_files_fail(self):
+        for name in ("record.json", "upgrade-store.log", "evidence.jsonl"):
+            with self.subTest(name=name):
+                logs = self.write()
+                os.unlink(logs / name)
+                receipt = upgrade_receipt.build(logs, INPUTS)
+                self.assertFails(receipt, "missing " + name)
+
+    def test_a_failed_or_unfinished_run_fails(self):
+        lines = log_lines()
+        self.assertFails(self.receipt(lines=lines[:-1] + ["FAILED: lane remedy"]),
+                         "verdict is FAILED")
+        self.assertFails(self.receipt(lines=lines[:-1]), "verdict is missing")
+
+    def test_another_binary_fails(self):
+        for role, key, value in (("writer", "sha256", NEW), ("candidate", "sha256", OLD),
+                                 ("candidate", "source", "f" * 40),
+                                 ("candidate", "state", "dirty")):
+            with self.subTest(role=role, key=key):
+                data = record()
+                data[role][key] = value
+                self.assertFails(self.receipt(data=data), f"the {role}")
+        data = record()
+        data["evidence"] = "development"
+        self.assertFails(self.receipt(data=data), "evidence class")
+
+    def test_a_missing_lane_or_lane_check_fails(self):
+        data = record()
+        data["lanes"] = data["lanes"][:-1]
+        self.assertFails(self.receipt(data=data), "every lane")
+        lines = [line for line in log_lines() if line != "seed unchanged after lane matrix"]
+        self.assertFails(self.receipt(lines=lines), "unchanged after every lane")
+
+    def test_queue_and_epoch_evidence_is_required(self):
+        cases = (("production: final calculateTotal", "lane production: the index queue"),
+                 ("rollback: Email index queue drained", "lane rollback: the index queue"),
+                 ("gate: positive control", "lane gate: O1's positive control"),
+                 ("cutover: k2: served after", "lane cutover: k2's change boundary"),
+                 ("production: base-keybeta: no second", "lane production: base-keybeta has"),
+                 ("k3 under the writer", "k3: the writer's served id"))
+        for prefix, problem in cases:
+            with self.subTest(prefix=prefix):
+                lines = [line for line in log_lines() if not line.startswith(prefix)]
+                self.assertFails(self.receipt(lines=lines), problem)
+        lines = [line.replace("answered total 0", "answered total 3") for line in log_lines()]
+        self.assertFails(self.receipt(lines=lines), "the index queue drain")
+        items = notes()
+        items[-1]["transcript"] = [{"ids": ["x"], "round": 1}]
+        self.assertFails(self.receipt(items=items), "lane remedy: the index queue")
+        lines = [line.replace("JMAP eaaaaab", "JMAP iaaaaac") for line in log_lines()]
+        self.assertFails(self.receipt(lines=lines), "O1's positive control")
+
+    def test_rollback_and_remedy_evidence_is_required(self):
+        lines = [line.replace(SEED, "ff" * 32) for line in log_lines()]
+        self.assertFails(self.receipt(lines=lines), "did not restore the sealed seed")
+        for prefix, problem in (("rollback: the old binary", "old-binary readback"),
+                                ("remedy: offline", "version 1 manifest")):
+            with self.subTest(prefix=prefix):
+                lines = [line for line in log_lines() if not line.startswith(prefix)]
+                self.assertFails(self.receipt(lines=lines), problem)
+        data = record()
+        data["vacation"]["rollback"] = {}
+        self.assertFails(self.receipt(data=data), "recorded views")
+
+    def test_matrix_leak_and_vacation_evidence_is_required(self):
+        lines = [line for line in log_lines() if "control matrix passed" not in line]
+        self.assertFails(self.receipt(lines=lines), "control matrix")
+        for change in ({"unscanned": 1}, {"hits": {}}, {"raw": {"kinds": {}, "hits": {}}}):
+            with self.subTest(change=change):
+                data = record()
+                if "unscanned" in change:
+                    data["observations"]["matrix leak scan"]["families"]["b"]["unscanned"] = 1
+                else:
+                    data["observations"]["matrix leak scan"].update(change)
+                self.assertFails(self.receipt(data=data), "lane matrix: the leak scan")
+        data = record()
+        del data["observations"]["production leak scan"]
+        self.assertFails(self.receipt(data=data), "lane production: the leak scan")
+        data = record()
+        data["observations"]["vacation replies"] = []
+        self.assertFails(self.receipt(data=data), "vacation reply counts")
+        data = record()
+        data["observations"]["vacation interrupted apply"] = []
+        self.assertFails(self.receipt(data=data), "interrupted apply")
+
+    def test_a_value_outside_the_alphabet_is_refused_and_not_copied(self):
+        data = record()
+        data["observations"]["matrix"][0]["case"] = "MDN\nAuthorization: Basic abc=="
+        receipt = upgrade_receipt.scrub(self.receipt(data=data))
+        self.assertFails(receipt, "outside the receipt's alphabet")
+        self.assertNotIn("Authorization", json.dumps(receipt))
+
+
+if __name__ == "__main__":
+    unittest.main()
