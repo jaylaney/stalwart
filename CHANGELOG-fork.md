@@ -147,7 +147,8 @@ text, subject, addresses or dates. A sender already answered before the conversi
 answered once more (at most once) because the responder is rewritten; repeats after that, and
 mail from new senders after their first reply, are suppressed as before. Make the `apply` start the first 1.2.3
 start that serves mail (Cutover, step 4): a responder that answers mail on 1.2.3 before it is converted is
-recompiled on first use, which can allow each sender it already answered one more reply before
+recompiled on first use only if its stored program no longer loads (a change of the Sieve program
+format), and that recompile would allow each sender it already answered one more reply before
 the conversion's own. Bootstrap and recovery mode ignore the variable. Accounts with zero-access keys
 convert the same way, as vacation responses are stored unencrypted.
 
