@@ -6,7 +6,7 @@ provenance, and the release checklist. Record fork release changes in the
 
 - Base: upstream Stalwart `v1.0.3` (commit `8b32686532d34623e9ce8e1237cf2bed9554af38`). The fork's own version is independent of it: `fork-release.toml` records both, the shipping `stalwart` package carries the fork version, and the internal crates keep upstream's `1.0.3` (the fork-owned `vault` crate keeps `0.16.25`). `stalwart --version` prints the fork version, the upstream tag and commit, and the source commit.
 - Fresh stores only. A 1.0-based build cannot open a store written by upstream 0.16 or by the fork's 0.16-based releases (`0.1.x`), and there is no conversion: the server stamps a new store with its schema version and edition and refuses any other. Old stores are unsupported; move an installation by provisioning a fresh store (new setup tokens, new enrolment), keeping the old store and binary for rollback. The local-server scripts default to `.run-1.0/` for this reason.
-- Package names: `-p http` is ambiguous (the dependency graph also holds the crates.io `http` crate, through hyper, reqwest, axum and others); select the fork's with `-p http@1.0.3`. `cargo fmt` rejects that form, so format it with `cargo fmt --manifest-path crates/http/Cargo.toml`.
+- Package names: `-p http` is ambiguous (the dependency graph also holds the crates.io `http` crate, through hyper, reqwest, axum and others); select the fork's with `-p http@1.2.3`. `cargo fmt` rejects that form, so format it with `cargo fmt --manifest-path crates/http/Cargo.toml`.
 - Toolchain: stable Rust via rustup. Xcode command line tools for RocksDB.
 - On this machine rustup is installed via Homebrew (keg-only): `export PATH="/opt/homebrew/opt/rustup/bin:$PATH"` before using cargo. The curl installer in the plan is not needed.
 - Build (tests): `STORE=RocksDb RUST_MIN_STACK=16777216 cargo build -p tests`
@@ -20,7 +20,7 @@ provenance, and the release checklist. Record fork release changes in the
 - Full verification: `cargo test -p vault -p groupware -p common`, then `za::za_tests`, then `webdav::webdav_tests` in both modes.
 - Manual client checklist: `docs/zero-access/manual-checklist.md`.
 - Known limits (spec 2): the running server holds plaintext while serving a request and receives the password on every CalDAV request; the authentication cache and the key cache are process-local and bounded (15 minutes idle, 60 minutes hard cap). From release 6 (its spec section 2): a browser session's live token, together with the stored token record, opens the account's keys for as long as its grant lives; the master key sits wrapped in the in-memory store for the life of an authorization code; and the server no longer receives the password on every request of a browser session, only at sign-in.
-- rustfmt: `cargo fmt -p <crate> -- --check` works for most crates; for http use `cargo fmt --manifest-path crates/http/Cargo.toml -- --check` (cargo rejects `-p http@1.0.3` for fmt).
+- rustfmt: `cargo fmt -p <crate> -- --check` works for most crates; for http use `cargo fmt --manifest-path crates/http/Cargo.toml -- --check` (cargo rejects `-p http@1.2.3` for fmt).
 - Never open upstream issues or PRs from this fork (see AGENTS.md).
 - Zero-access account API tests: `STORE=RocksDb RUST_MIN_STACK=16777216 cargo test -p tests za::za_tests`
 - CalDAV suite against key accounts: `STORE=RocksDb RUST_MIN_STACK=16777216 ZA_KEY_ACCOUNTS=1 cargo test -p tests webdav_tests`. In that mode the `acl`, `cal_alarm`, `cal_scheduling` and `copy_move` modules run the four key-mode variants in `tests/src/webdav/za_variants.rs` (`acl`, `alarm`, `scheduling`, `copy_move`) instead of skipping.
@@ -326,7 +326,7 @@ migration effects explicitly; ciphertext rides in existing fields and moves with
   enums.rs`) carry no fork edits; take upstream's version outright.
 
 Regression net after a merge, in this order: `cargo test -p vault`, `-p groupware`,
-`-p common`, `-p http@1.0.3 --lib --bins --features test_mode,enterprise`; `za_tests` and
+`-p common`, `-p http@1.2.3 --lib --bins --features test_mode,enterprise`; `za_tests` and
 `za::cache_swap::cache_swap_tests`; `webdav_tests`, `imap_tests` and `jmap_tests` in
 baseline and `ZA_KEY_ACCOUNTS=1` mode; the product build warning-free; then the CI dispatch
 above. The key-account mode of the upstream suites is the real guard: it runs upstream's
@@ -357,7 +357,7 @@ reach `za_variants::calendars`, which runs upstream's calendar bodies and the ca
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
 cargo fmt --all --check
 cargo test -p vault -p groupware -p common
-cargo test -p http@1.0.3 --lib --bins --features test_mode,enterprise
+cargo test -p http@1.2.3 --lib --bins --features test_mode,enterprise
 STORE=RocksDb RUST_MIN_STACK=16777216 cargo test -p tests za::za_tests -- --nocapture
 STORE=RocksDb RUST_MIN_STACK=16777216 cargo test -p tests webdav::webdav_tests
 STORE=RocksDb RUST_MIN_STACK=16777216 ZA_KEY_ACCOUNTS=1 cargo test -p tests webdav::webdav_tests
