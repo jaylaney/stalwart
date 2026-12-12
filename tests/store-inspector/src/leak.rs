@@ -20,8 +20,12 @@
 //!   (`Decoder::plausible_frame`), and a frame at the depth limit whose decoded form holds a
 //!   plausible frame makes it unscanned too.
 //! - LZ4 bodies with a little-endian `u32` size prefix: the blob codec's (trailer `0xa1`, column
-//!   family `t`) and an archive whose marker has the LZ4 bit and whose integrity hash holds, or
-//!   which has no hash and whose size prefix an LZ4 body of its length can decode to.
+//!   family `t`) and an archive whose marker has the LZ4 bit and whose integrity hash holds.
+//!   Neither the released writer (upstream 1.0.3) nor the candidate (1.2.3) writes an LZ4
+//!   archive (`Archiver::serialize` and `serialize_raw` compress with zstd only; the only LZ4
+//!   compressors are the blob codec and the registry's pickle), so a value whose last byte
+//!   reads as an unhashed LZ4 marker is a plain value: a search manifest's keyed tag ends in
+//!   such a byte one time in 32.
 //! - Plain values, archives without compression and the blob codec's plain trailers are
 //!   searched as they are stored.
 //!
@@ -328,29 +332,11 @@ fn archive_lz4(value: &[u8]) -> Option<Result<Vec<u8>, ()>> {
             return None;
         }
         Some(lz4(body).ok_or(()))
-    } else if plausible_lz4(contents) {
-        // Without a hash an LZ4 marker cannot be told from a plain value's last byte; a size
-        // prefix an LZ4 body of this length can decode to makes it an archive.
-        Some(lz4(contents).ok_or(()))
     } else {
+        // Without a hash an LZ4 marker cannot be told from a plain value's last byte, and no
+        // writer of these stores emits an LZ4 archive: a plain value, searched as stored.
         None
     }
-}
-
-/// Whether `body`'s little-endian `u32` size prefix is one an LZ4 block of the body's length
-/// can decode to: at most `MAX_DECODED`, at most 255 times the body (a match's length bytes
-/// add at most 255 each), and at least what LZ4's bound (`LZ4_COMPRESSBOUND`: n + n/255 + 16)
-/// allows for that length.
-fn plausible_lz4(body: &[u8]) -> bool {
-    let Some(prefix) = body.get(..4) else {
-        return false;
-    };
-    let size = u32::from_le_bytes(prefix.try_into().unwrap()) as u64;
-    let length = (body.len() - 4) as u64;
-    length > 0
-        && (1..=MAX_DECODED).contains(&size)
-        && size <= length * 255
-        && length <= size + size / 255 + 16
 }
 
 /// A marker the scan counts: its label (the only form the report prints) and its bytes.
@@ -683,31 +669,34 @@ mod tests {
     }
 
     #[test]
-    fn an_undecodable_unhashed_lz4_archive_is_unscanned() {
+    fn an_unhashed_lz4_marker_is_a_plain_value() {
         let decoder = Decoder::new().unwrap();
-        // A size prefix an LZ4 body of this length can decode to, then a body that does not
-        // decode, under an unhashed LZ4 archive marker.
+        // A version 2 search manifest (field 152, family `p`): version 2, kind index, revision
+        // 1 little-endian, then its fields and a keyed BLAKE3 tag, whose last byte is in the
+        // archive-marker range one time in 32. Its first four bytes read as a size an LZ4 body
+        // of its length could decode to. Neither writer emits an LZ4 archive, so it is a plain
+        // value, searched as stored (the record run's fifth attempt at the review's fix wave
+        // failed its matrix gate on one such value).
+        let mut value = vec![2, 1, 1, 0, 0, 0, 0, 0, 0, 0];
+        value.extend_from_slice(&[0x5a; 380]);
+        value.push(ARCHIVE_MAGIC | ARCHIVE_LZ4 | 0x03);
+        assert_eq!(decoder.decode("p", &value).unscanned, None);
+        // Any unhashed LZ4 marker: a plain value, decoded or not.
         let mut value = 40u32.to_le_bytes().to_vec();
         value.extend_from_slice(&[0xff; 12]);
         value.push(ARCHIVE_MAGIC | ARCHIVE_LZ4);
-        assert_eq!(
-            decoder.decode("p", &value).unscanned.map(Unscanned::as_str),
-            Some("archive-lz4")
-        );
-        // An unhashed one that decodes is read.
-        let mut value = lz4_flex::block::compress_prepend_size(&text());
-        value.push(ARCHIVE_MAGIC | ARCHIVE_LZ4);
-        let decoded = decoder.decode("p", &value);
-        assert_eq!(decoded.unscanned, None);
-        assert!(sees(&decoded));
-        // A size prefix no LZ4 body of this length can decode to: a plain value.
+        assert_eq!(decoder.decode("p", &value).unscanned, None);
         let mut value = text();
         value.push(ARCHIVE_MAGIC | ARCHIVE_LZ4);
         assert_eq!(decoder.decode("p", &value).unscanned, None);
-        let mut value = 1_000_000u32.to_le_bytes().to_vec();
-        value.extend_from_slice(&[0xff; 12]);
-        value.push(ARCHIVE_MAGIC | ARCHIVE_LZ4);
-        assert_eq!(decoder.decode("p", &value).unscanned, None);
+        // A hashed LZ4 archive whose hash holds is still decoded, or unscanned when its body
+        // does not decode (`undecodable_encodings_are_unscanned`).
+        let mut body = lz4_flex::block::compress_prepend_size(&text());
+        body.extend_from_slice(&(xxhash_rust::xxh3::xxh3_64(&body) as u32).to_be_bytes());
+        body.push(ARCHIVE_MAGIC | ARCHIVE_HASHED | ARCHIVE_LZ4);
+        let decoded = decoder.decode("p", &body);
+        assert_eq!(decoded.unscanned, None);
+        assert!(sees(&decoded));
     }
 
     /// The four-byte magic, then a frame header descriptor and whatever follows it.
