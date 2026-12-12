@@ -25,7 +25,8 @@ SEED = "bb" * 32
 SECRETS = ("Secret-Password-1", "o1@upgrade-store.test", "/home/runner/work/state",
            "grant-refresh-token", "private needle text")
 INPUTS = {"old_sha256": OLD, "candidate_sha256": NEW, "candidate_source": SOURCE,
-          "candidate_run": None, "writer_archive_sha256": None}
+          "candidate_run": "build:4455/1", "writer_archive_sha256": None,
+          "harness_outcome": "success"}
 
 
 def identity(fork, upstream, source, sha):
@@ -172,10 +173,13 @@ class ReceiptTests(unittest.TestCase):
         logs = self.write()
         output = self.root / "receipt.json"
         arguments = ["--log-dir", str(logs), "--output", str(output), "--old-sha256", OLD,
+                     "--candidate-run", "release:987", "--harness-outcome", "success",
                      "--candidate-sha256", NEW, "--candidate-source", SOURCE]
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(upgrade_receipt.main(arguments), 0)
-        self.assertEqual(json.loads(output.read_text())["verdict"], "PASSED")
+        written = json.loads(output.read_text())
+        self.assertEqual(written["verdict"], "PASSED")
+        self.assertEqual(written["inputs"]["candidate_run"], "release:987")
         output.unlink()
         arguments[arguments.index(NEW)] = "ee" * 32
         with contextlib.redirect_stdout(io.StringIO()), \
@@ -307,11 +311,103 @@ class ReceiptTests(unittest.TestCase):
 
     def test_a_value_outside_the_alphabet_is_refused_and_not_copied(self):
         data = record()
-        data["observations"]["matrix"][0]["case"] = "MDN\nAuthorization: Basic abc=="
+        data["observations"]["matrix"][0]["case"] = "MDN <x>"
         receipt = upgrade_receipt.scrub(self.receipt(data=data))
         self.assertFails(receipt, "outside the receipt's alphabet")
-        self.assertNotIn("Authorization", json.dumps(receipt))
+        self.assertNotIn("<x>", json.dumps(receipt))
 
+    def test_credential_shaped_text_is_refused_without_a_newline(self):
+        # Review B3: these strings are all inside the alphabet and hold no newline.
+        for text in ("Authorization: Basic abc=", "bearer abc", "MDN basic",
+                     "q" * 30, "Zm9vYmFyYmF6cXV4cXV1eHF1dXg=", "x" * 23 + "/" + "y" * 10):
+            with self.subTest(text=text):
+                data = record()
+                data["observations"]["matrix"][0]["case"] = text
+                receipt = upgrade_receipt.scrub(self.receipt(data=data))
+                self.assertFails(receipt, "credential-shaped")
+                self.assertNotIn(text, json.dumps(receipt))
+        data = record()
+        data["writer"]["sha256"] = "Zm9vYmFyYmF6cXV4cXV1eHF1dXg="
+        self.assertFails(self.receipt(data=data), "binaries.writer.sha256: not a digest")
+
+    def test_a_trailing_newline_is_refused(self):
+        # Review B8: whole-string matches, so `$` before a final newline does not pass.
+        data = record()
+        data["observations"]["matrix"][0]["case"] = "MDN\n"
+        self.assertFails(self.receipt(data=data), "outside the receipt's alphabet")
+        data = record()
+        data["seed_digest"] = SEED + "\n"
+        self.assertFails(self.receipt(data=data), "the seed digest is missing")
+        logs = self.write()
+        for flag, value in (("--old-sha256", OLD + "\n"), ("--candidate-source", SOURCE + "\n"),
+                            ("--candidate-run", "build:1/1\n"),
+                            ("--harness-outcome", "success\n")):
+            with self.subTest(flag=flag), contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                upgrade_receipt.main(["--log-dir", str(logs), "--output",
+                                      str(self.root / "unused.json"), "--old-sha256", OLD,
+                                      "--candidate-sha256", NEW, "--candidate-source", SOURCE,
+                                      flag, value])
+
+    def test_copied_fields_are_typed_scalars(self):
+        # Review B3: a nested object or a value of another type where a scalar is expected.
+        for path, value in ((("evidence",), {"a": 1}),
+                            (("o1", "needle_uid"), "1"),
+                            (("observations", "vacation replies", 0, "replies"), [1]),
+                            (("observations", "vacation replies", 0, "enabled"), "yes"),
+                            (("observations", "matrix", 0, "evidence"), {"text": "x"}),
+                            (("observations", "untouched-v1 concurrent delivery", "answers"),
+                             True),
+                            (("observations", "production leak scan", "logs"), {"n": 3}),
+                            (("observations", "production leak scan", "terms", "keys"), 4.5),
+                            (("observations", "vacation interrupted apply", 0, "outcome"),
+                             ["complete"])):
+            with self.subTest(path=path):
+                data = record()
+                target = data
+                for key in path[:-1]:
+                    target = target[key]
+                target[path[-1]] = value
+                receipt = self.receipt(data=data)
+                self.assertFails(receipt, "not a ")
+                self.assertNotIsInstance(json.loads(json.dumps(receipt)), str)
+                for problem in receipt["problems"]:
+                    self.assertNotIn("{", problem)
+
+    def test_a_missing_drain_note_fails(self):
+        # Review B4: the drain's line without its note is not evidence of an empty last page.
+        for items in ([item for item in notes() if item["step"] != "gate: queue drain"],
+                      [dict(item, transcript=[]) if item["step"] == "gate: queue drain"
+                       else item for item in notes()],
+                      [dict(item, transcript="none") if item["step"] == "gate: queue drain"
+                       else item for item in notes()]):
+            with self.subTest(items=len(items)):
+                self.assertFails(self.receipt(items=items),
+                                 "lane gate: the index queue drain or its zero total is missing")
+
+    def test_the_harness_outcome_and_producing_run_are_required(self):
+        # Reviews B12 and B5.
+        logs = self.write()
+        for outcome in ("failure", "cancelled", "1", None):
+            with self.subTest(outcome=outcome):
+                receipt = upgrade_receipt.build(logs, dict(INPUTS, harness_outcome=outcome))
+                self.assertFails(receipt, "the harness step")
+        for outcome in ("success", "0"):
+            receipt = upgrade_receipt.build(logs, dict(INPUTS, harness_outcome=outcome))
+            self.assertEqual(receipt["problems"], [])
+        receipt = upgrade_receipt.build(logs, dict(INPUTS, candidate_run=None))
+        self.assertFails(receipt, "the producing run is missing")
+        for run in ("build:4455/1", "release:987", "local"):
+            with self.subTest(run=run):
+                self.assertEqual(upgrade_receipt.build(logs, dict(INPUTS, candidate_run=run))
+                                 ["problems"], [])
+        for run in ("4455/1", "build:4455", "release:9/1", "build:x/1"):
+            with self.subTest(run=run), contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                upgrade_receipt.main(["--log-dir", str(logs), "--output",
+                                      str(self.root / "unused.json"), "--old-sha256", OLD,
+                                      "--candidate-sha256", NEW, "--candidate-source", SOURCE,
+                                      "--candidate-run", run])
 
 if __name__ == "__main__":
     unittest.main()
