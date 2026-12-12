@@ -41,8 +41,9 @@ env:
   # Re-derived for 1.2.3 (the 1.2.3 upgrade outcome note, Task 10): the list
   # is every workspace-member feature that a tests/Cargo.toml dev-dependency
   # or default feature turns on, less http's (calcard/rkyv is always on
-  # through common), plus dns-update/test_provider. No crate has coordinator, dav-proto, directory,
-  # http_proto, imap, managesieve or pop3 test_mode. http's features cannot
+  # through common), plus dns-update/test_provider. No crate has
+  # coordinator, dav-proto, directory, http_proto, imap, managesieve or pop3
+  # test_mode. http's features cannot
   # be listed here (the crates.io http crate in the graph has no such
   # features), so http's unit tests run in their own step. After
   # a change to tests/Cargo.toml, compare the step's `-- --list` with

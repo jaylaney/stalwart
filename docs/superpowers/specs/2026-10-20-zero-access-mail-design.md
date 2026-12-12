@@ -27,8 +27,8 @@ Amended 2026-12-08 by the Stalwart 1.2.3 upgrade (design
 invariant 9 exceptions"; outcome note `../plans/2026-12-07-stalwart-1.2.3-upgrade-outcome.md`, Tasks 3
 and 5). A credential change now ends a key account's open sessions on
 every protocol that renews one, and a stale session's reads are traced
-redacted: sections 2, 3.3, 4, 7 and 10 carry the amendment where it
-applies. The project owner decided the session end on 2026-12-08 (IMAP,
+redacted: sections 1.1, 2, 3.3, 4, 7, 10 and 12 carry the amendment
+where it applies. The project owner decided the session end on 2026-12-08 (IMAP,
 then IMAP, POP3, ManageSieve, SMTP AUTH, WebSocket and EventSource).
 
 The terms key account, master key (MK), data key (DEK), wrap type, session
@@ -67,6 +67,9 @@ rest.
 - IMAP and POP3 sessions that hold the session keys for the life of the
   authenticated connection; JMAP mail methods served with the keys the
   HTTP layer already attaches.
+  *Amended 2026-12-08 (the 1.2.3 upgrade):* the session, and its keys,
+  also end when the credential that verified its login is no longer
+  valid (sections 3.3 and 4).
 - Password and app-password logins on the mail protocols. Bearer, OAuth and
   API-key logins to a key account's mail are refused (section 4).
 - A clear refusal of every server-side search, sort or snippet that would
@@ -1423,6 +1426,9 @@ to 23 hold, with two amendments:
   `SessionKeys` for the life of the authenticated connection (section
   3.3). WebSocket, EventSource, ManageSieve and SMTP sessions still never
   do.
+  *Amended 2026-12-08 (the 1.2.3 upgrade):* the connection, and its
+  keys, end when the credential that verified its login is no longer
+  valid (sections 3.3 and 10).
 - Release 2 invariant 11 ("the `pk` wrap is opened only inside a drain")
   is amended: a mail session that holds the owner's keys opens `pk`
   envelopes of the owner's messages on read.
@@ -1447,6 +1453,8 @@ Added:
     A session opened while the account was still plain is the
     transitional exception of section 2: it holds no keys, every content
     read it makes is refused, and it ends when the client reconnects.
+    *Amended 2026-12-08 (the 1.2.3 upgrade):* such a session ends at its
+    next renewal (sections 2 and 3.3).
 27. No threading index, no full-text term on the internal search store,
     no spam sample and no push payload with content is ever written or
     sent for a key account; its search document holds arrival time and
@@ -1470,6 +1478,10 @@ Added:
     the account was plain is traced until it reconnects (section 2), and
     section 10 lists what stays outside the rule, a trusted script's
     `query` call among it.
+    *Amended 2026-12-08 (the 1.2.3 upgrade, plan 13 R48):* a session
+    opened while the account was plain is no longer traced in the clear
+    until it reconnects: its reads are traced redacted from the
+    invalidation until renewal ends it (sections 2 and 10).
 31. No consumer reads a key account's sealed source (an upload, a message
     blob or a section of one) raw from storage: it reads through the
     unsealing reader with the owner's keys, or it is refused.

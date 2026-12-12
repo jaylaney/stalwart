@@ -69,7 +69,7 @@ For each client:
    `Search for this account is not available right now; try again shortly.`
    Confirm a server search on flags, size or date still works.
 9. IDLE push: leave the client open on the inbox and send the account a message from outside; confirm it appears without a manual refresh.
-10. Change the password through the account page; a connected client keeps running until its session closes (mail spec 4), so reconnect it with the new password and confirm mail reads again. Revoke an app password and confirm the client using it is refused at its next connection.
+10. Change the password through the account page; a client connected with the password is ended at its next command (IMAP `* BYE`, SMTP `421`, ManageSieve `NO` then the connection closes, POP3 closes; mail spec 3.3 and 4), so reconnect it with the new password and confirm mail reads again. Revoke an app password and confirm the client connected with it is ended the same way at its next command, is refused at its next connection, and that a client connected with the password or another app password keeps running.
 11. Turn the vacation response on (through the client's vacation or ManageSieve setting, or JMAP `VacationResponse`), send the account a message from outside and confirm the sender receives the auto-reply and the message still reads in the client; turn it off and confirm no reply follows.
 
 Server-side, after the run: `STORE=RocksDb RUST_MIN_STACK=16777216 cargo test -p tests za::za_tests` passes against the same build, as do `imap::imap_tests` and `jmap::jmap_tests` with `ZA_KEY_ACCOUNTS=1`, and the `Mail leak scan` line of that `za_tests` run (an automated check on the test server, not on the server exercised by hand) shows only stubs for the key accounts' messages.
