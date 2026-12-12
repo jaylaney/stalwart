@@ -337,6 +337,12 @@ class IdentityTests(unittest.TestCase):
         with self.assertRaises(GateError):
             upgrade_store.check_digest("ab" * 32, "cd" * 32, "x")
 
+    def test_the_same_executable_as_writer_and_candidate_fails(self):
+        upgrade_store.check_pair({"sha256": "ab" * 32}, {"sha256": "cd" * 32})
+        for candidate in ("ab" * 32, "AB" * 32):
+            with self.subTest(candidate=candidate), self.assertRaises(GateError):
+                upgrade_store.check_pair({"sha256": "ab" * 32}, {"sha256": candidate})
+
 
 class Roots(unittest.TestCase):
     def setUp(self):
@@ -728,8 +734,9 @@ class ProcessTests(Roots):
         path.chmod(0o700)
         return path
 
-    def server(self, mode, label="lane"):
-        record = {"ports": {"http": free_port(), "imap": free_port(), "smtp": free_port()}}
+    def server(self, mode, label="lane", record=None):
+        record = record or {"ports": {"http": free_port(), "imap": free_port(),
+                                      "smtp": free_port()}}
         redactor = upgrade_store.runner.Redactor()
         return upgrade_store.LaneServer(self.stand_in(mode), self.state, record,
                                         ("admin", "secret"), redactor, self.logs, label)
@@ -750,6 +757,44 @@ class ProcessTests(Roots):
         self.assertNotIn("STALWART_UPDATE_ROLE_PERMISSIONS", envs[1])
         self.assertEqual(len(server.starts), 2)
         self.assertNotEqual(server.starts[0]["log"], server.starts[1]["log"])
+        self.assert_gone()
+
+    def test_copies_that_reuse_ports_are_serialized(self):
+        # Two lanes' servers on the seed's ports: the second may start only once the first
+        # has stopped, and a refused start launches nothing.
+        first = self.server("serve", "first")
+        shared = {"ports": {"http": first.http_port, "imap": first.imap_port,
+                            "smtp": first.smtp_port}}
+        second = self.server("serve", "second", shared)
+        first.start()
+        with self.assertRaises(GateError) as caught:
+            second.start()
+        self.assertIn("first", str(caught.exception))
+        self.assertEqual(second.starts, [])
+        self.assertEqual(len(self.pids()), 1)
+        first.stop_clean()
+        second.start()
+        second.stop_clean()
+        self.assert_gone()
+
+    def test_ports_are_released_however_a_start_ends(self):
+        shared = {"ports": {"http": free_port(), "imap": free_port(), "smtp": free_port()}}
+        with self.assertRaises(GateError):
+            self.server("exit", "exits", shared).start()
+        self.server("preflight", "checks", shared).preflight(
+            {"STALWART_CONVERT_LEGACY_VACATION": "check"})
+        stubborn = self.server("ignore-term", "stubborn", shared)
+        stubborn.start()
+        with self.assertRaises(GateError):
+            stubborn.stop_clean(timeout=2)
+        killed = self.server("serve", "killed", shared)
+        killed.interrupt({}, 0.5)
+        closed = self.server("serve", "closed", shared)
+        closed.start()
+        closed.close()
+        last = self.server("serve", "last", shared)
+        last.start()
+        last.stop_clean()
         self.assert_gone()
 
     def test_a_failed_stop_fails_and_the_process_is_killed(self):

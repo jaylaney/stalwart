@@ -143,6 +143,12 @@ def binary_identity(path, expected, role, expected_sha=None, expected_source=Non
     return identity
 
 
+def check_pair(writer, candidate):
+    """The writer and the candidate are two different executables."""
+    expect(writer["sha256"].lower() != candidate["sha256"].lower(),
+           "the writer and the candidate are the same executable")
+
+
 def decode_id(text):
     """types::id::Id's text form to its integer."""
     expect(isinstance(text, str) and 0 < len(text) <= 13
@@ -384,8 +390,13 @@ class LaneServer(fresh_store.FreshServer):
     """A server on an existing store copy: the seed's ports, administrator and secrets.
 
     It never provisions; each start has its own log file outside the state root, and only
-    the flags of that start reach the process.
+    the flags of that start reach the process. Copies reuse the seed's ports, so their
+    starts are serialized: a launch is refused while another server of the run holds any of
+    its ports, and a server releases them when its process has ended (`close_log`).
     """
+
+    # Port -> the running server of this process that holds it.
+    HELD = {}
 
     def __init__(self, binary, state_root, record, admin, redactor, log_dir, label,
                  role="candidate"):
@@ -417,8 +428,15 @@ class LaneServer(fresh_store.FreshServer):
     def launch(self, flags):
         check_flags(flags)
         expect(self.child is None, f"{self.label}: a server is already running")
+        ports = (self.http_port, self.imap_port, self.smtp_port)
+        holders = sorted({LaneServer.HELD[port].label for port in ports
+                          if port in LaneServer.HELD})
+        expect(not holders, f"{self.label}: its ports are held by the running server "
+               f"{', '.join(holders)}; copies that reuse ports start one at a time")
         number, path, log = self.open_log()
         env = launch_env(os.environ, self.admin, self.public_origin, flags)
+        for port in ports:
+            LaneServer.HELD[port] = self
         self.log = log
         self.child = subprocess.Popen([self.binary, "--config", str(self.config)], env=env,
                                       cwd=self.directory, stdout=log,
@@ -512,6 +530,10 @@ class LaneServer(fresh_store.FreshServer):
                             "stopped")
 
     def close_log(self):
+        # Every way a start ends passes here once its process is gone (or was never there).
+        for port in (self.http_port, self.imap_port, self.smtp_port):
+            if LaneServer.HELD.get(port) is self and self.child is None:
+                del LaneServer.HELD[port]
         if self.log is not None:
             self.log.close()
             self.log = None
@@ -1360,8 +1382,7 @@ class Run:
         writer = binary_identity(args.old_binary, WRITER, "writer", args.old_sha256)
         candidate = binary_identity(args.candidate_binary, CANDIDATE, "candidate",
                                     args.candidate_sha256, args.candidate_source)
-        expect(writer["sha256"] != candidate["sha256"], "the writer and the candidate are the "
-               "same executable")
+        check_pair(writer, candidate)
         passkey = Path(args.passkey_client)
         expect(passkey.is_file() and os.access(passkey, os.X_OK),
                "the passkey client does not exist or is not executable")
