@@ -1313,55 +1313,61 @@ class WorkflowTests(unittest.TestCase):
 
     # The 1.2.3 upgrade's Task 11 part D: the two-binary upgrade gate and the candidate identity
     # every product consumer checks. Each edit below would let CI report the upgrade gate (or a
-    # consumer) green without running it on the verified binaries.
+    # consumer) green without running it on the verified binaries. Each case's needle names the
+    # job and the key or step it mutated (review B9).
     UPGRADE_JOB = "upgrade-store"
     CONSUMERS = ("caldav-client", "fresh-store", "upgrade-store")
+    HARNESS_STEPS = {"caldav-client": "Third-party CalDAV suites and strict scheduling flows "
+                                      "(plain and key)",
+                     "fresh-store": "Fresh store create, restart and readback"}
+
+    def step_block(self, job, name):
+        start, end = self.job_span(job)
+        block = self.text[start:end]
+        at = block.index(f"      - name: {name}\n")
+        after = block.find("\n      - name: ", at + 1)
+        return block[at:after + 1 if after != -1 else len(block)]
 
     def test_the_upgrade_job_cannot_be_dropped_skipped_or_detached(self):
         start, end = self.job_span(self.UPGRADE_JOB)
         with self.subTest(edit="drop the job"):
             problems = ci_steps.check_workflow(self.text[:start] + self.text[end:], self.shard)
-            self.assertReports(problems, "job upgrade-store", "missing")
-        for old, new in (
+            self.assertReports(problems, "job upgrade-store: missing")
+        for old, new, needle in (
                 ("    needs: product-build\n", "    needs: product-build\n"
-                 "    if: github.event_name == 'schedule'\n"),
+                 "    if: github.event_name == 'schedule'\n", "job upgrade-store.if: unexpected"),
                 ("    needs: product-build\n", "    needs: product-build\n"
-                 "    continue-on-error: true\n"),
-                ("    needs: product-build\n", "    needs: style\n"),
-                ("    timeout-minutes: 90\n", "    timeout-minutes: 5\n")):
+                 "    continue-on-error: true\n", "job upgrade-store.continue-on-error"),
+                ("    needs: product-build\n", "    needs: style\n", "job upgrade-store.needs"),
+                ("    timeout-minutes: 120\n", "    timeout-minutes: 90\n",
+                 "job upgrade-store.timeout-minutes")):
             with self.subTest(new=new):
-                self.assertReports(self.edited_job(self.UPGRADE_JOB, old, new),
-                                   "job upgrade-store")
+                self.assertReports(self.edited_job(self.UPGRADE_JOB, old, new), needle)
 
     def test_an_upgrade_step_cannot_be_dropped_skipped_or_reordered(self):
-        for name in ("Download product binary", "Verify product binary",
-                     "Download published writer", "Verify published writer",
-                     "Build inspector and passkey helper", "Check harness failure boundaries",
-                     "Seed with the writer and run every lane", "Write upgrade receipt",
-                     "Upload upgrade receipt"):
+        for name, label in (("Download product binary", None), ("Verify product binary", None),
+                            ("Download published writer", None),
+                            ("Verify published writer", None),
+                            ("Build inspector and passkey helper", None),
+                            ("Check harness failure boundaries", None),
+                            ("Seed with the writer and run every lane", "harness"),
+                            ("Write upgrade receipt", None), ("Upload upgrade receipt", None)):
+            label = label or name
             with self.subTest(name=name):
-                start, end = self.job_span(self.UPGRADE_JOB)
-                block = self.text[start:end]
-                at = block.index(f"      - name: {name}\n")
-                after = block.find("\n      - name: ", at + 1)
-                step = block[at:after + 1 if after != -1 else len(block)]
-                problems = self.edited_job(self.UPGRADE_JOB, step, "")
-                self.assertReports(problems, "job upgrade-store")
+                problems = self.edited_job(self.UPGRADE_JOB,
+                                           self.step_block(self.UPGRADE_JOB, name), "")
+                self.assertReports(problems, "job upgrade-store: unexpected step order or set")
             with self.subTest(name=name, edit="continue-on-error"):
                 problems = self.edited_job(
                     self.UPGRADE_JOB, f"      - name: {name}\n",
                     f"      - name: {name}\n        continue-on-error: true\n")
-                self.assertReports(problems, "job upgrade-store")
+                self.assertReports(problems, f"job upgrade-store, step {label}.continue-on-error")
         harness = "      - name: Seed with the writer and run every lane\n"
         with self.subTest(edit="skip the harness"):
             self.assertReports(self.edited_job(self.UPGRADE_JOB, harness,
                                                harness + "        if: false\n"),
-                               "job upgrade-store")
-        verify = ("      - name: Verify product binary\n        env:\n"
-                  "          PRODUCT_SOURCE: ${{ needs.product-build.outputs.source-commit }}\n"
-                  "          PRODUCT_SHA256: ${{ needs.product-build.outputs.binary-sha256 }}\n"
-                  "        run: python3 -I scripts/release/ci_candidate.py consumer --binary "
-                  "\"$RUNNER_TEMP/product/stalwart\"\n\n")
+                               "job upgrade-store, step harness.if: unexpected")
+        verify = self.step_block(self.UPGRADE_JOB, "Verify product binary")
         start, end = self.job_span(self.UPGRADE_JOB)
         block = self.text[start:end].replace(verify, "")
         block = block.replace("      - name: Write upgrade receipt\n",
@@ -1369,73 +1375,170 @@ class WorkflowTests(unittest.TestCase):
         with self.subTest(edit="verify after the harness"):
             problems = ci_steps.check_workflow(self.text[:start] + block + self.text[end:],
                                                self.shard)
-            self.assertReports(problems, "job upgrade-store")
+            self.assertReports(problems, "job upgrade-store: unexpected step order or set")
 
     def test_every_consumer_verifies_the_producers_binary_before_use(self):
         for job in self.CONSUMERS:
-            for old, new in (
+            step = f"job {job}, step Verify product binary"
+            for old, new, needle in (
                     ("PRODUCT_SHA256: ${{ needs.product-build.outputs.binary-sha256 }}",
-                     "PRODUCT_SHA256: " + "0" * 64),
+                     "PRODUCT_SHA256: " + "0" * 64, step + ".env.PRODUCT_SHA256"),
                     ("PRODUCT_SOURCE: ${{ needs.product-build.outputs.source-commit }}",
-                     "PRODUCT_SOURCE: ${{ github.sha }}"),
+                     "PRODUCT_SOURCE: ${{ github.sha }}", step + ".env.PRODUCT_SOURCE"),
                     ("ci_candidate.py consumer --binary \"$RUNNER_TEMP/product/stalwart\"",
-                     "ci_candidate.py consumer --binary \"$RUNNER_TEMP/product/other\""),
+                     "ci_candidate.py consumer --binary \"$RUNNER_TEMP/product/other\"",
+                     step + ".run"),
                     ("      - name: Verify product binary\n",
-                     "      - name: Verify product binary\n        if: false\n"),
-                    ("          name: stalwart-product\n", "          name: stalwart-other\n"),
-                    ("    needs: product-build\n", "    needs: style\n")):
+                     "      - name: Verify product binary\n        if: false\n",
+                     step + ".if: unexpected"),
+                    ("          name: stalwart-product\n", "          name: stalwart-other\n",
+                     f"job {job}, step Download product binary.with.name"),
+                    ("    needs: product-build\n", "    needs: style\n",
+                     f"job {job}" + (".needs" if job == self.UPGRADE_JOB else ": needs"))):
                 with self.subTest(job=job, new=new):
-                    self.assertReports(self.edited_job(job, old, new), f"job {job}")
+                    self.assertReports(self.edited_job(job, old, new), needle)
+
+    def test_the_older_consumers_run_only_the_verified_binary(self):
+        # Review B1: the harness step exists and runs the verified path, nothing names the
+        # path before the verification, and no later step but the harness names it.
+        for job, harness in self.HARNESS_STEPS.items():
+            where = f"job {job}, step {harness!r}"
+            with self.subTest(job=job, edit="another binary"):
+                problems = self.edited_job(job, '--binary "$RUNNER_TEMP/product/stalwart" \\',
+                                           "--binary target/release/stalwart \\")
+                self.assertReports(problems, where, "does not run the verified binary")
+            with self.subTest(job=job, edit="harness dropped"):
+                problems = self.edited_job(job, self.step_block(job, harness), "")
+                self.assertReports(problems, where, "missing")
+            with self.subTest(job=job, edit="harness skipped"):
+                problems = self.edited_job(job, f"      - name: {harness}\n",
+                                           f"      - name: {harness}\n        if: false\n")
+                self.assertReports(problems, where, "has if")
+            with self.subTest(job=job, edit="overwritten after verification"):
+                problems = self.edited_job(
+                    job, f"      - name: {harness}\n",
+                    "      - name: Replace product binary\n"
+                    "        run: cp other \"$RUNNER_TEMP/product/stalwart\"\n\n"
+                    f"      - name: {harness}\n")
+                self.assertReports(problems, f"job {job}, step 'Replace product binary'",
+                                   "names the product path after its verification")
+            for spelling in ('test -x "$RUNNER_TEMP"/product/stalwart',
+                             "${{ runner.temp }}/product/stalwart --version",
+                             "${RUNNER_TEMP}/product/stalwart --version",
+                             "cd \"$RUNNER_TEMP\" && ./product/stalwart --version"):
+                with self.subTest(job=job, spelling=spelling):
+                    problems = self.edited_job(
+                        job, "      - name: Download product binary\n",
+                        f"      - name: Early use\n        run: {spelling}\n\n"
+                        "      - name: Download product binary\n")
+                    self.assertReports(problems, f"job {job}, step 'Early use'",
+                                       "before it is verified")
+
+    def test_a_refused_dispatch_fails_before_any_other_job(self):
+        # Review B2: the input check is the style job's first step after checkout, its outputs
+        # are the product build's mode, and every other job depends on the style job.
+        check = self.step_block("style", "Check candidate inputs")
+        for old, new, needle in (
+                (check, "", "job style: step 'Check candidate inputs'"),
+                ("        run: python3 -I scripts/release/ci_candidate.py inputs\n",
+                 "        run: echo mode=build >> \"$GITHUB_OUTPUT\"\n",
+                 "job style, step candidate.run"),
+                ("          INPUT_RELEASE_SHA256: ${{ inputs.release-sha256 }}\n", "",
+                 "job style, step candidate.env.INPUT_RELEASE_SHA256"),
+                ("      mode: ${{ steps.candidate.outputs.mode }}\n",
+                 "      mode: build\n", "job style.outputs.mode"),
+                ("        id: candidate\n", "        id: candidate\n        if: false\n",
+                 "job style, step candidate.if")):
+            with self.subTest(new=new):
+                self.assertReports(self.edited_job("style", old, new), needle)
+        with self.subTest(edit="check after the style check"):
+            moved = self.text.replace(check, "", 1).replace(
+                "      - name: Check Gates\n", check + "      - name: Check Gates\n", 1)
+            self.assertReports(ci_steps.check_workflow(moved, self.shard),
+                               "job style: step 'Check candidate inputs'")
+        for job, old in (("unit-tests", "    needs: style\n"),
+                         ("zero-access", "    needs: style\n"),
+                         ("gates-toolchain", "    needs: style\n")):
+            with self.subTest(job=job):
+                problems = self.edited_job(job, old, "")
+                self.assertReports(problems, f"job {job}: does not depend on style")
 
     def test_the_producer_exposes_and_checks_the_candidates_identity(self):
-        for old, new in (
-                ("      binary-sha256: ${{ steps.identity.outputs.binary-sha256 }}\n", ""),
+        for old, new, needle in (
+                ("      binary-sha256: ${{ steps.identity.outputs.binary-sha256 }}\n", "",
+                 "job product-build.outputs.binary-sha256"),
                 ("      source-commit: ${{ steps.identity.outputs.source-commit }}\n",
-                 "      source-commit: ${{ github.sha }}\n"),
+                 "      source-commit: ${{ github.sha }}\n",
+                 "job product-build.outputs.source-commit"),
+                ("      producing-run: ${{ steps.identity.outputs.producing-run }}\n",
+                 "      producing-run: ${{ github.run_id }}\n",
+                 "job product-build.outputs.producing-run"),
                 ("            --expected-sha256 \"$RELEASE_SHA256\"",
-                 "            --expected-sha256 \"\""),
-                ("        run: python3 -I scripts/release/ci_candidate.py inputs\n",
-                 "        run: echo mode=build >> \"$GITHUB_OUTPUT\"\n"),
+                 "            --expected-sha256 \"\"", "job product-build, step identity.run"),
+                ("          RELEASE_RUN_ID: ${{ needs.style.outputs.run-id }}\n", "",
+                 "job product-build, step identity.env.RELEASE_RUN_ID"),
+                ("      - name: Build product (RocksDB, no enterprise or test mode)\n"
+                 "        if: needs.style.outputs.mode == 'build'\n",
+                 "      - name: Build product (RocksDB, no enterprise or test mode)\n"
+                 "        if: always()\n",
+                 "job product-build, step Build product (RocksDB, no enterprise or test "
+                 "mode).if"),
                 ("      - name: Verify release artifact\n",
-                 "      - name: Verify release artifact\n        continue-on-error: true\n"),
+                 "      - name: Verify release artifact\n        continue-on-error: true\n",
+                 "job product-build, step Verify release artifact.continue-on-error"),
                 ("      - name: Verify shipping identity\n",
-                 "      - name: Verify shipping identity\n        if: false\n"),
+                 "      - name: Verify shipping identity\n        if: false\n",
+                 "job product-build, step Verify shipping identity.if"),
                 ("      - name: Record product identity\n",
-                 "      - name: Record product identity\n        continue-on-error: true\n"),
+                 "      - name: Record product identity\n        continue-on-error: true\n",
+                 "job product-build, step identity.continue-on-error"),
                 ("      contents: read\n      actions: read\n      attestations: read\n",
                  "      contents: read\n      actions: read\n      attestations: read\n"
-                 "      id-token: write\n"),
+                 "      id-token: write\n", "job product-build.permissions.id-token"),
                 ("tar -C \"$RUNNER_TEMP/candidate\" -cf",
-                 "tar -C target/release -cf")):
+                 "tar -C target/release -cf", "job product-build, step Package product "
+                 "binary.run")):
             with self.subTest(new=new):
-                self.assertReports(self.edited_job("product-build", old, new),
-                                   "job product-build")
+                self.assertReports(self.edited_job("product-build", old, new), needle)
 
     def test_the_candidate_and_the_writer_cannot_be_substituted(self):
-        for old, new in (
+        harness = "job upgrade-store, step harness"
+        receipt = "job upgrade-store, step Write upgrade receipt"
+        for old, new, needle in (
                 ('--candidate-binary "$RUNNER_TEMP/product/stalwart"',
-                 '--candidate-binary "$RUNNER_TEMP/writer/stalwart"'),
+                 '--candidate-binary "$RUNNER_TEMP/writer/stalwart"', harness + ".run"),
                 ('--candidate-sha256 "$CANDIDATE_SHA256" --candidate-source "$CANDIDATE_SOURCE" '
                  '\\\n            --timeout',
-                 '--timeout'),
+                 '--timeout', harness + ".run"),
                 ("          CANDIDATE_SHA256: ${{ needs.product-build.outputs.binary-sha256 }}\n"
                  "        run: |\n          python -B tests/product/upgrade_store.py",
                  "          CANDIDATE_SHA256: " + "0" * 64 + "\n"
-                 "        run: |\n          python -B tests/product/upgrade_store.py"),
+                 "        run: |\n          python -B tests/product/upgrade_store.py",
+                 harness + ".env.CANDIDATE_SHA256"),
                 ('--old-binary "$RUNNER_TEMP/writer/stalwart"',
-                 '--old-binary "$RUNNER_TEMP/product/stalwart"'),
+                 '--old-binary "$RUNNER_TEMP/product/stalwart"', harness + ".run"),
                 ("--old-sha256 f32b7c5c0c799ba77f78eba3583119743410f31ba502b1688b83ac913d3a3d10 "
                  "\\\n            --candidate-sha256",
-                 "--candidate-sha256"),
+                 "--candidate-sha256", harness + ".run"),
                 ("gh release download fork-v0.4.0-beta.1 --repo jaylaney/stalwart",
-                 "gh release download fork-v0.3.0-beta.1 --repo jaylaney/stalwart"),
+                 "gh release download fork-v0.3.0-beta.1 --repo jaylaney/stalwart",
+                 "job upgrade-store, step Download published writer.run"),
+                ("            --pattern stalwart.provenance.json",
+                 "            --pattern stalwart.provenance.json --pattern '*'",
+                 "job upgrade-store, step Download published writer.run"),
                 ('--output "$RUNNER_TEMP/writer/stalwart"',
-                 '--output "$RUNNER_TEMP/writer/unused"'),
+                 '--output "$RUNNER_TEMP/writer/unused"',
+                 "job upgrade-store, step Verify published writer.run"),
                 ("            --log-dir \"$RUNNER_TEMP/upgrade-store-logs\" \\\n",
-                 "            --log-dir \"$RUNNER_TEMP/elsewhere\" \\\n")):
+                 "            --log-dir \"$RUNNER_TEMP/elsewhere\" \\\n", receipt + ".run"),
+                ("          CANDIDATE_RUN: ${{ needs.product-build.outputs.producing-run }}\n",
+                 "          CANDIDATE_RUN: ${{ github.run_id }}\n",
+                 receipt + ".env.CANDIDATE_RUN"),
+                ("          HARNESS_OUTCOME: ${{ steps.harness.outcome }}\n",
+                 "          HARNESS_OUTCOME: success\n", receipt + ".env.HARNESS_OUTCOME"),
+                (' --harness-outcome "$HARNESS_OUTCOME"', "", receipt + ".run")):
             with self.subTest(new=new):
-                self.assertReports(self.edited_job(self.UPGRADE_JOB, old, new),
-                                   "job upgrade-store")
+                self.assertReports(self.edited_job(self.UPGRADE_JOB, old, new), needle)
 
     def test_unsupported_yaml_is_reported_not_skipped(self):
         problems = self.edited("  test:\n    name: Test\n", "  test: &test\n    name: Test\n")

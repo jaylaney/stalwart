@@ -5,17 +5,20 @@
 
 Standard library only (Python 3.11+). Subcommands, in the order `test.yml` uses them:
 
-- `inputs`: the manual dispatch's candidate inputs (none on push, pull request or schedule).
-  An expected candidate SHA alone keeps the build; with the release workflow run id, artifact id
+- `inputs`: the manual dispatch's candidate inputs (none on push, pull request or schedule),
+  checked by the `style` job's first step, which every other job of `test.yml` needs. An
+  expected candidate SHA alone keeps the build; with the release workflow run id, artifact id
   and expected raw SHA-256 it selects a `product-build.yml` artifact. A partial group, a
-  malformed value or a SHA other than the run's own commit is refused before anything runs.
+  malformed value, a value with surrounding whitespace or a SHA other than the run's own commit
+  is refused before any other job starts.
 - `release-run`: read-only API checks that the artifact belongs to a successful run of the
   fork's `product-build.yml` whose head is the expected commit.
 - `release-files`: the downloaded artifact's two inner checksums, its raw digest against the
   input, its provenance and the attestation of the binary and of the provenance against that
   workflow and commit; installs the verified executable.
 - `identity`: the producer's outputs `source-commit` and `binary-sha256`, from the verifier's
-  provenance and a fresh hash of the binary.
+  provenance and a fresh hash of the binary, and `producing-run`: `build:<run>/<attempt>` of
+  this workflow run, or `release:<run>` of the selected `product-build.yml` run.
 - `consumer`: a consumer job's check of the extracted executable against those outputs, the
   checkout and the workflow's commit, hashed before it is ever run.
 - `writer`: the published `0.4.0-beta.1` writer: archive, `SHA256SUMS`, inner checksums, raw
@@ -110,8 +113,11 @@ def regular_file(path, name):
 
 
 def check_inputs(env, event, workflow_sha, head):
-    """The candidate mode, or a refusal; every value is checked before any runner starts."""
-    values = {name: env.get(f"INPUT_{name}", "").strip() for name in INPUTS}
+    """The candidate mode, or a refusal; every value is checked before any other job starts."""
+    values = {name: env.get(f"INPUT_{name}", "") for name in INPUTS}
+    for name, value in values.items():
+        expect(value == value.strip(), f"the candidate input {name.lower()} has leading or "
+               "trailing whitespace")
     group = [values[name] for name in INPUTS[1:]]
     if event != "workflow_dispatch":
         expect(not any(values.values()), f"candidate inputs are only accepted on manual "
@@ -239,7 +245,19 @@ def check_release_files(directory, commit, digest, output, verify=run):
 # identity
 
 
-def check_identity(binary, provenance, head, expected=None):
+def check_identity(binary, provenance, head, expected=None, env=None):
+    env = os.environ if env is None else env
+    release = env.get("RELEASE_RUN_ID", "")
+    expect(bool(release) == bool(expected), "a release artifact needs both its run id and its "
+           "expected SHA-256")
+    if release:
+        expect(NUMBER.match(release), "the release run id is malformed")
+        producing = f"release:{release}"
+    else:
+        run_id, attempt = env.get("GITHUB_RUN_ID", ""), env.get("GITHUB_RUN_ATTEMPT", "")
+        expect(NUMBER.match(run_id) and NUMBER.match(attempt),
+               "this workflow run's id or attempt is missing or malformed")
+        producing = f"build:{run_id}/{attempt}"
     regular_file(binary, "the product binary")
     record = json.loads(Path(provenance).read_text())
     digest = sha256_file(binary)
@@ -248,7 +266,7 @@ def check_identity(binary, provenance, head, expected=None):
            "the binary changed after the verifier hashed it")
     if expected:
         expect(digest == expected, "the product binary is not the selected artifact")
-    return {"source-commit": head, "binary-sha256": digest}
+    return {"source-commit": head, "binary-sha256": digest, "producing-run": producing}
 
 
 # consumer

@@ -8,8 +8,10 @@ on:
     # A manual run may name the candidate it expects: the commit it checks
     # out, and optionally a product-build.yml release artifact of that commit
     # (its run id, artifact id and raw SHA-256, all three together). The
-    # product-build job refuses a partial group, another commit or a malformed
-    # value before any runner starts (scripts/release/ci_candidate.py).
+    # style job's first step refuses a partial group, another commit, a
+    # malformed value or one with surrounding whitespace; every other job
+    # needs the style job, so a refused dispatch fails before any other job
+    # starts (scripts/release/ci_candidate.py).
     inputs:
       candidate-sha:
         description: Expected candidate commit, the full SHA this run checks out
@@ -94,9 +96,25 @@ jobs:
   style:
     name: Check Style
     runs-on: ubuntu-latest
+    # The candidate mode of a manual dispatch, checked here first so that a
+    # refused dispatch fails before any other job starts; product-build reads
+    # it from these outputs.
+    outputs:
+      mode: ${{ steps.candidate.outputs.mode }}
+      run-id: ${{ steps.candidate.outputs.run-id }}
+      artifact-id: ${{ steps.candidate.outputs.artifact-id }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      - name: Check candidate inputs
+        id: candidate
+        env:
+          INPUT_CANDIDATE_SHA: ${{ inputs.candidate-sha }}
+          INPUT_RELEASE_RUN_ID: ${{ inputs.release-run-id }}
+          INPUT_RELEASE_ARTIFACT_ID: ${{ inputs.release-artifact-id }}
+          INPUT_RELEASE_SHA256: ${{ inputs.release-sha256 }}
+        run: python3 -I scripts/release/ci_candidate.py inputs
 
       - name: Check Style
         run: cargo fmt --all --check
@@ -507,9 +525,12 @@ jobs:
     # The verified candidate's identity, which every consumer job checks
     # against its checkout, the workflow's commit and the extracted
     # executable's hash before running it.
+    # producing-run records the run that produced the binary: this run and
+    # attempt for a build, the product-build.yml run for a release artifact.
     outputs:
       source-commit: ${{ steps.identity.outputs.source-commit }}
       binary-sha256: ${{ steps.identity.outputs.binary-sha256 }}
+      producing-run: ${{ steps.identity.outputs.producing-run }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -518,24 +539,15 @@ jobs:
           # source's history, and that no later upstream release is.
           fetch-depth: 0
 
-      - name: Check candidate inputs
-        id: candidate
-        env:
-          INPUT_CANDIDATE_SHA: ${{ inputs.candidate-sha }}
-          INPUT_RELEASE_RUN_ID: ${{ inputs.release-run-id }}
-          INPUT_RELEASE_ARTIFACT_ID: ${{ inputs.release-artifact-id }}
-          INPUT_RELEASE_SHA256: ${{ inputs.release-sha256 }}
-        run: python3 -I scripts/release/ci_candidate.py inputs
-
       - name: Rust Cache
-        if: steps.candidate.outputs.mode == 'build'
+        if: needs.style.outputs.mode == 'build'
         uses: Swatinem/rust-cache@v2
 
       - name: Verify release tooling
         run: python3 -B -m unittest discover -s scripts/release -p 'test_*.py' -v
 
       - name: Build product (RocksDB, no enterprise or test mode)
-        if: steps.candidate.outputs.mode == 'build'
+        if: needs.style.outputs.mode == 'build'
         run: |
           cargo build --release --locked -p stalwart --no-default-features --features rocks
           mkdir -p "$RUNNER_TEMP/candidate"
@@ -546,28 +558,28 @@ jobs:
       # inner checksums, its raw digest against the input, its provenance and
       # the attestations of the binary and of the provenance.
       - name: Check release artifact membership
-        if: steps.candidate.outputs.mode == 'release'
+        if: needs.style.outputs.mode == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ steps.candidate.outputs.run-id }}
-          ARTIFACT_ID: ${{ steps.candidate.outputs.artifact-id }}
+          RUN_ID: ${{ needs.style.outputs.run-id }}
+          ARTIFACT_ID: ${{ needs.style.outputs.artifact-id }}
           EXPECTED_SHA: ${{ inputs.candidate-sha }}
         run: |
           python3 -I scripts/release/ci_candidate.py release-run \
             --run-id "$RUN_ID" --artifact-id "$ARTIFACT_ID" --commit "$EXPECTED_SHA"
 
       - name: Download release artifact
-        if: steps.candidate.outputs.mode == 'release'
+        if: needs.style.outputs.mode == 'release'
         uses: actions/download-artifact@v8
         with:
-          artifact-ids: ${{ steps.candidate.outputs.artifact-id }}
-          run-id: ${{ steps.candidate.outputs.run-id }}
+          artifact-ids: ${{ needs.style.outputs.artifact-id }}
+          run-id: ${{ needs.style.outputs.run-id }}
           github-token: ${{ github.token }}
           merge-multiple: true
           path: ${{ runner.temp }}/release-artifact
 
       - name: Verify release artifact
-        if: steps.candidate.outputs.mode == 'release'
+        if: needs.style.outputs.mode == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
           EXPECTED_SHA: ${{ inputs.candidate-sha }}
@@ -592,6 +604,7 @@ jobs:
         id: identity
         env:
           RELEASE_SHA256: ${{ inputs.release-sha256 }}
+          RELEASE_RUN_ID: ${{ needs.style.outputs.run-id }}
         run: |
           python3 -I scripts/release/ci_candidate.py identity \
             --binary "$RUNNER_TEMP/candidate/stalwart" \
@@ -739,9 +752,13 @@ jobs:
     # claims are in the upgrade's outcome note). Both binaries are verified
     # before either runs: the candidate against product-build's outputs, the
     # writer against its published archive, checksums, raw digest, provenance
-    # and attestations. Only a whitelisted receipt is kept.
+    # and attestations. Only a whitelisted receipt is kept. The limit leaves
+    # the harness's own 70-minute bound (--timeout 4200) and its teardown,
+    # the receipt and its upload about 45 minutes for the steps before the
+    # harness; a cold build of the two helpers with the downloads and the
+    # writer's checks takes about 20, so the harness's bound fires first.
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     permissions:
       contents: read
       attestations: read
@@ -772,7 +789,11 @@ jobs:
       - name: Download published writer
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release download fork-v0.4.0-beta.1 --repo jaylaney/stalwart --dir "$RUNNER_TEMP/writer-download"
+        run: |
+          gh release download fork-v0.4.0-beta.1 --repo jaylaney/stalwart \
+            --dir "$RUNNER_TEMP/writer-download" --pattern SHA256SUMS \
+            --pattern stalwart-0.4.0-beta.1-x86_64-unknown-linux-gnu.tar.gz \
+            --pattern stalwart.provenance.json
 
       - name: Verify published writer
         env:
@@ -794,6 +815,7 @@ jobs:
         run: python -B -m unittest discover -s tests/product -p 'test_upgrade_*.py' -v
 
       - name: Seed with the writer and run every lane
+        id: harness
         env:
           CANDIDATE_SOURCE: ${{ needs.product-build.outputs.source-commit }}
           CANDIDATE_SHA256: ${{ needs.product-build.outputs.binary-sha256 }}
@@ -807,11 +829,15 @@ jobs:
             --candidate-sha256 "$CANDIDATE_SHA256" --candidate-source "$CANDIDATE_SOURCE" \
             --timeout 4200 --log-dir "$RUNNER_TEMP/upgrade-store-logs"
 
+      # The receipt fails when the harness step did not succeed, whatever its
+      # log says.
       - name: Write upgrade receipt
         if: ${{ !cancelled() }}
         env:
           CANDIDATE_SOURCE: ${{ needs.product-build.outputs.source-commit }}
           CANDIDATE_SHA256: ${{ needs.product-build.outputs.binary-sha256 }}
+          CANDIDATE_RUN: ${{ needs.product-build.outputs.producing-run }}
+          HARNESS_OUTCOME: ${{ steps.harness.outcome }}
         run: |
           mkdir -p "$RUNNER_TEMP/upgrade-receipt"
           python -I tests/product/upgrade_receipt.py \
@@ -820,7 +846,7 @@ jobs:
             --old-sha256 f32b7c5c0c799ba77f78eba3583119743410f31ba502b1688b83ac913d3a3d10 \
             --writer-archive-sha256 ef9b4c81df9905f64c0ab5ae282b25cf1f52e179b276b0a0ae28f5825de5c7ef \
             --candidate-sha256 "$CANDIDATE_SHA256" --candidate-source "$CANDIDATE_SOURCE" \
-            --candidate-run "$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT"
+            --candidate-run "$CANDIDATE_RUN" --harness-outcome "$HARNESS_OUTCOME"
 
       - name: Upload upgrade receipt
         if: ${{ !cancelled() }}

@@ -69,6 +69,19 @@ class InputTests(unittest.TestCase):
         with self.assertRaises(Refused):
             self.check(head=OTHER, **self.group())
 
+    def test_surrounding_whitespace_is_refused_at_the_first_check(self):
+        # Review B7: the later steps receive the raw inputs, so a value that is only valid once
+        # stripped is refused here instead of after a build or a download.
+        for change in ({"release_sha256": "c" * 64 + " "}, {"candidate_sha": " " + SHA},
+                       {"release_run_id": RUN + "\n"}, {"release_artifact_id": "\t" + ARTIFACT}):
+            with self.subTest(change=change), self.assertRaises(Refused):
+                self.check(**self.group(**change))
+        for value in (" ", "\n"):
+            with self.subTest(value=value), self.assertRaises(Refused):
+                self.check(release_sha256=value)
+            with self.subTest(value=value, event="push"), self.assertRaises(Refused):
+                self.check(event="push", candidate_sha=value)
+
     def test_inputs_outside_manual_dispatch_are_refused(self):
         for event in ("push", "pull_request", "schedule"):
             with self.subTest(event=event), self.assertRaises(Refused):
@@ -217,15 +230,36 @@ class IdentityTests(Files):
         binary.write_bytes(BINARY)
         record = self.root / "provenance.json"
         record.write_bytes(provenance())
-        self.assertEqual(ci_candidate.check_identity(binary, record, SHA),
-                         {"source-commit": SHA, "binary-sha256": digest(BINARY)})
-        ci_candidate.check_identity(binary, record, SHA, digest(BINARY))
+        build = {"GITHUB_RUN_ID": "4455", "GITHUB_RUN_ATTEMPT": "2"}
+        self.assertEqual(ci_candidate.check_identity(binary, record, SHA, env=build),
+                         {"source-commit": SHA, "binary-sha256": digest(BINARY),
+                          "producing-run": "build:4455/2"})
+        released = ci_candidate.check_identity(binary, record, SHA, digest(BINARY),
+                                               env={**build, "RELEASE_RUN_ID": RUN})
+        self.assertEqual(released["producing-run"], "release:" + RUN)
         for head, expected in ((OTHER, ""), (SHA, "f" * 64)):
             with self.subTest(head=head), self.assertRaises(Refused):
-                ci_candidate.check_identity(binary, record, head, expected)
+                ci_candidate.check_identity(binary, record, head, expected, env=build)
         binary.write_bytes(BINARY + b"!")
         with self.assertRaises(Refused):
-            ci_candidate.check_identity(binary, record, SHA)
+            ci_candidate.check_identity(binary, record, SHA, env=build)
+
+    def test_the_producing_run_is_recorded_or_refused(self):
+        # Review B5: build mode records this run and attempt, release mode the release run.
+        binary = self.root / "stalwart"
+        binary.write_bytes(BINARY)
+        record = self.root / "provenance.json"
+        record.write_bytes(provenance())
+        for env, expected in (({}, ""), ({"GITHUB_RUN_ID": "1"}, ""),
+                              ({"GITHUB_RUN_ID": "x", "GITHUB_RUN_ATTEMPT": "1"}, ""),
+                              ({"GITHUB_RUN_ID": "1", "GITHUB_RUN_ATTEMPT": "1",
+                                "RELEASE_RUN_ID": "12x"}, digest(BINARY)),
+                              ({"GITHUB_RUN_ID": "1", "GITHUB_RUN_ATTEMPT": "1",
+                                "RELEASE_RUN_ID": RUN}, ""),
+                              ({"GITHUB_RUN_ID": "1", "GITHUB_RUN_ATTEMPT": "1"},
+                               digest(BINARY))):
+            with self.subTest(env=env, expected=expected), self.assertRaises(Refused):
+                ci_candidate.check_identity(binary, record, SHA, expected, env=env)
 
 
 class ConsumerTests(Files):
