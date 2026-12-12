@@ -25,11 +25,11 @@ use crate::{
         server::TestServer,
         smtp::SmtpConnection,
         za::{
-            log_records_since, plant_plain_message, read_manifest, wait_for_delivery,
+            Conn, log_records_since, plant_plain_message, read_manifest, wait_for_delivery,
             za_bearer_token,
         },
     },
-    za::{STRONG, user_permissions},
+    za::{STRONG, raw_input::SUBMISSION_PORT, user_permissions},
 };
 use base64::{
     Engine,
@@ -55,7 +55,10 @@ use pop3::protocol::response::SerializeResponse as Pop3Response;
 use registry::schema::prelude::ObjectType;
 use serde_json::{Value, json};
 use services::state_manager::email_push::build_email_push_object;
-use std::time::{Duration, Instant};
+use std::{
+    str::FromStr,
+    time::{Duration, Instant},
+};
 use store::{query::log::Change, za_search::manifest::ManifestValue};
 use tokio::sync::mpsc;
 use trc::{
@@ -63,7 +66,7 @@ use trc::{
     ipc::subscriber::{Interests, SubscriberBuilder},
 };
 use types::{
-    blob::BlobClass,
+    blob::{BlobClass, BlobId},
     collection::{Collection, SyncCollection},
     id::Id,
     type_state::StateChange,
@@ -72,6 +75,9 @@ use types::{
 const KEY: &str = "keymail5@example.com";
 const PLAIN: &str = "plainmail3@example.com";
 const BCC: &str = "plainmail4@example.com";
+/// `range_and_queued_blob_permissions`' caller that holds `FetchAnyBlob`
+/// and not `SysQueuedMessageGet`.
+const OPERATOR: &str = "plainmail64@example.com";
 const SENDER: &str = "sender@example.org";
 /// What each account's own address is replaced with before two answers are
 /// compared: the `Delivered-To` header names the recipient.
@@ -119,6 +125,7 @@ pub async fn test(test: &mut TestServer) {
 
     stale_prefix_not_found(&key, corpus_doc).await;
     offsets_round_trip(&key, &plain).await;
+    range_and_queued_blob_permissions(test, &admin, &key, &plain, &bcc).await;
     pop3_retr_and_top(&key, &plain).await;
     keyless_reads_are_refused(test, &key, corpus_doc).await;
     content_free_reads_open_nothing(test, &key).await;
@@ -2230,4 +2237,372 @@ async fn assigned_ids_preserve_sealed_read_offsets(
         "the ordinary account's grouped messages"
     );
     test.wait_for_tasks().await;
+}
+
+/// One raw GET of a blob of `account`'s route with `headers`, authorized
+/// by `authorization` (a Basic or Bearer value).
+async fn blob_get(
+    base: &Account,
+    authorization: &str,
+    blob_id: &str,
+    headers: &[(&str, &str)],
+) -> (u16, reqwest::header::HeaderMap, Vec<u8>) {
+    let mut request = crate::utils::tls::fixture_https_client_builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap()
+        .get(format!(
+            "{}/jmap/download/{}/{blob_id}/blob",
+            base.base_url(),
+            base.id_string()
+        ))
+        .header(reqwest::header::AUTHORIZATION, authorization);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    (status, headers, response.bytes().await.unwrap().to_vec())
+}
+
+fn header_str<'x>(headers: &'x reqwest::header::HeaderMap, name: &str) -> Option<&'x str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
+}
+
+/// A denied read exposes no content, validator or size: no `ETag`,
+/// `Content-Range` or `Accept-Ranges`, and none of `forbidden`'s bytes.
+fn assert_denied_read(
+    (status, headers, body): &(u16, reqwest::header::HeaderMap, Vec<u8>),
+    statuses: &[u16],
+    forbidden: &[u8],
+    what: &str,
+) {
+    assert!(statuses.contains(status), "{what}: status {status}");
+    for name in ["etag", "content-range", "accept-ranges"] {
+        assert!(
+            headers.get(name).is_none(),
+            "{what}: the denial carries {name}: {headers:?}"
+        );
+    }
+    let probe = &forbidden[..forbidden.len().min(24)];
+    assert!(
+        probe.is_empty() || !body.windows(probe.len()).any(|w| w == probe),
+        "{what}: the denial carries content"
+    );
+}
+
+/// The blob's ranges against slices of its full download: a prefix, a
+/// suffix, a span across `split` (the header/body boundary of a message),
+/// a matching and a nonmatching `If-Range`, and an unsatisfiable range.
+async fn assert_ranges(account: &Account, blob_id: &str, split: Option<usize>, what: &str) {
+    let auth = account.basic_auth();
+    let (status, headers, full) = blob_get(account, &auth, blob_id, &[]).await;
+    assert_eq!(status, 200, "{what}: the full download");
+    let total = full.len();
+    assert!(total > 16, "{what}: {total} bytes");
+    let etag = header_str(&headers, "etag")
+        .unwrap_or_else(|| panic!("{what}: no ETag"))
+        .to_string();
+    let mut cases = vec![
+        ("bytes=0-9".to_string(), 0..10),
+        ("bytes=-7".to_string(), total - 7..total),
+        (format!("bytes={}-", total - 3), total - 3..total),
+    ];
+    if let Some(split) = split {
+        cases.push((
+            format!("bytes={}-{}", split - 4, split + 4),
+            split - 4..split + 5,
+        ));
+    }
+    for (range, slice) in cases {
+        for if_range in [None, Some(etag.as_str())] {
+            let mut headers = vec![("Range", range.as_str())];
+            if let Some(if_range) = if_range {
+                headers.push(("If-Range", if_range));
+            }
+            let (status, answer, body) = blob_get(account, &auth, blob_id, &headers).await;
+            assert_eq!(status, 206, "{what}: {range} (If-Range {if_range:?})");
+            assert_eq!(body, full[slice.clone()], "{what}: {range}");
+            assert_eq!(
+                header_str(&answer, "content-range"),
+                Some(format!("bytes {}-{}/{total}", slice.start, slice.end - 1).as_str()),
+                "{what}: {range}"
+            );
+        }
+    }
+    let (status, _, body) = blob_get(
+        account,
+        &auth,
+        blob_id,
+        &[("Range", "bytes=0-9"), ("If-Range", "\"stale-validator\"")],
+    )
+    .await;
+    assert_eq!(
+        status, 200,
+        "{what}: a nonmatching If-Range serves the whole"
+    );
+    assert_eq!(body, full, "{what}: a nonmatching If-Range");
+    let unsatisfiable = format!("bytes={}-", total + 10);
+    let (status, answer, _) = blob_get(
+        account,
+        &auth,
+        blob_id,
+        &[("Range", unsatisfiable.as_str())],
+    )
+    .await;
+    assert_eq!(status, 416, "{what}: an unsatisfiable range");
+    assert_eq!(
+        header_str(&answer, "content-range"),
+        Some(format!("bytes */{total}").as_str()),
+        "{what}: 416's size, to an authorized caller"
+    );
+}
+
+/// Design, "Delivery, rules and blobs" (the 1.2.3 upgrade): a range of a
+/// key account's message, attachment section or sealed upload is cut from
+/// the same decrypted bytes as the full download, and the ordinary
+/// account's copy keeps upstream's 206 and 416; a caller without access,
+/// scope or keys gets no content, validator or size, an unsatisfiable range
+/// included. A queue-issued blob id admits only `SysQueuedMessageGet` while
+/// the message is queued, for a key and an ordinary recipient alike: the
+/// sender, the recipient and a caller holding only `FetchAnyBlob` are
+/// denied; after delivery the queue grant is denied too, while the
+/// superuser-class id of the same hash serves the same bytes to the
+/// `FetchAnyBlob` holder until the blob purge.
+async fn range_and_queued_blob_permissions(
+    test: &TestServer,
+    admin: &Account,
+    key: &Account,
+    plain: &Account,
+    bcc: &Account,
+) {
+    println!("range_and_queued_blob_permissions");
+    let mut operator_permissions = user_permissions();
+    operator_permissions.push(registry::schema::enums::Permission::FetchAnyBlob);
+    let operator = admin
+        .create_user_account(OPERATOR, STRONG, "Blob operator", &[], operator_permissions)
+        .await;
+
+    // Authorized ranges: the key account's message, section and sealed
+    // upload, and the ordinary copy's message and section.
+    let mut key_blobs = Vec::new();
+    for account in [key, plain] {
+        let (list, _) = email_get(account, None, &["id", "blobId", "attachments"]).await;
+        let email = &list[0];
+        let message_blob = email["blobId"].as_str().unwrap().to_string();
+        let section_blob = email["attachments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|part| part["name"] == "attachment.bin")
+            .unwrap()["blobId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (_, _, full) = blob_get(account, &account.basic_auth(), &message_blob, &[]).await;
+        let split = full
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("the header block's end")
+            + 2;
+        assert_ranges(
+            account,
+            &message_blob,
+            Some(split),
+            &format!("{}: message", account.name()),
+        )
+        .await;
+        assert_ranges(
+            account,
+            &section_blob,
+            None,
+            &format!("{}: section", account.name()),
+        )
+        .await;
+        if account.name() == KEY {
+            key_blobs.push((message_blob, full));
+            let (_, _, section) =
+                blob_get(account, &account.basic_auth(), &section_blob, &[]).await;
+            key_blobs.push((section_blob, section));
+        }
+    }
+    let upload_bytes = b"sealed range upload canary, long enough to cut in pieces".to_vec();
+    let upload = key
+        .http_post_raw(
+            &format!("{}/jmap/upload/{}/", key.base_url(), key.id_string()),
+            "application/octet-stream",
+            upload_bytes.clone(),
+        )
+        .await;
+    assert_eq!(
+        upload.status,
+        201,
+        "the key account's upload: {}",
+        upload.text()
+    );
+    let upload_blob = upload.json().unwrap()["blobId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ranges(key, &upload_blob, None, "the key account's sealed upload").await;
+    key_blobs.push((upload_blob, upload_bytes));
+
+    // Denied: an ordinary account without access, the key account's
+    // keyless Bearer token, and a token whose scope excludes downloads; each
+    // with a satisfiable and an unsatisfiable range, and without one.
+    let keyless = format!("Bearer {}", za_bearer_token(&test.server, KEY).await);
+    let scoped = format!(
+        "Bearer {}",
+        crate::utils::za::za_grant_token(
+            &test.server,
+            KEY,
+            common::auth::oauth::scope::OAuthScopes::SETTINGS
+        )
+        .await
+        .1
+    );
+    for (blob_id, bytes) in &key_blobs {
+        for (authorization, statuses, what) in [
+            (plain.basic_auth(), &[404u16][..], "no access"),
+            (keyless.clone(), &[403][..], "keyless"),
+            (scoped.clone(), &[401, 403][..], "out of scope"),
+        ] {
+            for range in [None, Some("bytes=0-9"), Some("bytes=999999-")] {
+                let headers = range
+                    .map(|range| vec![("Range", range)])
+                    .unwrap_or_default();
+                assert_denied_read(
+                    &blob_get(key, &authorization, blob_id, &headers).await,
+                    statuses,
+                    bytes,
+                    &format!("{what}, range {range:?}"),
+                );
+            }
+        }
+    }
+
+    // Held deliveries of both classes, submitted by the ordinary account.
+    let held = [
+        (KEY, message_with("held for key", "held key canary")),
+        (BCC, message_with("held for plain", "held plain canary")),
+    ];
+    for (rcpt, message) in &held {
+        let mut conn = Conn::open_smtp(SUBMISSION_PORT).await;
+        conn.send("EHLO held.test\r\n").await;
+        conn.until(&["250 "]).await;
+        let sasl = STANDARD.encode(format!("\0{}\0{}", plain.name(), plain.secret()));
+        conn.exchange(&format!("AUTH PLAIN {sasl}\r\n"), "235")
+            .await;
+        conn.exchange(&format!("MAIL FROM:<{PLAIN}> HOLDFOR=600\r\n"), "250")
+            .await;
+        conn.exchange(&format!("RCPT TO:<{rcpt}>\r\n"), "250").await;
+        conn.exchange("DATA\r\n", "354").await;
+        conn.exchange(&format!("{message}\r\n.\r\n"), "250").await;
+        conn.exchange("QUIT\r\n", "221").await;
+    }
+    let queued = admin
+        .jmap_method_call("x:QueuedMessage/get", json!({ "ids": null }))
+        .await;
+    let mut queue_reads = Vec::new();
+    for (rcpt, message) in &held {
+        let entry = queued
+            .list()
+            .iter()
+            .find(|entry| {
+                entry["returnPath"] == PLAIN
+                    && entry["recipients"]
+                        .as_object()
+                        .is_some_and(|recipients| recipients.contains_key(*rcpt))
+            })
+            .unwrap_or_else(|| panic!("no held message for {rcpt}: {:?}", queued.0))
+            .clone();
+        let queue_blob = entry["blobId"].as_str().unwrap().to_string();
+        let (status, _, raw) = blob_get(admin, &admin.basic_auth(), &queue_blob, &[]).await;
+        assert_eq!(
+            status, 200,
+            "{rcpt}: the queue grant reads the held message"
+        );
+        assert!(
+            raw.ends_with(format!("{message}\r\n").as_bytes()),
+            "{rcpt}: the queued bytes are the submitted message"
+        );
+        let recipient = if *rcpt == KEY { key } else { bcc };
+        for (caller, what) in [
+            (plain, "the sender"),
+            (recipient, "the recipient"),
+            (&operator, "FetchAnyBlob only"),
+        ] {
+            assert_denied_read(
+                &blob_get(caller, &caller.basic_auth(), &queue_blob, &[]).await,
+                &[404],
+                message.as_bytes(),
+                &format!("{rcpt}: {what} on the queue id"),
+            );
+        }
+        let hash = BlobId::from_base32(&queue_blob).unwrap().hash;
+        queue_reads.push((
+            entry["id"].as_str().unwrap().to_string(),
+            queue_blob,
+            hash,
+            raw,
+        ));
+    }
+
+    // Release: due now, then delivered.
+    for (id, ..) in &queue_reads {
+        admin
+            .registry_update_object(
+                ObjectType::QueuedMessage,
+                Id::from_str(id).unwrap(),
+                json!({ "nextRetry": "2020-01-01T00:00:00Z" }),
+            )
+            .await;
+    }
+    wait_for_delivery(test).await;
+    for (_, queue_blob, hash, raw) in queue_reads {
+        assert_denied_read(
+            &blob_get(admin, &admin.basic_auth(), &queue_blob, &[]).await,
+            &[404],
+            &raw,
+            "the queue grant after delivery",
+        );
+        let superuser = BlobId::new(hash, BlobClass::default()).to_string();
+        let (status, _, served) =
+            blob_get(&operator, &operator.basic_auth(), &superuser, &[]).await;
+        assert_eq!(status, 200, "the superuser-class read before the purge");
+        assert_eq!(
+            served, raw,
+            "the operator-equivalent read is byte-identical"
+        );
+    }
+    // The held deliveries leave, so the module's later cases see the
+    // corpus alone.
+    for account in [key, bcc] {
+        let (list, _) = email_get(account, None, &["id", "subject"]).await;
+        let held_ids = list
+            .iter()
+            .filter(|email| {
+                email["subject"]
+                    .as_str()
+                    .is_some_and(|subject| subject.starts_with("held for"))
+            })
+            .map(|email| email["id"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(held_ids.len(), 1, "{}: the held delivery", account.name());
+        let destroyed = account
+            .jmap_method_call(
+                "Email/set",
+                json!({ "accountId": account.id_string(), "destroy": held_ids }),
+            )
+            .await;
+        assert_eq!(
+            destroyed.pointer("/methodResponses/0/1/destroyed/0"),
+            Some(&held_ids[0]),
+            "{}: {:?}",
+            account.name(),
+            destroyed.0
+        );
+    }
+    admin.destroy_account(operator).await;
 }

@@ -100,6 +100,8 @@ use store::{
 };
 use tokio::sync::mpsc;
 use types::{
+    blob::{BlobClass, BlobId},
+    blob_hash::BlobHash,
     collection::{Collection, SyncCollection},
     field::PrincipalField,
     id::Id,
@@ -6294,7 +6296,9 @@ pub async fn principal_get(test: &TestServer) {
                 "REQUIRETLS": []
               }
             },
-            "urn:ietf:params:jmap:mdn": {},
+            // The 1.2.3 upgrade (design, MDN row): a key account's object
+            // offers no `urn:ietf:params:jmap:mdn`, since MDN/send and
+            // MDN/parse answer `forbidden` for it.
             "urn:ietf:params:jmap:vacationresponse": {},
             "urn:ietf:params:jmap:contacts": {
               "maxAddressBooksPerCard": 10,
@@ -6459,7 +6463,6 @@ pub async fn principal_get(test: &TestServer) {
       "primaryAccounts": {
         "urn:ietf:params:jmap:mail": john_id,
         "urn:ietf:params:jmap:submission": john_id,
-        "urn:ietf:params:jmap:mdn": john_id,
         "urn:ietf:params:jmap:vacationresponse": john_id,
         "urn:ietf:params:jmap:contacts": john_id,
         "urn:ietf:params:jmap:contacts:parse": john_id,
@@ -6614,4 +6617,342 @@ pub async fn principal_get(test: &TestServer) {
       },
       "accounts": null
     }));
+}
+
+/// The capabilities of the MDN requests (RFC 9007 needs mail as well).
+const MDN_USING: &[&str] = &[
+    "urn:ietf:params:jmap:core",
+    "urn:ietf:params:jmap:mail",
+    "urn:ietf:params:jmap:mdn",
+];
+
+/// An `MDN/parse` call of `caller` against `account_id`.
+async fn mdn_parse_as(caller: &Account, account_id: &str, blob_ids: &[&str]) -> JmapResponse {
+    caller
+        .jmap_request(
+            MDN_USING,
+            json!([["MDN/parse", {"accountId": account_id, "blobIds": blob_ids}, "mdn-parse-call"]]),
+        )
+        .await
+}
+
+/// An `MDN/send` call of `caller` against `account_id`, one receipt per
+/// `(create id, email id)`, each with its `$mdnsent` update.
+async fn mdn_send_as(
+    caller: &Account,
+    account_id: &str,
+    identity_id: &str,
+    items: &[(&str, &str)],
+) -> JmapResponse {
+    let mut send = serde_json::Map::new();
+    let mut updates = serde_json::Map::new();
+    for (create_id, email_id) in items {
+        send.insert(
+            create_id.to_string(),
+            json!({
+                "forEmailId": email_id,
+                "subject": "za-mdn receipt",
+                "textBody": "This message was displayed.",
+                "disposition": {
+                    "actionMode": "manual-action",
+                    "sendingMode": "mdn-sent-manually",
+                    "type": "displayed"
+                }
+            }),
+        );
+        updates.insert(format!("#{create_id}"), json!({"keywords/$mdnsent": true}));
+    }
+    caller
+        .jmap_request(
+            MDN_USING,
+            json!([["MDN/send", {
+                "accountId": account_id,
+                "identityId": identity_id,
+                "send": send,
+                "onSuccessUpdateEmail": updates
+            }, "mdn-send-call"]]),
+        )
+        .await
+}
+
+/// The method error of a single-call response: its type and call id.
+fn method_error(response: &JmapResponse) -> (String, String) {
+    let call = &response.0["methodResponses"][0];
+    assert_eq!(call[0], "error", "expected a method error: {response:?}");
+    (
+        call[1]["type"].as_str().unwrap_or_default().to_string(),
+        call[2].as_str().unwrap_or_default().to_string(),
+    )
+}
+
+/// Design, MDN row (the 1.2.3 upgrade): `MDN/send` and `MDN/parse` answer
+/// `forbidden` with the call's id when the caller or the request account is
+/// protected (pending or enrolled), a keyed session targeting an ordinary
+/// shared account included; no key account offers or maps
+/// `urn:ietf:params:jmap:mdn`. For an ordinary caller and account, a mixed
+/// `MDN/parse` lists a protected blob id in `notFound` beside an
+/// inaccessible one and parses the rest, and a mixed `MDN/send` answers
+/// `notSent` with `notFound` ("Email not found.") for the missing source,
+/// skips its `$mdnsent` update and sends the ordinary receipt once.
+pub async fn protected_mdn(test: &TestServer) {
+    println!("Running key-account MDN refusal tests...");
+    let admin = test.account("admin@example.com");
+    let john = test.account("jdoe@example.com");
+    let admin_id = admin.id_string().to_string();
+    let john_id = john.id_string().to_string();
+    let admin_client = admin.jmap_client().await;
+
+    // An ordinary mailbox of the admin's, shared with john, and a message
+    // in it that asks for a receipt at the admin's own address.
+    let mailbox_id = admin_client
+        .mailbox_create("za-mdn", None::<String>, Role::None)
+        .await
+        .unwrap()
+        .take_id();
+    let shared = admin
+        .jmap_method_call(
+            "Mailbox/set",
+            json!({
+                "accountId": admin_id,
+                "update": {
+                    mailbox_id.as_str(): {
+                        "shareWith": { john_id.as_str(): { "mayRead": true } }
+                    }
+                }
+            }),
+        )
+        .await;
+    assert!(
+        shared.0["methodResponses"][0][1]["updated"]
+            .as_object()
+            .is_some_and(|updated| updated.contains_key(mailbox_id.as_str())),
+        "the admin's mailbox is shared with john: {shared:?}"
+    );
+    let email_id = admin_client
+        .email_import(
+            concat!(
+                "From: Admin <admin@example.com>\r\n",
+                "To: admin@example.com\r\n",
+                "Subject: za-mdn request\r\n",
+                "Message-ID: <za-mdn-request@example.com>\r\n",
+                "Disposition-Notification-To: admin@example.com\r\n",
+                "\r\n",
+                "Please acknowledge.\r\n"
+            )
+            .as_bytes()
+            .to_vec(),
+            [&mailbox_id],
+            None::<Vec<&str>>,
+            None,
+        )
+        .await
+        .unwrap()
+        .take_id();
+    let identity = admin
+        .jmap_method_call(
+            "Identity/set",
+            json!({
+                "accountId": admin_id,
+                "create": { "i0": { "name": "Admin", "email": "admin@example.com" } }
+            }),
+        )
+        .await;
+    let identity_id = identity.0["methodResponses"][0][1]["created"]["i0"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the admin's identity: {identity:?}"))
+        .to_string();
+
+    // A pending account (its setup token issued) and john's sealed upload.
+    let pending = admin
+        .create_passwordless_user_account(
+            "mdn-pending@example.com",
+            "mdn pending secret",
+            "MDN pending",
+            &[],
+            vec![],
+        )
+        .await;
+    crate::utils::za::za_setup_token(admin, pending.name()).await;
+    let pending_id = pending.id_string().to_string();
+    let john_blob = john
+        .jmap_client()
+        .await
+        .upload(None, b"za-mdn sealed upload".to_vec(), None)
+        .await
+        .unwrap()
+        .take_blob_id();
+
+    // A protected caller: john, on its own account and on the admin's
+    // shared one; then the admin on john's and on the pending account.
+    for (caller, account_id, what) in [
+        (john, john_id.as_str(), "a key caller on its own account"),
+        (
+            john,
+            admin_id.as_str(),
+            "a key caller on an ordinary shared account",
+        ),
+        (
+            admin,
+            john_id.as_str(),
+            "an ordinary caller on a key account",
+        ),
+        (
+            admin,
+            pending_id.as_str(),
+            "an ordinary caller on a pending account",
+        ),
+    ] {
+        let parse = mdn_parse_as(caller, account_id, &[john_blob.as_str()]).await;
+        assert_eq!(
+            method_error(&parse),
+            ("forbidden".to_string(), "mdn-parse-call".to_string()),
+            "MDN/parse, {what}: {parse:?}"
+        );
+        let send = mdn_send_as(caller, account_id, &identity_id, &[("k1", &email_id)]).await;
+        assert_eq!(
+            method_error(&send),
+            ("forbidden".to_string(), "mdn-send-call".to_string()),
+            "MDN/send, {what}: {send:?}"
+        );
+    }
+    let unchanged = admin_client
+        .email_get(&email_id, Some([Property::Keywords]))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !unchanged.keywords().contains(&"$mdnsent"),
+        "a refused MDN/send changed no keyword"
+    );
+
+    // The session objects: john's account offers no MDN, and john's view of
+    // the admin's shared account neither; the admin's own still does.
+    let session = john.jmap_session_object().await.into_inner();
+    for (account_id, account) in session["accounts"].as_object().unwrap() {
+        assert!(
+            account["accountCapabilities"]
+                .get("urn:ietf:params:jmap:mdn")
+                .is_none(),
+            "john's session offers MDN for {account_id}: {session}"
+        );
+    }
+    assert!(
+        session["primaryAccounts"]
+            .get("urn:ietf:params:jmap:mdn")
+            .is_none(),
+        "john's session maps MDN to a primary account: {session}"
+    );
+    let session = admin.jmap_session_object().await.into_inner();
+    assert!(
+        session["accounts"][admin_id.as_str()]["accountCapabilities"]
+            .get("urn:ietf:params:jmap:mdn")
+            .is_some(),
+        "control: the admin's account offers MDN: {session}"
+    );
+    assert_eq!(
+        session["primaryAccounts"]["urn:ietf:params:jmap:mdn"], admin_id,
+        "control: the admin's primary MDN account"
+    );
+
+    // An ordinary mixed MDN/send: the missing source is not sent and keeps
+    // no update; the other receipt goes out once.
+    let missing = Id::from_parts(0, 4_000_000).to_string();
+    let send = mdn_send_as(
+        admin,
+        &admin_id,
+        &identity_id,
+        &[("k1", &email_id), ("k2", &missing)],
+    )
+    .await;
+    let result = &send.0["methodResponses"][0];
+    assert_eq!(result[0], "MDN/send", "{send:?}");
+    assert!(result[1]["sent"]["k1"].is_object(), "k1 is sent: {send:?}");
+    assert_eq!(result[1]["notSent"]["k2"]["type"], "notFound", "{send:?}");
+    assert_eq!(
+        result[1]["notSent"]["k2"]["description"], "Email not found.",
+        "{send:?}"
+    );
+    let updated = &send.0["methodResponses"][1];
+    assert_eq!(updated[0], "Email/set", "{send:?}");
+    assert_eq!(
+        updated[1]["updated"]
+            .as_object()
+            .map(|updated| updated.keys().cloned().collect::<Vec<_>>()),
+        Some(vec![email_id.clone()]),
+        "only the sent receipt's source is updated: {send:?}"
+    );
+    crate::utils::za::wait_for_delivery(test).await;
+    let mut receipts = Vec::new();
+    for id in admin_client
+        .email_query(None::<Filter>, None::<Vec<_>>)
+        .await
+        .unwrap()
+        .take_ids()
+    {
+        let email = admin_client
+            .email_get(&id, Some([Property::Subject]))
+            .await
+            .unwrap()
+            .unwrap();
+        if email.subject() == Some("za-mdn receipt") {
+            receipts.push(id);
+        }
+    }
+    assert_eq!(receipts.len(), 1, "the ordinary receipt is delivered once");
+
+    // An ordinary mixed MDN/parse: the receipt parses; john's sealed blob
+    // and an inaccessible id are not found.
+    let receipt_blob = admin_client
+        .email_get(&receipts[0], Some([Property::BlobId]))
+        .await
+        .unwrap()
+        .unwrap()
+        .blob_id()
+        .unwrap()
+        .to_string();
+    let inaccessible = BlobId::new(
+        BlobHash::generate(b"za-mdn inaccessible"),
+        BlobClass::Reserved {
+            account_id: john.id().document_id(),
+            expires: u64::MAX - 1,
+        },
+    )
+    .to_string();
+    let parse = mdn_parse_as(
+        admin,
+        &admin_id,
+        &[
+            receipt_blob.as_str(),
+            john_blob.as_str(),
+            inaccessible.as_str(),
+        ],
+    )
+    .await;
+    let result = &parse.0["methodResponses"][0];
+    assert_eq!(result[0], "MDN/parse", "{parse:?}");
+    assert!(
+        result[1]["parsed"][receipt_blob.as_str()].is_object(),
+        "the ordinary receipt parses: {parse:?}"
+    );
+    let mut not_found = result[1]["notFound"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    not_found.sort();
+    let mut expected = vec![john_blob.clone(), inaccessible.clone()];
+    expected.sort();
+    assert_eq!(not_found, expected, "{parse:?}");
+
+    // Cleanup
+    admin
+        .jmap_method_call(
+            "Identity/set",
+            json!({ "accountId": admin_id, "destroy": [identity_id] }),
+        )
+        .await;
+    admin.destroy_account(pending).await;
+    test.destroy_all_mailboxes(admin).await;
+    test.assert_is_empty().await;
 }

@@ -110,6 +110,7 @@ pub async fn test(test: &mut TestServer) {
 
     delivery_leaves_no_content_in_events(test).await;
     delivery_sieve_runtime_error_is_redacted(test, &key, &plain).await;
+    ereject_reason_is_redacted(test, &key, &plain).await;
     aligned_redirect_from_is_redacted(test, &key, &plain).await;
     qr_fetch_error_is_redacted(test, &admin, &key, &plain).await;
     trusted_script_include_name_is_redacted(test).await;
@@ -396,6 +397,99 @@ fn assert_any_contains(values: &[String], needle: &str, what: &str) {
         values.iter().any(|value| value.contains(needle)),
         "{what}: no {needle:?} in {values:?}"
     );
+}
+
+/// A personal script that rejects the case's message with the subject in
+/// its reason (`ereject`, RFC 5429); the bounce, which has a Message-ID of
+/// its own, is kept.
+const EREJECT_SCRIPT: &str = r#"require ["ereject", "variables"];
+if header :contains "message-id" ".ereject@" {
+    ereject "no: ${header.subject}";
+}
+"#;
+const EREJECT_CANARY: &str = "ereject-canary";
+
+/// Decision B5 (the 1.2.3 upgrade): an `ereject` reason quotes what the
+/// recipient's script chose, here the subject. For a key recipient both
+/// traces of the refusal, the delivery error (`MessageIngest(Error)`, its
+/// `Reason`) and the bounce's `Delivery(DsnPermFail)` (its `Details`), are
+/// redacted, and no event carries the subject; the authenticated sender
+/// still reads the reason in its bounce. The ordinary recipient's traces
+/// are the control: both carry the reason.
+async fn ereject_reason_is_redacted(test: &TestServer, key: &Account, plain: &Account) {
+    println!("ereject_reason_is_redacted");
+    let plain_id = plain.id().document_id();
+    for account in [key, plain] {
+        let client = account.jmap_client().await;
+        let script_id = client
+            .sieve_script_create("za-traces-ereject", EREJECT_SCRIPT, true)
+            .await
+            .unwrap()
+            .take_id();
+        let sender_before = message_ids(test, plain_id).await;
+        let message = format!(
+            "From: <{PLAIN}>\r\n\
+             To: <{}>\r\n\
+             Subject: {EREJECT_CANARY}\r\n\
+             Message-ID: <{:016x}.ereject@example.com>\r\n\
+             \r\n\
+             ereject body\r\n",
+            account.name(),
+            store::rand::random::<u64>()
+        );
+        let traced = Traced::start(traced_types());
+        let mut conn = Conn::open_smtp(SUBMISSION_PORT).await;
+        conn.send("EHLO submit.test\r\n").await;
+        conn.until(&["250 "]).await;
+        conn.exchange(&format!("AUTH PLAIN {}\r\n", sasl_plain(plain)), "235")
+            .await;
+        conn.exchange(&format!("MAIL FROM:<{PLAIN}>\r\n"), "250")
+            .await;
+        conn.exchange(&format!("RCPT TO:<{}>\r\n", account.name()), "250")
+            .await;
+        conn.exchange("DATA\r\n", "354").await;
+        conn.exchange(&format!("{message}\r\n.\r\n"), "250").await;
+        conn.exchange("QUIT\r\n", "221").await;
+        wait_for_delivery(test).await;
+        let events = traced.finish().await;
+        let reasons = values(
+            &events,
+            EventType::MessageIngest(MessageIngestEvent::Error),
+            Key::Reason,
+        );
+        let dsn = values(
+            &events,
+            EventType::Delivery(trc::DeliveryEvent::DsnPermFail),
+            Key::Details,
+        );
+        if account.name() == KEY {
+            assert_all_redacted(&reasons, "a key recipient's ereject reason");
+            assert_all_redacted(&dsn, "a key recipient's bounce trace");
+            for event in &events {
+                assert!(
+                    !content(event).contains(EREJECT_CANARY),
+                    "{:?} carries the key recipient's ereject reason: {}",
+                    event.typ,
+                    event.text
+                );
+            }
+        } else {
+            assert_any_contains(&reasons, EREJECT_CANARY, "control: the ereject reason");
+            assert_any_contains(&dsn, EREJECT_CANARY, "control: the bounce trace");
+        }
+        // The sender reads the reason in its bounce, for either recipient.
+        let bounce = new_message(test, plain_id, &sender_before).await;
+        let row = super::stored_metadata(test, plain_id, bounce).await;
+        let blob = super::stored_blob(test, &row.unarchive().unwrap().blob_hash()).await;
+        assert!(
+            blob.windows(EREJECT_CANARY.len())
+                .any(|w| w == EREJECT_CANARY.as_bytes()),
+            "{}: the sender's bounce carries the reason",
+            account.name()
+        );
+        client.sieve_script_deactivate().await.unwrap();
+        client.sieve_script_destroy(&script_id).await.unwrap();
+    }
 }
 
 /// Ruling 135 (M14, mutation a057; mail spec 10, ruling R59): a key
