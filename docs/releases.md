@@ -144,7 +144,7 @@ applicable gates pass.
 ### Prerelease `0.4.0-beta.1`
 
 The previous prerelease is `0.4.0-beta.1` (tag `fork-v0.4.0-beta.1`, titled
-`release-0.4.0-beta-1`, published 2026-11-21). It integrates upstream Stalwart `v1.0.3`
+`release-0.4.0-beta-1`, published 2026-11-22). It integrates upstream Stalwart `v1.0.3`
 (`8b32686532d34623e9ce8e1237cf2bed9554af38`) and adds release 7 (mail search and threads for
 key accounts) and release 6 (JMAP calendars and browser sign-in for key accounts). Internal
 upstream crate versions and numeric compatibility checks follow `1.0.3`; the fork-owned `vault`

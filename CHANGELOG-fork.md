@@ -56,6 +56,32 @@ final qualification. Until both report, treat the upgrade as untested.
 - **Hold traffic.** Keep inbound mail and client traffic held from the stop until the vacation
   conversion and the ordinary-account reindex below have finished.
 
+### Cutover
+
+Follow these steps in order. The sections below give the detail of each.
+
+1. While `0.4.0-beta.1` still serves production, run the vacation `check` with the candidate on a
+   restored copy of a production snapshot, resolve each conflict on production, and repeat on a
+   fresh copy until `check` exits zero (vacation steps 1 and 2).
+2. Hold inbound mail and client traffic, stop every node, take the complete snapshot and wait
+   until it has completed (Before the upgrade). Keep the `0.4.0-beta.1` binary and configuration
+   with it.
+3. If your deployment provisions through recovery mode, do it now, with the hold in place.
+   Recovery mode ignores `STALWART_CONVERT_LEGACY_VACATION` and does not apply
+   `STALWART_UPDATE_ROLE_PERMISSIONS`, so neither belongs on that start.
+4. Make the first normal start one node with both `STALWART_CONVERT_LEGACY_VACATION=apply` and
+   `STALWART_UPDATE_ROLE_PERMISSIONS=true` (vacation step 3, Default roles). If `apply` refuses
+   to start, restore the snapshot as vacation step 3 says. Start any other node after it, without
+   either variable.
+5. Reindex ordinary accounts' mail and wait until the index queue reports `total` 0 (Search after
+   the upgrade). Key accounts need no step.
+6. Remove both variables from the service's environment.
+7. Complete the other actions below that apply and run your local checks through your test path.
+   If verification fails, restore the completed snapshot with `0.4.0-beta.1` and its
+   configuration (Rollback).
+8. Record an explicit decision to reopen traffic, then reopen it. From then on prefer a forward
+   fix to a restore (Rollback).
+
 ### Operator actions
 
 Vacation responses after the upgrade to Stalwart 1.2.3. 0.4.0-beta.1 kept each account's
@@ -71,17 +97,25 @@ more line break); its remedy is in the table below.
    `STALWART_CONVERT_LEGACY_VACATION=check`. It scans every account without writing, prints one
    line per conflict (`legacy vacation conflict: account <id> script <id> kind <kind>`) and a
    summary, and exits: zero when every account converts, nonzero on a conflict or a failure.
-2. Resolve each conflict on production, with 0.4.0-beta.1 still serving, through JMAP (the table
-   below): a fix made on the restored copy does not reach production, and a 1.2.3 start without
-   the variable serves mail before the conversion (see the last paragraph). Then restore a new
-   copy and check again, until `check` exits zero.
-3. Stop every node, and hold inbound mail and client traffic. Start one 1.2.3 node with
-   `STALWART_CONVERT_LEGACY_VACATION=apply`. It repeats the scan over every account, refuses to
-   start (nonzero exit, nothing written) on any conflict, then converts every account, each in
-   one transaction, and continues starting. An enabled response stays enabled, a disabled one
-   stays disabled, and the five settings read back unchanged. Start the other nodes after it,
-   without the variable: the conversion does not notify other nodes.
-4. Remove the variable from the service's environment, so later starts skip the scan.
+2. Resolve each conflict through JMAP (the table below) on production while 0.4.0-beta.1 still
+   serves it, before any 1.2.3 start on the production store (after one, see step 3): a fix made
+   on the restored copy does not reach production, and a 1.2.3 start without the variable serves
+   mail before the conversion (see the last paragraph). Then restore a new copy and check again,
+   until `check` exits zero (a run that ends in `SIGABRT` instead: see Known limits).
+3. Stop every node, hold inbound mail and client traffic, and wait for the completed snapshot
+   (Cutover, step 2). Start one 1.2.3 node with `STALWART_CONVERT_LEGACY_VACATION=apply` (and
+   `STALWART_UPDATE_ROLE_PERMISSIONS=true`, Cutover step 4). It repeats the scan over every
+   account, then converts every account, each in one transaction, and continues starting. An
+   enabled response stays enabled, a disabled one stays disabled, and the five settings read back
+   unchanged. Start the other nodes after it, without the variable: the conversion does not
+   notify other nodes. On any conflict it refuses to start (nonzero exit) and writes no
+   conversion, but the start has already made the writes every start makes: missing registry
+   defaults, and the role update when `STALWART_UPDATE_ROLE_PERMISSIONS` is set. Do not run
+   `0.4.0-beta.1` on that store. Restore the completed snapshot with `0.4.0-beta.1` and its
+   configuration, resolve the conflict there, run `check` again with the candidate on a fresh
+   restored copy, and repeat the cutover.
+4. Remove the variable from the service's environment, so later starts skip the scan (Cutover,
+   step 6).
 
 If `apply` fails after a clean scan (`legacy vacation apply: conversion failure on account <id>`,
 nonzero exit), the accounts before that one are converted and its summary line gives their count.
@@ -111,7 +145,7 @@ The output names counts, account and script ids and fixed conflict kinds only, n
 text, subject, addresses or dates. A sender already answered before the conversion may be
 answered once more (at most once) because the responder is rewritten; repeats after that, and
 mail from new senders after their first reply, are suppressed as before. Make the `apply` start the first 1.2.3
-start that serves mail: a responder that answers mail on 1.2.3 before it is converted is
+start that serves mail (Cutover, step 4): a responder that answers mail on 1.2.3 before it is converted is
 recompiled on first use, which can allow each sender it already answered one more reply before
 the conversion's own. Bootstrap and recovery mode ignore the variable. Accounts with zero-access keys
 convert the same way, as vacation responses are stored unencrypted.
@@ -136,7 +170,8 @@ whole identifier.
   (`cannotCalculateChanges`). Deleting the account, or running its reindex task, before that
   request cleans up the old index without the keys.
 - **Ordinary accounts** keep the terms their mail was indexed with until it is reindexed. To make
-  existing mail searchable under the new rules, keep inbound mail and client traffic held, then:
+  existing mail searchable under the new rules, keep inbound mail and client traffic held, then
+  (Cutover, step 5):
   1. Submit the per-account reindex task (`x:Task/set` creating an `AccountMaintenance` task with
      `maintenanceType` `reindex`) for each account, and record each returned task id.
   2. Wait until every submitted task has finished. A finished maintenance task disappears from
@@ -172,9 +207,10 @@ Other actions:
 
 - **Default roles.** Upstream 1.1 and 1.2 add permissions that default roles created earlier lack
   (passkeys `sysPasskey*`; mail rules `sysMailRule*`; junk e-mail lists `sysBlockedSender*` and
-  `sysSafeSender*`; calendar settings `sysCalendarSettings*`). Start once with
-  `STALWART_UPDATE_ROLE_PERMISSIONS=true`, or add them with the recovery administrator, then
-  remove the variable. Review custom roles separately, in particular `SysQueuedMessageGet` and
+  `sysSafeSender*`; calendar settings `sysCalendarSettings*`). Set
+  `STALWART_UPDATE_ROLE_PERMISSIONS=true` on the `apply` start (Cutover, step 4; a recovery-mode
+  start does not apply it), or add them with the recovery administrator, and remove the variable
+  afterwards. Review custom roles separately, in particular `SysQueuedMessageGet` and
   `FetchAnyBlob`, which reads any blob and is equivalent to operator access to message content.
 - **WebUI.** Upgrade the WebUI to a version compatible with upstream 1.2 (upstream 1.2.0 names
   2.1.1) and check sign-in.
@@ -194,6 +230,9 @@ Other actions:
   account.").
 - **Tell key-account users** that a calendar colour they set over CalDAV under `0.4.0-beta.1` is
   not carried over; they set it again after the upgrade.
+- **Provider-specific notes.** Upstream's [changelog](CHANGELOG.md) also lists notes that apply
+  only to some providers; for example, from 1.1.1 an existing Netcup DNS provider entry needs its
+  CloudDNS API key in the new `apiKey` field.
 - **Outbound lookups.** Upstream's default ASN and GeoIP settings download location databases from
   `github.com/sapics/ip-location-db` at every start and every 24 hours, which tells GitHub the
   server's IP address and user agent. The fork keeps upstream's default. To avoid it, set the
@@ -300,7 +339,8 @@ Microsoft Exchange protocols stay out of the product build.
 
 ### Known limits
 
-- Key accounts do not support working hours or free/busy (issue #110).
+- Key accounts do not support working hours, and a free/busy lookup of a key account by another
+  user returns no periods (issue #110).
 - A key account's open session is not woken by a credential change: an idle IMAP or POP3 session
   keeps its keys in memory until its next command, wake or timeout, and serves nothing before it
   renews (issue #111).
@@ -310,8 +350,11 @@ Microsoft Exchange protocols stay out of the product build.
 - An early exit from startup (a refusal, a vacation `check`, a conflicting `apply`) can end in
   `SIGABRT` instead of its exit status, about once in thirty runs: upstream's background
   ASN/GeoIP download can still be running while the exit-time destructors run (aws-lc issue
-  #3818). It fails safe: the exit is nonzero either way, and nothing is written on a refusal.
-  A shutdown by SIGTERM is unaffected.
+  #3818). A zero exit can be replaced by the abort, never the reverse: a clean `check` that ends
+  in `SIGABRT` printed its summary before it; run it again. A refused `apply` writes no
+  conversion, but the start has already made the writes every start makes (registry defaults,
+  and the role update when `STALWART_UPDATE_ROLE_PERMISSIONS` is set); the next step is a restore
+  (vacation step 3). A shutdown by SIGTERM is unaffected.
 
 ### Rollback
 
@@ -328,7 +371,7 @@ Recorded at publication. Pending now: the two-binary upgrade test on Linux, the 
 qualification and product build, native client verification, and the gates carried over from
 `0.4.0-beta.1`.
 
-## 0.4.0-beta.1 — 2026-11-21
+## 0.4.0-beta.1 — 2026-11-22
 
 Immutable tag: `fork-v0.4.0-beta.1`; GitHub prerelease title `release-0.4.0-beta-1`. A limited
 prerelease that moves the fork to upstream Stalwart `v1.0.3` and adds release 7 (mail search and
