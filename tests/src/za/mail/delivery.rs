@@ -852,7 +852,7 @@ fn subject_rule(
         "isEnabled": true,
         "position": position,
         "conditions": {
-            "matchAll": [{ "@type": "Subject", "operator": "contains", "values": { subject: true } }]
+            "matchAll": { "0": { "@type": "Subject", "operator": "contains", "values": { subject: true } } }
         },
         "actions": actions,
     })
