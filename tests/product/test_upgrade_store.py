@@ -796,5 +796,162 @@ class ProcessTests(Roots):
                                           expected_source="0" * 40)
 
 
+# Copy B's checks (part B1): each failure the plan names must end in a gate failure.
+
+LEAK_REPORT = textwrap.dedent("""\
+    upgrade-store-leak-scan 1
+    cf name=k values=4 scanned=4 unscanned=0 frames=0 lz4=0
+    cf name=p values=10 scanned=10 unscanned=0 frames=6 lz4=0
+    cf name=t values=3 scanned=3 unscanned=0 frames=1 lz4=1
+    hit label=control-mail cf=t keys=0 values=1
+    hit label=control-event cf=p keys=0 values=1
+    end values=17 scanned=17 unscanned=0
+    """)
+LEAK_MARKERS = {"private-mail": "private", "private-event": "private",
+                "control-mail": "control", "control-event": "control"}
+
+
+class CopyBCheckTests(unittest.TestCase):
+    def test_a_refusal_passes(self):
+        upgrade_store.expect_refused((400, {"error": "invalid_grant"}), "a refusal")
+
+    def test_a_refresh_answer_accepted_where_refusal_required_fails(self):
+        for answer in ((200, {"access_token": "a", "token_type": "bearer",
+                              "refresh_token": "r"}),
+                       (400, {"error": "invalid_request"}), (500, {}),
+                       (400, {"error": "invalid_grant", "access_token": "a"})):
+            with self.subTest(answer=answer), self.assertRaises(GateError):
+                upgrade_store.expect_refused(answer, "a refusal")
+
+    def test_a_retry_inside_the_window_returns_the_same_refresh_token(self):
+        first = (200, {"access_token": "a1", "refresh_token": "r1~s"})
+        upgrade_store.expect_retry(first, (200, {"access_token": "a2",
+                                                 "refresh_token": "r1~s"}))
+        for second in ((400, {"error": "invalid_grant"}),
+                       (200, {"access_token": "a2", "refresh_token": "r2~t"}),
+                       (200, {"access_token": "a2"}), (200, {"refresh_token": "r1~s"})):
+            with self.subTest(second=second), self.assertRaises(GateError):
+                upgrade_store.expect_retry(first, second)
+
+    def test_a_grantee_read_after_revocation_fails(self):
+        for read in (403, 404):
+            upgrade_store.expect_grantee_denied(read, 403, "after the revocation")
+        for read, write in ((200, 403), (207, 403), (403, 201), (404, 204), (500, 403)):
+            with self.subTest(read=read, write=write), self.assertRaises(GateError):
+                upgrade_store.expect_grantee_denied(read, write, "after the revocation")
+
+    def test_an_invitation_applied_twice_or_not_at_all_fails(self):
+        upgrade_store.expect_applied_once(["other", "invite"], "invite", "the drain")
+        for uids in ([], ["other"], ["invite", "invite"], ["invite", "other", "invite"]):
+            with self.subTest(uids=uids), self.assertRaises(GateError):
+                upgrade_store.expect_applied_once(uids, "invite", "the drain")
+
+    def test_a_clean_leak_scan_passes(self):
+        report = upgrade_store.parse_leak_report(LEAK_REPORT)
+        summary = upgrade_store.leak_verdict(report, {}, LEAK_MARKERS)
+        self.assertEqual(summary["controls"], {"control-mail": 1, "control-event": 1})
+        self.assertEqual(summary["values"], 17)
+
+    def test_a_leak_scan_that_finds_a_private_marker_fails(self):
+        for line in ("hit label=private-mail cf=p keys=0 values=1",
+                     "hit label=private-event cf=k keys=1 values=0"):
+            text = LEAK_REPORT.replace("end values", line + "\nend values")
+            report = upgrade_store.parse_leak_report(text)
+            with self.subTest(line=line), self.assertRaises(GateError):
+                upgrade_store.leak_verdict(report, {}, LEAK_MARKERS)
+        report = upgrade_store.parse_leak_report(LEAK_REPORT)
+        with self.assertRaises(GateError):
+            upgrade_store.leak_verdict(report, {"private-event": 1}, LEAK_MARKERS)
+
+    def test_a_leak_scan_whose_positive_control_is_missing_fails(self):
+        text = LEAK_REPORT.replace("hit label=control-event cf=p keys=0 values=1\n", "")
+        report = upgrade_store.parse_leak_report(text)
+        with self.assertRaises(GateError):
+            upgrade_store.leak_verdict(report, {}, LEAK_MARKERS)
+        # A control found only in a log is not found in the store.
+        with self.assertRaises(GateError):
+            upgrade_store.leak_verdict(report, {"control-event": 3}, LEAK_MARKERS)
+
+    def test_a_leak_scan_with_unscanned_values_fails(self):
+        text = (LEAK_REPORT
+                .replace("cf name=t values=3 scanned=3 unscanned=0",
+                         "cf name=t values=3 scanned=2 unscanned=1")
+                .replace("hit label=control-mail",
+                         "unscanned cf=t class=encrypted count=1\nhit label=control-mail")
+                .replace("scanned=17 unscanned=0", "scanned=16 unscanned=1"))
+        report = upgrade_store.parse_leak_report(text)
+        with self.assertRaises(GateError):
+            upgrade_store.leak_verdict(report, {}, LEAK_MARKERS)
+
+    def test_malformed_leak_reports_fail(self):
+        for text in ("", LEAK_REPORT.replace("leak-scan 1", "leak-scan 2"),
+                     LEAK_REPORT.replace("end values=17", "end values=18"),
+                     LEAK_REPORT.replace("scanned=17 unscanned=0", "scanned=16 unscanned=0"),
+                     LEAK_REPORT.replace("hit label=control-mail cf=t",
+                                         "hit label=unknown cf=t"),
+                     LEAK_REPORT.replace("hit label=control-mail cf=t",
+                                         "hit label=control-event cf=p"),
+                     LEAK_REPORT + "extra\n",
+                     "\n".join(LEAK_REPORT.splitlines()[:-1]) + "\n"):
+            with self.subTest(text=text), self.assertRaises(GateError):
+                upgrade_store.leak_verdict(upgrade_store.parse_leak_report(text), {},
+                                           LEAK_MARKERS)
+
+    def test_log_hits_are_counted_per_marker(self):
+        with tempfile.TemporaryDirectory() as raw:
+            first, second = Path(raw) / "a.log", Path(raw) / "b.log"
+            first.write_text("x za-upgrade-private-aaaaaaaaaaaa y\n")
+            second.write_text("nothing\n")
+            hits = upgrade_store.scan_logs(
+                [first, second], {"private-mail": "za-upgrade-private-aaaaaaaaaaaa",
+                                  "private-event": "za-upgrade-private-bbbbbbbbbbbb"})
+            self.assertEqual(hits, {"private-mail": 1})
+
+    def test_the_token_record_report_decodes(self):
+        text = ("upgrade-store-tokens 1\nfield153 account=4 grants=1,9\n"
+                "field153 account=5 grants=\nend field153=2\n")
+        self.assertEqual(upgrade_store.parse_tokens(text), {4: [1, 9], 5: []})
+        for bad in (text.replace("field153=2", "field153=3"), text.replace("1,9", "9,1"),
+                    text.replace("tokens 1", "tokens 2"), text + "x\n",
+                    text.replace("account=5", "account=4")):
+            with self.subTest(bad=bad), self.assertRaises(GateError):
+                upgrade_store.parse_tokens(bad)
+
+
+def production_record():
+    accounts = {name: {"address": f"{name}@x.test", "registry": "b", "mail": "b", "number": n}
+                for n, name in enumerate(upgrade_store.PRODUCTION_ACCOUNTS, 7)}
+    return {"accounts": accounts,
+            "keys": {name: {"message": "m", "email_state": "s"}
+                     for name in upgrade_store.PRODUCTION_KEYS},
+            "grants": {kind: {"id": "c", "number": n}
+                       for n, kind in enumerate(upgrade_store.OAUTH_KINDS, 2)},
+            "shared": {"uid": "u", "path": "/p/"}, "invite": {"uid": "i"},
+            "app_password": {"credential_id": 1}, "pins": {"count": 2}}
+
+
+class ProductionRecordTests(unittest.TestCase):
+    def test_a_complete_production_record_passes(self):
+        upgrade_store.validate_production({"production": production_record()})
+
+    def test_a_missing_production_entry_fails(self):
+        for path in (("grants", "inside"), ("invite", "uid"), ("keys", "base-keybeta"),
+                     ("accounts", "base-ordinary"), ("app_password", "credential_id")):
+            record = production_record()
+            del record[path[0]][path[1]]
+            with self.subTest(path=path), self.assertRaises(GateError):
+                upgrade_store.validate_production({"production": record})
+
+    def test_the_token_record_must_hold_exactly_the_named_grants(self):
+        record = {"production": production_record()}
+        owner = record["production"]["accounts"]["base-keyalpha"]["number"]
+        upgrade_store.expect_token_grants(record, {owner: [2, 3, 4]},
+                                          set(upgrade_store.OAUTH_KINDS), "t")
+        upgrade_store.expect_token_grants(record, {owner: [3]}, {"inside"}, "t")
+        for found in ({owner: [2, 3]}, {owner: [3, 4]}, {}, {owner + 1: [3]}):
+            with self.subTest(found=found), self.assertRaises(GateError):
+                upgrade_store.expect_token_grants(record, found, {"inside"}, "t")
+
+
 if __name__ == "__main__":
     unittest.main()

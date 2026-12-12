@@ -18,6 +18,7 @@ same way. Without expected digests and source the run is development evidence on
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime
 import hashlib
 import imaplib
@@ -33,6 +34,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import uuid
 
 HERE = Path(__file__).resolve().parent
@@ -739,6 +741,13 @@ FIXTURE = {
 }
 
 
+def account_record(record, target):
+    """An account of Task 6's fixture, or one of the shared base that Copy B adds."""
+    if target in record["accounts"]:
+        return record["accounts"][target]
+    return record["production"]["accounts"][target]
+
+
 def validate_fixture(record):
     """The recorded fixture holds every id, state and link set the lanes compare with."""
     def need(container, key, where):
@@ -857,6 +866,184 @@ class Inspector:
                f"the inspector exited {result.returncode}: {result.stderr.strip()[:200]}")
         return parse_inspection(result.stdout), result.stdout
 
+    def run_mode(self, mode, state_root, running, extra=()):
+        expect(not running, "an inspection was requested while a server runs on the copy")
+        self.runs += 1
+        scratch = self.scratch_root / f"{mode}-{self.runs:02d}"
+        scratch.mkdir(mode=0o700)
+        try:
+            result = subprocess.run([str(self.path), mode, "--db",
+                                     str(Path(state_root) / "data"), "--scratch",
+                                     str(scratch), *extra], capture_output=True, text=True,
+                                    timeout=1800, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise GateError(f"the inspector failed: {type(error).__name__}") from None
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+        expect(result.returncode == 0,
+               f"the inspector exited {result.returncode}: {result.stderr.strip()[:200]}")
+        return result.stdout
+
+    def tokens(self, state_root, running):
+        raw = self.run_mode("tokens", state_root, running)
+        return parse_tokens(raw), raw
+
+    def leak_scan(self, state_root, running, markers_path):
+        raw = self.run_mode("leak-scan", state_root, running, ("--markers", str(markers_path)))
+        return parse_leak_report(raw), raw
+
+
+TOKENS_FORMAT = "upgrade-store-tokens 1"
+TOKENS_LINE = re.compile(r"^field153 account=(\d+) grants=((?:\d+(?:,\d+)*)?)$")
+TOKENS_END = re.compile(r"^end field153=(\d+)$")
+LEAK_FORMAT = "upgrade-store-leak-scan 1"
+LEAK_FAMILY = re.compile(r"^cf name=(\S+) values=(\d+) scanned=(\d+) unscanned=(\d+) "
+                         r"frames=(\d+) lz4=(\d+)$")
+LEAK_UNSCANNED = re.compile(r"^unscanned cf=(\S+) class=([a-z0-9-]+) count=(\d+)$")
+LEAK_HIT = re.compile(r"^hit label=([a-z0-9-]+) cf=(\S+) keys=(\d+) values=(\d+)$")
+LEAK_END = re.compile(r"^end values=(\d+) scanned=(\d+) unscanned=(\d+)$")
+
+
+def report_lines(text, form, what):
+    lines = text.split("\n")
+    expect(len(lines) >= 3 and lines[-1] == "" and lines[0] == form,
+           f"the {what} report is not in its format")
+    return lines[1:-2], lines[-2]
+
+
+def parse_tokens(text):
+    """The inspector's token-record report: {account: sorted grant ids}."""
+    body, last = report_lines(text, TOKENS_FORMAT, "token record")
+    end = TOKENS_END.match(last)
+    expect(end is not None, "the token record report has no trailer")
+    records = {}
+    for line in body:
+        match = TOKENS_LINE.match(line)
+        expect(match is not None, "the token record report holds an unknown line")
+        account = int(match[1])
+        expect(account not in records, f"the token record report names account {account} twice")
+        grants = [int(grant) for grant in match[2].split(",")] if match[2] else []
+        expect(grants == sorted(set(grants)), "the token record report's grants are not sorted")
+        records[account] = grants
+    expect(len(records) == int(end[1]), "the token record report's trailer does not match")
+    return records
+
+
+def parse_leak_report(text):
+    """The leak scan's report: per column family counts, unscanned classes and hits."""
+    body, last = report_lines(text, LEAK_FORMAT, "leak scan")
+    end = LEAK_END.match(last)
+    expect(end is not None, "the leak scan report has no trailer")
+    families, unscanned, hits = {}, {}, {}
+    for line in body:
+        if match := LEAK_FAMILY.match(line):
+            values, scanned, missed = int(match[2]), int(match[3]), int(match[4])
+            expect(match[1] not in families, f"the leak scan names family {match[1]} twice")
+            expect(scanned + missed == values, f"family {match[1]}'s counts do not add up")
+            families[match[1]] = {"values": values, "scanned": scanned, "unscanned": missed,
+                                  "frames": int(match[5]), "lz4": int(match[6])}
+        elif match := LEAK_UNSCANNED.match(line):
+            key = (match[1], match[2])
+            expect(match[1] in families and key not in unscanned,
+                   "the leak scan reports an unscanned class out of place")
+            unscanned[key] = int(match[3])
+        elif match := LEAK_HIT.match(line):
+            key = (match[1], match[2])
+            expect(match[2] in families and key not in hits,
+                   "the leak scan reports a hit out of place")
+            hits[key] = {"keys": int(match[3]), "values": int(match[4])}
+        else:
+            raise GateError("the leak scan report holds an unknown line")
+    for name, counts in families.items():
+        classes = sum(count for (family, _), count in unscanned.items() if family == name)
+        expect(classes == counts["unscanned"],
+               f"family {name}'s unscanned classes do not match its count")
+    totals = {key: sum(counts[key] for counts in families.values())
+              for key in ("values", "scanned", "unscanned")}
+    expect((totals["values"], totals["scanned"], totals["unscanned"])
+           == (int(end[1]), int(end[2]), int(end[3])),
+           "the leak scan report's trailer does not match its families")
+    return {"families": families, "unscanned": unscanned, "hits": hits, "totals": totals}
+
+
+def leak_verdict(report, log_hits, markers):
+    """The leak gate: no private marker in the store or a log, every positive control found
+    in the store, no unscanned value. `markers` maps each label to private or control."""
+    for (label, _), _ in report["hits"].items():
+        expect(label in markers, f"the leak scan reports an unknown label {label}")
+    for label in log_hits:
+        expect(label in markers, f"the log scan reports an unknown label {label}")
+    found = {}
+    for (label, family), hits in report["hits"].items():
+        found[label] = found.get(label, 0) + hits["keys"] + hits["values"]
+        expect(markers[label] != "private" or not (hits["keys"] or hits["values"]),
+               f"the leak scan found private marker {label} in column family {family} "
+               f"({hits['keys']} keys, {hits['values']} values)")
+    for label, count in log_hits.items():
+        expect(markers[label] != "private" or not count,
+               f"the log scan found private marker {label} in {count} server logs")
+    controls = {label: found.get(label, 0) for label, kind in markers.items()
+                if kind == "control"}
+    expect(controls, "the leak scan has no positive control")
+    for label, count in controls.items():
+        expect(count > 0, f"the leak scan did not find positive control {label} in the store")
+    missed = report["totals"]["unscanned"]
+    expect(missed == 0, f"the leak scan could not read {missed} values: "
+           + ", ".join(f"{family} {kind} {count}"
+                       for (family, kind), count in sorted(report["unscanned"].items())))
+    return {"controls": controls, "values": report["totals"]["values"]}
+
+
+def scan_logs(paths, markers):
+    """Server logs searched as text: {label: number of logs holding its marker}."""
+    hits = {}
+    for path in paths:
+        text = Path(path).read_bytes()
+        for label, marker in markers.items():
+            if marker.encode() in text:
+                hits[label] = hits.get(label, 0) + 1
+    return hits
+
+
+def expect_refused(answer, label):
+    """A token endpoint answer that must be the refusal `invalid_grant`, with no token."""
+    status, body = answer
+    expect(status == 400 and isinstance(body, dict) and body.get("error") == "invalid_grant"
+           and "access_token" not in body and "refresh_token" not in body,
+           f"{label}: the token endpoint answered HTTP {status} "
+           f"{body.get('error') if isinstance(body, dict) else ''} where invalid_grant was "
+           "required")
+
+
+def expect_issued(answer, label):
+    status, body = answer
+    expect(status == 200 and isinstance(body, dict)
+           and isinstance(body.get("access_token"), str) and body["access_token"]
+           and isinstance(body.get("refresh_token"), str) and body["refresh_token"],
+           f"{label}: the token endpoint answered HTTP {status} "
+           f"{body.get('error') if isinstance(body, dict) else ''} where tokens were required")
+    return body
+
+
+def expect_retry(first, second):
+    """A retry of a superseded refresh token inside the window: the same next refresh token
+    (release 6 spec 4.5, step 3) and an access token."""
+    first = expect_issued(first, "the first refresh")
+    second = expect_issued(second, "the retry inside the window")
+    expect(second["refresh_token"] == first["refresh_token"],
+           "the retry inside the window returned another refresh token")
+    return second
+
+
+def expect_grantee_denied(read, write, label):
+    expect(read in (403, 404), f"{label}: the grantee's read answered HTTP {read}")
+    expect(write == 403, f"{label}: the grantee's write answered HTTP {write}")
+
+
+def expect_applied_once(uids, uid, label):
+    count = uids.count(uid)
+    expect(count == 1, f"{label}: the attendee's calendars hold the invitation {count} times")
+
 
 # Evidence.
 
@@ -916,7 +1103,7 @@ class Mail:
         return [(reply[0], reply[1]) for reply in replies]
 
     def account_of(self, target):
-        return self.record["accounts"][target]["mail"]
+        return account_record(self.record, target)["mail"]
 
     def query(self, who, target, condition):
         """Email/query's ids and queryState, or None while keyed search is unavailable."""
@@ -989,6 +1176,8 @@ class Run:
         self.sealed = None
         self.passed = []
         self.lane_roles = None
+        # Copy B's secrets and private markers: process memory only, never the record.
+        self.production = {}
 
     def log(self, line):
         line = self.redactor.sanitize(line)
@@ -1104,6 +1293,7 @@ class Run:
         server.close()
         self.servers.remove(server)
         validate_fixture(self.record)
+        validate_production(self.record)
         # The record of expected ids and per-copy inputs lives beside the seed, never in it.
         record = self.work / "seed" / "record.json"
         record.write_text(json.dumps(public_record(self.record), indent=1, sort_keys=True))
@@ -1136,17 +1326,23 @@ class Run:
         inspection, raw = self.inspector.inspect(self.seed_root, running=False)
         self.evidence.note("seed inspection", report=raw)
         offline = {}
-        for target in KEY_ACCOUNTS:
-            account = self.record["accounts"][target]["number"]
+        for target in (*KEY_ACCOUNTS, *PRODUCTION_KEYS):
+            account = account_record(self.record, target)["number"]
             first = inspection["field152"].get(account)
             links = sorted(inspection["links"].get(account, set()))
             expect(first == 1, f"{target}: the seed's field 152 is not a version 1 manifest")
             expect(links, f"{target}: the seed holds no Principal/document-0 blob link")
             offline[target] = {"first": first, "links": links}
         self.record["offline"] = offline
-        self.log("seed inspection: K1-K3 hold version 1 manifests with "
-                 + ", ".join(str(len(offline[t]["links"])) for t in KEY_ACCOUNTS)
+        self.log("seed inspection: K1-K3 and the shared base's key accounts hold version 1 "
+                 "manifests with "
+                 + ", ".join(str(len(offline[t]["links"])) for t in (*KEY_ACCOUNTS,
+                                                                   *PRODUCTION_KEYS))
                  + " linked blobs")
+        tokens, raw = self.inspector.tokens(self.seed_root, running=False)
+        self.evidence.note("seed token records", report=raw)
+        expect_token_grants(self.record, tokens, set(OAUTH_KINDS), "the seed")
+        self.log("seed inspection: the key owner's token record holds the three seeded grants")
         self.check_seed("after the seed inspection")
 
     def check_seed(self, when):
@@ -1270,7 +1466,7 @@ class LaneContext:
         return inspection
 
     def number(self, target):
-        return self.record["accounts"][target]["number"]
+        return account_record(self.record, target)["number"]
 
 
 # Seed steps (part A). Later parts append their own to SEED_STEPS.
@@ -1421,7 +1617,7 @@ def baseline_probe(lane):
 
 def reindex(lane, targets):
     call = lane.registry("reindex")
-    accounts = {target: lane.record["accounts"][target]["registry"] for target in targets}
+    accounts = {target: account_record(lane.record, target)["registry"] for target in targets}
     tasks, due = create_reindex_tasks(call, accounts, lane.args.hold)
     lane.log(f"{lane.name}: reindex tasks due {due}: "
              + ", ".join(f"{target} {task}" for target, task in tasks.items()))
@@ -1613,6 +1809,807 @@ def lane_cutover(lane):
 
 
 LANES = {"gate": lane_gate, "untouched-v1": lane_untouched, "cutover": lane_cutover}
+
+
+# Copy B (part B1): the seed's additions and the production lane.
+
+OWNER, GRANTEE, PLAIN = (f"base-{name}" for name in (fresh_store.ALPHA, fresh_store.BETA,
+                                                     fresh_store.ORDINARY))
+PRODUCTION_KEYS = (OWNER, GRANTEE)
+PRODUCTION_ACCOUNTS = (PLAIN, OWNER, GRANTEE)
+OAUTH_KINDS = ("normal", "inside", "outside")
+OAUTH_SCOPE = ("urn:ietf:params:oauth:scope:calendars urn:ietf:params:oauth:scope:mail "
+               "offline_access")
+PKCE_CHALLENGE = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+PKCE_VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+JMAP_CALENDARS = ("urn:ietf:params:jmap:core", "urn:ietf:params:jmap:calendars")
+CALENDARS_CAPABILITY = "urn:ietf:params:jmap:calendars"
+INVITE_CALENDAR = "upgrade-invite"
+SHARED_HREF = "upgrade-shared.ics"
+SEEDED_COLOUR = "#5A9E3BFF"
+OWNER_COLOUR = "#2E86C1FF"
+GRANTEE_COLOUR = "#B5651DFF"
+# The target's pending-rotation window (upstream 1.2's refresh retry window; release 6 code
+# map, "refresh steps"), and the margins the harness keeps on either side of it.
+RETRY_WINDOW = 60
+RETRY_INSIDE = 45
+RETRY_OUTSIDE = RETRY_WINDOW + 10
+
+
+def new_marker(kind):
+    return f"za-upgrade-{kind}-{uuid.uuid4().hex[:16]}"
+
+
+def plant(run, label, kind):
+    """A private marker or a positive control, kept in memory and redacted from evidence."""
+    marker = new_marker(kind)
+    run.production.setdefault("markers", {})[label] = marker
+    run.production.setdefault("kinds", {})[label] = kind
+    run.redactor.secret(marker)
+    return marker
+
+
+def event_ics(uid, summary, sequence=0, attendees=()):
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Stalwart fork//upgrade store//EN",
+             "BEGIN:VEVENT", f"UID:{uid}", "DTSTAMP:20261201T000000Z",
+             "DTSTART:20300501T090000Z", "DTEND:20300501T100000Z", f"SUMMARY:{summary}",
+             f"SEQUENCE:{sequence}", *attendees, "END:VEVENT", "END:VCALENDAR", ""]
+    return "\r\n".join(lines)
+
+
+def plain_message(sender, recipient, subject, body):
+    return "\r\n".join([f"From: {sender}", f"To: {recipient}", f"Subject: {subject}",
+                        f"Message-ID: <{uuid.uuid4().hex}@upgrade-store.test>",
+                        "Date: Fri, 11 Dec 2026 09:00:00 +0000", "MIME-Version: 1.0",
+                        "Content-Type: text/plain; charset=utf-8", "", body, ""]).encode()
+
+
+def imap_session(server, auth):
+    connection = imaplib.IMAP4_SSL("127.0.0.1", server.imap_port, ssl_context=tls_context(),
+                                   timeout=60)
+    try:
+        connection.login(*auth)
+    except imaplib.IMAP4.error:
+        connection.shutdown()
+        raise GateError("IMAP login refused") from None
+    return connection
+
+
+def imap_close(connection):
+    try:
+        connection.logout()
+    except (imaplib.IMAP4.error, OSError):
+        pass
+
+
+def imap_append(server, auth, raw, label):
+    connection = imap_session(server, auth)
+    try:
+        status, _ = connection.append("INBOX", None, None, raw)
+        expect(status == "OK", f"{label}: IMAP APPEND answered {status}")
+    finally:
+        imap_close(connection)
+
+
+def bearer(server, path, token, method="GET", body=None, headers=None):
+    headers = {"Authorization": "Bearer " + token, **(headers or {})}
+    return http(server.url + path, method, body, headers, timeout=60)
+
+
+def json_body(raw):
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def token_call(server, fields):
+    """One token endpoint call: its status and JSON object (never echoed)."""
+    status, raw = http(server.url + "/auth/token", "POST", urllib.parse.urlencode(fields),
+                       {"Content-Type": "application/x-www-form-urlencoded"}, timeout=60)
+    return status, json_body(raw)
+
+
+def refresh(run, kind, token):
+    answer = token_call(run.server_now, {"grant_type": "refresh_token",
+                                         "client_id": run.production["clients"][kind],
+                                         "refresh_token": token})
+    for name in ("access_token", "refresh_token"):
+        if isinstance(answer[1].get(name), str):
+            run.redactor.secret(answer[1][name])
+    return answer
+
+
+def sign_in(run, kind, who):
+    """The released sign-in: the password step at /api/auth, then the code exchange."""
+    server = run.server_now
+    client = run.production["clients"][kind]
+    redirect = f"https://example.org/{client}/"
+    query = urllib.parse.urlencode({"response_type": "code", "client_id": client,
+                                    "redirect_uri": redirect, "scope": OAUTH_SCOPE,
+                                    "code_challenge": PKCE_CHALLENGE,
+                                    "code_challenge_method": "S256",
+                                    "state": f"upgrade-store-{kind}"})
+    username, password = run.users[who]
+    status, raw = http(server.url + "/api/auth", "POST", json.dumps({
+        "type": "authCode", "accountName": username, "accountSecret": password,
+        "query": query, "consent": True}), {"Content-Type": "application/json"}, timeout=60)
+    answer = json_body(raw)
+    expect(status == 200 and answer.get("type") == "authenticated"
+           and isinstance(answer.get("location"), str),
+           f"{kind} sign-in: /api/auth answered HTTP {status} {answer.get('type')}")
+    codes = urllib.parse.parse_qs(urllib.parse.urlsplit(answer["location"]).query).get("code")
+    expect(codes and len(codes) == 1, f"{kind} sign-in: the redirect carries no code")
+    run.redactor.secret(codes[0])
+    issued = expect_issued(token_call(server, {
+        "grant_type": "authorization_code", "client_id": client, "redirect_uri": redirect,
+        "code": codes[0], "code_verifier": PKCE_VERIFIER}), f"{kind} sign-in")
+    for name in ("access_token", "refresh_token"):
+        run.redactor.secret(issued[name])
+    return issued
+
+
+def bearer_session(server, token):
+    """The JMAP session as a Bearer token: its HTTP status and calendar account."""
+    status, raw = bearer(server, "/jmap/session", token)
+    account = json_body(raw).get("primaryAccounts", {}).get(CALENDARS_CAPABILITY)
+    return status, account
+
+
+def calendar_events(server, headers, account, label):
+    """Every event of `account` as (uid, title), over JMAP (a calendar call drains first)."""
+    status, raw = http(server.url + "/jmap/", "POST", json.dumps({
+        "using": list(JMAP_CALENDARS),
+        "methodCalls": [
+            ["CalendarEvent/query", {"accountId": account}, "q"],
+            ["CalendarEvent/get", {"accountId": account, "properties": ["uid", "title"],
+                                   "#ids": {"resultOf": "q", "name": "CalendarEvent/query",
+                                            "path": "/ids"}}, "g"]]}),
+        {"Content-Type": "application/json", **headers}, timeout=120)
+    expect(status == 200, f"{label}: JMAP CalendarEvent answered HTTP {status}")
+    replies = json_body(raw).get("methodResponses")
+    expect(isinstance(replies, list) and len(replies) == 2
+           and replies[1][0] == "CalendarEvent/get",
+           f"{label}: JMAP CalendarEvent answered "
+           + (str(replies[-1][1].get("type")) if isinstance(replies, list) and replies
+              and isinstance(replies[-1], list) and len(replies[-1]) > 1 else "nothing"))
+    events = replies[1][1].get("list")
+    expect(isinstance(events, list), f"{label}: CalendarEvent/get returned no list")
+    return [(event.get("uid"), event.get("title") or "") for event in events]
+
+
+def basic_header(auth):
+    return {"Authorization": "Basic " + base64.b64encode(":".join(auth).encode()).decode()}
+
+
+def calendar_account(server, auth):
+    status, raw = http(server.url + "/jmap/session", auth=auth)
+    expect(status == 200, f"the JMAP session answered HTTP {status}")
+    account = json_body(raw).get("primaryAccounts", {}).get(CALENDARS_CAPABILITY)
+    expect(isinstance(account, str), "the JMAP session names no calendar account")
+    return account
+
+
+def colour_of(server, auth, path):
+    status, body = http(server.url + path, "PROPFIND",
+                        fresh_store.propfind(["calendar-color"]),
+                        {"Depth": "0", "Content-Type": "application/xml"}, auth)
+    expect(status == 207, f"PROPFIND of calendar-color answered HTTP {status}")
+    return fresh_store.prop_values(body, ["calendar-color"]).get("calendar-color")
+
+
+def set_colour(server, auth, path, colour, label):
+    status, body = http(server.url + path, "PROPPATCH",
+                        fresh_store.proppatch({"calendar-color": colour}),
+                        {"Content-Type": "application/xml"}, auth)
+    expect(status == 207 and not fresh_store.failed_propstat(body),
+           f"{label}: PROPPATCH of calendar-color answered HTTP {status}")
+
+
+def vault_api(server, auth, endpoint, **fields):
+    """/api/vault/<endpoint> on `server`, as fresh_store's Gate.api does on the writer."""
+    status, body = http(server.url + "/api/vault/" + endpoint, "POST",
+                        json.dumps({"username": auth[0], "password": auth[1], **fields}),
+                        {"Content-Type": "application/json"}, timeout=60)
+    expect(status == 200, f"/api/vault/{endpoint} answered HTTP {status}")
+    data = json_body(body)
+    expect(data, f"/api/vault/{endpoint} returned no object")
+    return data
+
+
+def pin_view(pins):
+    """The pins as the owner set them: address, fingerprint, time and source."""
+    return sorted((pin.get("address"), pin.get("fingerprint"), pin.get("pinned_at"),
+                   pin.get("source")) for pin in pins or [])
+
+
+def registry_grants(server, account_registry):
+    """The account's OAuth grants: {client id: grant id}."""
+    grants = {}
+    for grant in server.objects("OAuthGrant"):
+        if grant.get("accountId") == account_registry:
+            expect(grant.get("clientId") not in grants, "two grants of one client")
+            grants[grant.get("clientId")] = grant["id"]
+    return grants
+
+
+def expect_token_grants(record, tokens, kinds, label):
+    """The key owner's token record (field 153) holds exactly the grants of `kinds`."""
+    production = record["production"]
+    owner = production["accounts"][OWNER]["number"]
+    expected = sorted(production["grants"][kind]["number"] for kind in kinds)
+    found = tokens.get(owner, [])
+    expect(found == expected, f"{label}: the key owner's token record holds grants {found}, "
+           f"expected {expected} ({', '.join(sorted(kinds)) or 'none'})")
+
+
+def validate_production(record):
+    production = record.get("production")
+    expect(isinstance(production, dict), "the seed's record lacks production")
+    for target in PRODUCTION_ACCOUNTS:
+        account = production.get("accounts", {}).get(target, {})
+        for key in ("address", "registry", "mail", "number"):
+            expect(account.get(key) is not None, f"production.accounts.{target}.{key} missing")
+    for target in PRODUCTION_KEYS:
+        keys = production.get("keys", {}).get(target, {})
+        for key in ("message", "email_state"):
+            expect(keys.get(key) is not None, f"production.keys.{target}.{key} missing")
+    for kind in OAUTH_KINDS:
+        grant = production.get("grants", {}).get(kind, {})
+        expect(grant.get("id") and type(grant.get("number")) is int,
+               f"production.grants.{kind} missing")
+    for section, keys in (("shared", ("uid", "path")), ("invite", ("uid",)),
+                          ("app_password", ("credential_id",)), ("pins", ("count",))):
+        for key in keys:
+            expect(production.get(section, {}).get(key) is not None,
+                   f"production.{section}.{key} missing")
+
+
+def seed_production(run):
+    """Copy B's additions under the writer, through real protocols only: private mail of the
+    key accounts, positive controls of the ordinary ones, a pin, the owner's event and colour
+    in the shared calendar with the grant raised to edit, an app password, three browser grants
+    and, last, an invitation the attendee has not drained."""
+    server, base = run.server, run.base
+    run.server_now = server
+    prod = run.production
+    accounts = {}
+    registry = {obj.get("name"): obj for obj in server.objects("Account")
+                if obj.get("domainId") == base.domain_id}
+    for target in PRODUCTION_ACCOUNTS:
+        name = target.removeprefix("base-")
+        expect(name in registry, f"{target}: the registry does not list the account")
+        accounts[target] = {"address": base.user(name)[0], "registry": registry[name]["id"],
+                            "mail": base.mail_ids[name],
+                            "number": decode_id(registry[name]["id"]),
+                            "key": target != PLAIN}
+        expect(decode_id(accounts[target]["mail"]) == accounts[target]["number"],
+               f"{target}: the mail account id and the registry id differ")
+    record = run.record["production"] = {"accounts": accounts}
+
+    # Positive controls: an ordinary account's message and an ordinary account's event.
+    control_mail = plant(run, "control-mail", "control")
+    imap_append(server, run.users[O1], plain_message(
+        f"control@{DOMAIN}", run.users[O1][0], "Upgrade store control",
+        f"Ordinary control {control_mail}."), "O1's control")
+    control_event = plant(run, "control-event", "control")
+    path = base.calendar_path(fresh_store.ORDINARY, fresh_store.PREFS_CALENDAR)
+    status, _ = base.dav(fresh_store.ORDINARY, path + "upgrade-control.ics", "PUT",
+                         event_ics(uuid.uuid4().hex, f"Control {control_event}"),
+                         {"Content-Type": "text/calendar"})
+    expect(status == 201, f"the ordinary control event's PUT answered HTTP {status}")
+    run.log("planted the positive controls: a message of O1 and an event of the base's "
+            "ordinary account")
+
+    # Each key account's private message, appended over IMAP and served by keyed search.
+    keys = record["keys"] = {}
+    prod["subjects"] = {}
+    for target in PRODUCTION_KEYS:
+        token = uuid.uuid4().hex[:12]
+        run.redactor.secret(token)
+        prod["subjects"][target] = token
+        marker = plant(run, f"private-mail-{target.removeprefix('base-')}", "private")
+        imap_append(server, run.users[target], plain_message(
+            run.users[target][0], run.users[target][0], f"Upgrade store sealed {token}",
+            f"Sealed message {marker}."), f"{target}'s private message")
+        (ids, _), unavailable = run.mail.served(target, target, {"subject": token}, 300,
+                                                f"{target} under the writer")
+        expect(len(ids) == 1, f"{target}: the writer's keyed query found {len(ids)} messages")
+        keys[target] = {"message": ids[0], "email_state": run.mail.email_state(target, target),
+                        "unavailable_before_served": unavailable}
+    run.log("appended a private message per key account; keyed search served each")
+
+    # A pin of the owner's, beside the base's two.
+    found = base.api(fresh_store.ALPHA, "contacts/lookup", address=run.users[K1][0])
+    fingerprint = found.get("fingerprint")
+    expect(isinstance(fingerprint, str) and fingerprint, "contacts/lookup gave no fingerprint")
+    pinned = base.api(fresh_store.ALPHA, "contacts/pin", address=run.users[K1][0],
+                      fingerprint=fingerprint)
+    expect(pinned.get("ok") is True, "contacts/pin did not succeed")
+    pins = pin_view(base.api(fresh_store.ALPHA, "contacts").get("pins"))
+    expect(len(pins) == 2, f"the owner holds {len(pins)} pins instead of 2")
+    prod["pins"] = pins
+    record["pins"] = {"count": len(pins)}
+    run.log("pinned K1 for the key owner, who now holds two pins")
+
+    # The owner's event in the shared calendar, its personal colour, and an edit grant.
+    shared = base.calendar_path(fresh_store.ALPHA, fresh_store.SHARED_CALENDAR)
+    uid = uuid.uuid4().hex
+    marker = plant(run, "private-shared", "private")
+    status, _ = base.dav(fresh_store.ALPHA, shared + SHARED_HREF, "PUT",
+                         event_ics(uid, f"Shared {marker}"), {"Content-Type": "text/calendar"})
+    expect(status == 201, f"the owner's shared event PUT answered HTTP {status}")
+    set_colour(server, run.users[OWNER], shared, SEEDED_COLOUR, "the owner's colour")
+    expect(colour_of(server, run.users[OWNER], shared) == SEEDED_COLOUR,
+           "the writer does not read back the owner's colour")
+    base.grant("edit")
+    record["shared"] = {"uid": uid, "path": shared}
+    run.log("the owner's event and colour in the shared calendar; the grantee's grant raised "
+            "to edit")
+
+    # An app password on the key owner, checked by an IMAP login.
+    created = base.api(fresh_store.ALPHA, "app-password", description="Upgrade store client")
+    app_password = created.get("app_password")
+    expect(isinstance(app_password, str) and app_password, "app-password returned no secret")
+    run.redactor.secret(app_password)
+    prod["app_password"] = app_password
+    record["app_password"] = {"credential_id": created.get("credential_id")}
+    imap_close(imap_session(server, (run.users[OWNER][0], app_password)))
+    run.log("created an app password for the key owner; it logs in over IMAP")
+
+    # Three browser grants of the key owner, each through its own client.
+    prod["clients"] = {}
+    for kind in OAUTH_KINDS:
+        client = f"upgrade-store-{kind}"
+        server.create("OAuthClient", {
+            "clientId": client, "redirectUris": {f"https://example.org/{client}/": True},
+            "scopes": {"calendars": True, "mail": True},
+            "grantTypes": {"authorizationCode": True, "refreshToken": True}})
+        prod["clients"][kind] = client
+    prod["tokens"] = {kind: sign_in(run, kind, OWNER) for kind in OAUTH_KINDS}
+    grants = registry_grants(server, accounts[OWNER]["registry"])
+    record["grants"] = {}
+    for kind in OAUTH_KINDS:
+        grant = grants.get(prod["clients"][kind])
+        expect(grant is not None, f"the {kind} sign-in left no grant in the registry")
+        record["grants"][kind] = {"id": grant, "number": decode_id(grant)}
+        status, account = bearer_session(server, prod["tokens"][kind]["access_token"])
+        expect(status == 200 and account, f"the {kind} access token answered HTTP {status}")
+    account = bearer_session(server, prod["tokens"]["normal"]["access_token"])[1]
+    events = calendar_events(server, {"Authorization": "Bearer "
+                                      + prod["tokens"]["normal"]["access_token"]},
+                             account, "the normal grant under the writer")
+    expect((uid, f"Shared {marker}") in events,
+           "the normal grant did not open the owner's shared event under the writer")
+    run.log("three browser grants of the key owner through /api/auth and /auth/token; the "
+            "normal grant opens the shared calendar's event")
+
+    # Last: an invitation from the key owner to the key grantee, not drained. The grantee
+    # makes no keyed calendar request until Copy B.
+    invites = base.calendar_path(fresh_store.ALPHA, INVITE_CALENDAR)
+    status, _ = base.dav(fresh_store.ALPHA, invites, "MKCALENDAR")
+    expect(status == 201, f"MKCALENDAR of the invitation calendar answered HTTP {status}")
+    uid = uuid.uuid4().hex
+    marker = plant(run, "private-invite", "private")
+    organizer = run.users[OWNER][0]
+    attendee = run.users[GRANTEE][0]
+    status, _ = base.dav(fresh_store.ALPHA, invites + "invite.ics", "PUT", event_ics(
+        uid, f"Invitation {marker}", attendees=(
+            f"ORGANIZER:mailto:{organizer}",
+            f"ATTENDEE;PARTSTAT=ACCEPTED:mailto:{organizer}",
+            f"ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:{attendee}")),
+        {"Content-Type": "text/calendar"})
+    expect(status == 201, f"the invitation PUT answered HTTP {status}")
+    status, body = base.dav(fresh_store.ALPHA, invites + "invite.ics")
+    expect(status == 200, f"the organizer's read of the invitation answered HTTP {status}")
+    statuses = re.findall(r"SCHEDULE-STATUS=([0-9.]+)", body.decode(errors="replace"))
+    record["invite"] = {"uid": uid, "schedule_status": statuses}
+    run.log(f"the key owner invited the key grantee; the organizer's copy records schedule "
+            f"status {statuses or 'none'} (observed); the grantee has not drained it")
+
+
+SEED_STEPS.append(("Copy B's additions: controls, private mail, pin, shared event, app "
+                   "password, browser grants and an undrained invitation", seed_production))
+
+
+# Copy B's lane steps.
+
+def vacation_check_copy(lane):
+    """The clean `check` on a copy of the store before the production start (CHANGELOG
+    vacation step 1); a clean check that ends in SIGABRT printed its summary and is rerun
+    (Known limits)."""
+    run = lane.run
+    root = run.work / "lanes" / f"{lane.name}-check"
+    copy_lane(run.seed_root, run.seed_root, root, run.sealed)
+    server = LaneServer(run.args.candidate_binary, root, lane.record, run.admin, run.redactor,
+                        run.work / "server-logs", f"{lane.name}-check")
+    run.servers.append(server)
+    try:
+        for attempt in (1, 2):
+            status, output = server.preflight({"STALWART_CONVERT_LEGACY_VACATION": "check"})
+            summary = vacation_outcome(output, "check")
+            expect(summary["conflicts"] == 0, f"{lane.name}: the check reported {summary}")
+            lane.log(f"{lane.name}: vacation check on a copy (attempt {attempt}): exit "
+                     f"{status}, {summary}")
+            if status == 0:
+                return summary
+            expect(status == -signal.SIGABRT and attempt == 1,
+                   f"{lane.name}: the clean vacation check exited {status}")
+    finally:
+        server.close()
+        run.servers.remove(server)
+        shutil.rmtree(root, ignore_errors=True)
+    raise GateError(f"{lane.name}: the vacation check did not complete")
+
+
+def production_rebuild(lane, target):
+    """A base key account's one keyed rebuild: unavailable until served, its private message,
+    and one cannotCalculateChanges from the writer's state."""
+    keys = lane.record["production"]["keys"][target]
+    token = lane.run.production["subjects"][target]
+    (ids, _), unavailable = lane.mail.served(target, target, {"subject": token},
+                                             lane.args.rebuild_bound, f"{lane.name}: {target}")
+    expect(ids == [keys["message"]], f"{lane.name}: {target}'s first served query returned "
+           f"{ids} instead of the recorded message")
+    state = lane.mail.email_state(target, target)
+    name, result = lane.mail.changes(target, target, keys["email_state"])
+    expect(name == "error" and result.get("type") == "cannotCalculateChanges",
+           f"{lane.name}: {target}'s Email/changes from the writer's state answered {name} "
+           f"{result.get('type')}")
+    lane.log(f"{lane.name}: {target}: served after {unavailable} unavailable answers; the "
+             "writer's state answers cannotCalculateChanges")
+    return state
+
+
+def production_continuity(lane, target, state):
+    """After a restart the first served state still answers Email/changes (Copy B changes
+    these accounts' mail in between, so changes are allowed; a second boundary is not)."""
+    name, result = lane.mail.changes(target, target, state)
+    expect(name == "Email/changes", f"{lane.name}: {target}'s Email/changes from the first "
+           f"served state answered {name} {result.get('type')} after the restart")
+    lane.log(f"{lane.name}: {target}: no second boundary across the restart")
+
+
+def imap_search(connection, criteria, label, bound=120):
+    """UID SEARCH, repeated while a key account's index is not yet current."""
+    deadline = time.monotonic() + bound
+    while True:
+        try:
+            status, data = connection.uid("SEARCH", criteria)
+        except imaplib.IMAP4.error:
+            status, data = "NO", [b""]
+        if status == "OK":
+            return [int(uid) for uid in (data[0] or b"").split()]
+        expect(time.monotonic() < deadline, f"{label}: IMAP SEARCH answered {status}")
+        time.sleep(1)
+
+
+def imap_read_edit(lane, auth, criteria, marker, label):
+    """Search, read and flag one message over IMAP: the read holds `marker`."""
+    connection = imap_session(lane.server, auth)
+    try:
+        status, _ = connection.select("INBOX")
+        expect(status == "OK", f"{label}: IMAP SELECT answered {status}")
+        uids = imap_search(connection, criteria, label)
+        expect(len(uids) == 1, f"{label}: IMAP SEARCH found {len(uids)} messages")
+        status, data = connection.uid("FETCH", str(uids[0]), "(BODY.PEEK[])")
+        raw = b"".join(part[1] for part in data if isinstance(part, tuple))
+        expect(status == "OK" and marker.encode() in raw,
+               f"{label}: IMAP FETCH did not return the message")
+        status, _ = connection.uid("STORE", str(uids[0]), "+FLAGS", "(\\Flagged)")
+        expect(status == "OK", f"{label}: IMAP STORE answered {status}")
+        status, data = connection.uid("FETCH", str(uids[0]), "(FLAGS)")
+        expect(status == "OK" and b"\\Flagged" in b"".join(
+            part if isinstance(part, bytes) else part[0] for part in data if part),
+               f"{label}: the flag did not read back")
+    finally:
+        imap_close(connection)
+
+
+def production_mail(lane):
+    """Ordinary and key read, search, edit and delivery through real clients; the key owner's
+    read and edit use the app password created under the writer."""
+    run, prod = lane.run, lane.run.production
+    imap_read_edit(lane, (run.users[OWNER][0], prod["app_password"]),
+                   f'SUBJECT "{prod["subjects"][OWNER]}"', prod["markers"]["private-mail-keyalpha"],
+                   f"{lane.name}: the key owner with the old app password")
+    imap_read_edit(lane, run.users[O1], 'SUBJECT "Upgrade store control"',
+                   prod["markers"]["control-mail"], f"{lane.name}: O1")
+    lane.log(f"{lane.name}: the old app password reads, searches and flags the key owner's "
+             "private message over IMAP; O1 does the same with its control message")
+    # The key grantee's private message over JMAP, keyed (Basic).
+    target = GRANTEE
+    ids, _ = lane.mail.served(target, target, {"subject": prod["subjects"][target]}, 120,
+                              f"{lane.name}: {target}")[0]
+    status, raw = http(lane.server.url + "/jmap/", "POST", json.dumps({
+        "using": list(JMAP_MAIL), "methodCalls": [["Email/get", {
+            "accountId": lane.mail.account_of(target), "ids": ids,
+            "properties": ["id", "bodyValues", "textBody"], "fetchTextBodyValues": True}, "0"]]}),
+        {"Content-Type": "application/json"}, run.users[target], timeout=60)
+    expect(status == 200 and prod["markers"]["private-mail-keybeta"].encode() in raw,
+           f"{lane.name}: {target}'s keyed Email/get did not return its message")
+    ((name, result),) = lane.mail.calls(target, [("Email/set", {
+        "accountId": lane.mail.account_of(target),
+        "update": {ids[0]: {"keywords/$flagged": True}}})])
+    expect(name == "Email/set" and ids[0] in (result.get("updated") or {}),
+           f"{lane.name}: {target}'s keyword edit answered {name}")
+    lane.log(f"{lane.name}: the key grantee reads and flags its private message over JMAP")
+    # Delivery after the upgrade, to ordinary and key accounts (no private marker: the SMTP
+    # queue keeps the message in the clear until its blob purge).
+    token = uuid.uuid4().hex[:12]
+    recipients = [run.users[target][0] for target in (PLAIN, OWNER, GRANTEE)]
+    sender = run.users[PLAIN]
+    try:
+        with smtplib.SMTP_SSL("127.0.0.1", lane.server.smtp_port, context=tls_context(),
+                              timeout=60) as smtp:
+            smtp.login(*sender)
+            refused = smtp.sendmail(sender[0], recipients, plain_message(
+                sender[0], ", ".join(recipients), f"Upgrade delivery {token}",
+                "Delivered after the upgrade."))
+    except (smtplib.SMTPException, OSError) as error:
+        raise GateError(f"SMTP submission failed: {type(error).__name__}") from None
+    expect(not refused, "SMTP submission refused a recipient")
+    deadline = time.monotonic() + 180
+    while True:
+        found = lane.mail.query("admin", PLAIN, {"subject": token})
+        expect(found is not None, f"{lane.name}: the ordinary account's query was unavailable")
+        if len(found[0]) == 1:
+            break
+        expect(time.monotonic() < deadline,
+               f"{lane.name}: the ordinary account's delivery was not found")
+        time.sleep(1)
+    for target in PRODUCTION_KEYS:
+        while True:
+            (ids, _), _ = lane.mail.served(target, target, {"subject": token}, 180,
+                                           f"{lane.name}: {target}'s delivery")
+            expect(len(ids) <= 1, f"{lane.name}: {target} found {len(ids)} delivered messages")
+            if ids:
+                break
+            expect(time.monotonic() < deadline,
+                   f"{lane.name}: {target}'s keyed search did not find the delivery")
+            time.sleep(1)
+    lane.log(f"{lane.name}: a message delivered after the upgrade is found by the ordinary "
+             "account and by both key accounts' keyed search")
+
+
+def production_invitation(lane):
+    """The old invitation, applied exactly once by the attendee's drain (its first keyed
+    calendar request), and not again by a second one."""
+    run = lane.run
+    uid = lane.record["production"]["invite"]["uid"]
+    marker = run.production["markers"]["private-invite"]
+    account = calendar_account(lane.server, run.users[GRANTEE])
+    for attempt in ("first", "second"):
+        events = calendar_events(lane.server, basic_header(run.users[GRANTEE]), account,
+                                 f"{lane.name}: the attendee's {attempt} calendar request")
+        expect_applied_once([event_uid for event_uid, _ in events], uid,
+                            f"{lane.name}: after the attendee's {attempt} drain")
+        expect((uid, f"Invitation {marker}") in events,
+               f"{lane.name}: the attendee does not read the invitation's title")
+    lane.log(f"{lane.name}: the attendee's drain applied the invitation sealed under the "
+             "writer exactly once; a second request did not apply it again")
+
+
+def production_grants(lane):
+    """The seeded browser grants under the target: a refresh opening the same encrypted
+    calendar, and a retry inside and outside the 60-second pending-rotation window."""
+    run, prod, record = lane.run, lane.run.production, lane.record["production"]
+    run.server_now = lane.server
+    shared_uid = record["shared"]["uid"]
+    shared_title = f"Shared {prod['markers']['private-shared']}"
+    current = prod["current"] = {}
+
+    def opens(token, label):
+        status, account = bearer_session(lane.server, token)
+        expect(status == 200 and account, f"{label}: the access token answered HTTP {status}")
+        events = calendar_events(lane.server, {"Authorization": "Bearer " + token}, account,
+                                 label)
+        expect((shared_uid, shared_title) in events,
+               f"{label}: the access token did not open the owner's shared event")
+
+    refreshed = expect_issued(refresh(run, "normal", prod["tokens"]["normal"]["refresh_token"]),
+                              f"{lane.name}: the normal grant's refresh")
+    opens(refreshed["access_token"], f"{lane.name}: the normal grant's refreshed token")
+    current["normal"] = refreshed
+    lane.log(f"{lane.name}: the normal grant refreshed; its new token opens the shared "
+             "calendar's event sealed under the writer")
+
+    seeded = prod["tokens"]["inside"]["refresh_token"]
+    first = refresh(run, "inside", seeded)
+    rotated = time.monotonic()
+    expect_issued(first, f"{lane.name}: the inside grant's refresh")
+    second = refresh(run, "inside", seeded)
+    elapsed = time.monotonic() - rotated
+    if elapsed >= RETRY_INSIDE:
+        raise HarnessError(f"the retry inside the window took {elapsed:.1f} s")
+    retried = expect_retry(first, second)
+    opens(retried["access_token"], f"{lane.name}: the inside retry's token")
+    current["inside"] = retried
+    lane.log(f"{lane.name}: the inside grant's retry {elapsed:.1f} s after its rotation "
+             "returned the same refresh token; its access token opens the shared event")
+
+    seeded = prod["tokens"]["outside"]["refresh_token"]
+    first = expect_issued(refresh(run, "outside", seeded),
+                          f"{lane.name}: the outside grant's refresh")
+    rotated = time.monotonic()
+    time.sleep(max(0.0, RETRY_OUTSIDE - (time.monotonic() - rotated)))
+    elapsed = time.monotonic() - rotated
+    expect_refused(refresh(run, "outside", seeded),
+                   f"{lane.name}: the outside grant's replay {elapsed:.0f} s after rotation")
+    expect_refused(refresh(run, "outside", first["refresh_token"]),
+                   f"{lane.name}: the outside grant's rotated token after the replay")
+    current["outside"] = first
+    status, _ = bearer_session(lane.server, first["access_token"])
+    expect(status == 401, f"{lane.name}: the replayed grant's access token answered HTTP "
+           f"{status}")
+    grants = registry_grants(lane.server, record["accounts"][OWNER]["registry"])
+    expect(prod["clients"]["outside"] not in grants,
+           f"{lane.name}: the replayed grant is still in the registry")
+    lane.log(f"{lane.name}: the outside grant's replay {elapsed:.0f} s after its rotation was "
+             "refused and deleted the grant: its rotated refresh and access tokens are "
+             "refused")
+
+
+def production_sharing(lane):
+    """The same event edited by the owner and the grantee; the owner's colour set under the
+    writer is lost (decision C6) and set again, and the grantee sets its own."""
+    run, prod, record = lane.run, lane.run.production, lane.record["production"]
+    owner, grantee = run.users[OWNER], run.users[GRANTEE]
+    path, uid = record["shared"]["path"], record["shared"]["uid"]
+    url = lane.server.url + path + SHARED_HREF
+    status, body = http(url, auth=owner)
+    expect(status == 200 and prod["markers"]["private-shared"].encode() in body,
+           f"{lane.name}: the owner's read of the shared event answered HTTP {status}")
+    colour = colour_of(lane.server, owner, path)
+    expect(colour != SEEDED_COLOUR, f"{lane.name}: the owner's calendar colour set under the "
+           "writer is still served; decision C6 records it as lost")
+    lane.log(f"{lane.name}: the owner's colour set under the writer is not served (C6); "
+             f"served value {colour or 'none'}")
+    owner_edit = plant(run, "private-owner-edit", "private")
+    status, _ = http(url, "PUT", event_ics(uid, f"Owner edit {owner_edit}", 1),
+                     {"Content-Type": "text/calendar"}, owner)
+    expect(status in (200, 204), f"{lane.name}: the owner's edit answered HTTP {status}")
+    status, body = http(url, auth=grantee)
+    expect(status == 200 and owner_edit.encode() in body,
+           f"{lane.name}: the grantee's read of the owner's edit answered HTTP {status}")
+    grantee_edit = plant(run, "private-grantee-edit", "private")
+    status, _ = http(url, "PUT", event_ics(uid, f"Grantee edit {grantee_edit}", 2),
+                     {"Content-Type": "text/calendar"}, grantee)
+    expect(status in (200, 204), f"{lane.name}: the grantee's edit answered HTTP {status}")
+    status, body = http(url, auth=owner)
+    expect(status == 200 and grantee_edit.encode() in body,
+           f"{lane.name}: the owner's read of the grantee's edit answered HTTP {status}")
+    set_colour(lane.server, owner, path, OWNER_COLOUR, f"{lane.name}: the owner's colour")
+    set_colour(lane.server, grantee, path, GRANTEE_COLOUR, f"{lane.name}: the grantee's colour")
+    expect(colour_of(lane.server, owner, path) == OWNER_COLOUR,
+           f"{lane.name}: the owner's colour did not read back")
+    expect(colour_of(lane.server, grantee, path) == GRANTEE_COLOUR,
+           f"{lane.name}: the grantee's colour did not read back")
+    pins = pin_view(vault_api(lane.server, owner, "contacts").get("pins"))
+    expect(pins == prod["pins"], f"{lane.name}: the owner's pins changed")
+    lane.log(f"{lane.name}: owner and grantee edited the same event in turn; each colour is "
+             "its own; the owner's pins are unchanged")
+
+
+def production_revoke(lane):
+    """Sharing revoked and the normal grant revoked, before the restart."""
+    run, prod = lane.run, lane.run.production
+    changed = vault_api(lane.server, run.users[OWNER], "shares/revoke",
+                        calendar=fresh_store.SHARED_CALENDAR, address=run.users[GRANTEE][0])
+    expect(changed.get("ok") is True and changed.get("changed") is True,
+           f"{lane.name}: shares/revoke did not change access")
+    status, _ = http(lane.server.url + "/auth/revoke", "POST", urllib.parse.urlencode({
+        "client_id": prod["clients"]["normal"],
+        "token": prod["current"]["normal"]["refresh_token"]}),
+        {"Content-Type": "application/x-www-form-urlencoded"}, timeout=60)
+    expect(status == 200, f"{lane.name}: the grant revocation answered HTTP {status}")
+    lane.log(f"{lane.name}: revoked the share and the normal grant")
+
+
+def production_after_restart(lane):
+    run, prod, record = lane.run, lane.run.production, lane.record["production"]
+    run.server_now = lane.server
+    grantee = run.users[GRANTEE]
+    url = lane.server.url + record["shared"]["path"]
+    read, _ = http(url + SHARED_HREF, auth=grantee)
+    write, _ = http(url + f"denied-{uuid.uuid4().hex}.ics", "PUT",
+                    event_ics(uuid.uuid4().hex, "Denied write"),
+                    {"Content-Type": "text/calendar"}, grantee)
+    expect_grantee_denied(read, write, f"{lane.name}: after the revocation and restart")
+    for kind in ("normal", "outside"):
+        expect_refused(refresh(run, kind, prod["current"][kind]["refresh_token"]),
+                       f"{lane.name}: the {kind} grant's refresh after the restart")
+    status, _ = bearer_session(lane.server, prod["current"]["normal"]["access_token"])
+    expect(status == 401, f"{lane.name}: the revoked grant's access token answered HTTP "
+           f"{status}")
+    kept = expect_issued(refresh(run, "inside", prod["current"]["inside"]["refresh_token"]),
+                         f"{lane.name}: the inside grant's refresh after the restart")
+    status, _ = bearer_session(lane.server, kept["access_token"])
+    expect(status == 200, f"{lane.name}: the kept grant's access token answered HTTP {status}")
+    grants = registry_grants(lane.server, record["accounts"][OWNER]["registry"])
+    ours = {client: grant for client, grant in grants.items()
+            if client in prod["clients"].values()}
+    expect(ours == {prod["clients"]["inside"]: record["grants"]["inside"]["id"]},
+           f"{lane.name}: the registry holds the owner's grants {sorted(ours)}")
+    lane.log(f"{lane.name}: after the restart the grantee is denied, the revoked and replayed "
+             "grants are refused, and the registry and the token endpoint keep only the inside "
+             "grant")
+
+
+def production_leak_scan(lane):
+    """The stopped copy and every server log, searched for the private markers, with the
+    ordinary positive controls."""
+    run, prod = lane.run, lane.run.production
+    markers_path = run.work / "markers.txt"
+    descriptor = os.open(markers_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w") as out:
+        for label, marker in prod["markers"].items():
+            out.write(f"{label} {marker}\n")
+    try:
+        report, raw = run.inspector.leak_scan(lane.server.directory,
+                                              lane.server.child is not None, markers_path)
+    finally:
+        markers_path.unlink()
+    run.evidence.note(f"{lane.name}: leak scan", report=raw)
+    logs = sorted(path for path in (run.work / "server-logs").iterdir() if path.is_file())
+    log_hits = scan_logs(logs, prod["markers"])
+    summary = leak_verdict(report, log_hits, prod["kinds"])
+    families = ", ".join(f"{name} {counts['values']}"
+                         for name, counts in sorted(report["families"].items())
+                         if counts["values"])
+    hits = ", ".join(f"{label} in {family} ({counts['keys']} keys, {counts['values']} values)"
+                     for (label, family), counts in sorted(report["hits"].items()))
+    lane.log(f"{lane.name}: leak scan: {summary['values']} values read, none unscanned "
+             f"({families}); private markers {len(prod['kinds']) - len(summary['controls'])}, "
+             f"none found in the store or in {len(logs)} server logs; controls found: {hits}")
+    lane.record.setdefault("observations", {})[f"{lane.name} leak scan"] = {
+        "families": report["families"], "hits": {f"{label} {family}": counts for
+                                                 (label, family), counts in report["hits"].items()},
+        "logs": len(logs)}
+
+
+def lane_production(lane):
+    """Copy B: every CUTOVER check, in the production order, plus the clients' checks."""
+    run, record = lane.run, lane.record["production"]
+    vacation_check_copy(lane)
+    lane.start(STALWART_CONVERT_LEGACY_VACATION="apply",
+               STALWART_UPDATE_ROLE_PERMISSIONS="true")
+    reindex(lane, (O1, *KEY_ACCOUNTS, *PRODUCTION_ACCOUNTS))
+    positive_control(lane)
+    lane.stop()
+    inspection = lane.inspect()
+    for target in (*KEY_ACCOUNTS, *PRODUCTION_KEYS):
+        expect_reset(lane, inspection, target)
+    lane.log(f"{lane.name}: offline: every key account's field 152 and version 1 links are "
+             "gone after the operator's reindex")
+    lane.start()
+    states = {target: keyed_rebuild(lane, target) for target in KEY_ACCOUNTS}
+    production = {target: production_rebuild(lane, target) for target in PRODUCTION_KEYS}
+    production_mail(lane)
+    production_invitation(lane)
+    production_grants(lane)
+    production_sharing(lane)
+    production_revoke(lane)
+    lane.restart()
+    production_after_restart(lane)
+    for target, state in states.items():
+        continuity(lane, target, state)
+    for target, state in production.items():
+        production_continuity(lane, target, state)
+    lane.stop()
+    inspection = lane.inspect()
+    for target in (*KEY_ACCOUNTS, *PRODUCTION_KEYS):
+        expect_rebuilt(lane, inspection, target)
+    tokens, raw = run.inspector.tokens(lane.server.directory, running=False)
+    run.evidence.note(f"{lane.name}: token records", report=raw)
+    expect_token_grants(lane.record, tokens, {"inside"}, f"{lane.name} offline")
+    lane.log(f"{lane.name}: offline: every key account holds a version 2 manifest without its "
+             "version 1 links; the key owner's token record holds only the inside grant")
+    production_leak_scan(lane)
+
+
+LANES["production"] = lane_production
 
 
 def lane_list(text):
