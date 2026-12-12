@@ -16,7 +16,9 @@
 //! - SST files (`*.sst`): every RocksDB LZ4 block at any offset (a varint32 decoded size, then
 //!   an LZ4 block body that decodes to exactly that size). A block followed by RocksDB's
 //!   compression-type byte for LZ4 (4) is a confirmed block: its span of the file is covered
-//!   by its decoded form.
+//!   by its decoded form. The probe does not walk the block index, so a file whose table
+//!   properties (`rocksdb.compression`) name a codec other than LZ4 or none, or whose footer or
+//!   properties do not parse, is unscanned (`sst-compression`, `sst-format`).
 //! - Blob files (`*.blob`): parsed as RocksDB's blob log (header, records, footer). Each
 //!   record's value is decoded with the file's compression (none or LZ4, as an SST block); a
 //!   value that does not decode is unscanned. A file that does not parse is unscanned and is
@@ -28,13 +30,17 @@
 //!   leak scan's depth) and each LZ4 body with a little-endian `u32` size prefix (the blob
 //!   codec's and the LZ4 archive's form).
 //!
-//! A zstd frame magic whose frame does not decode is unscanned, unless it lies in the stored
+//! A zstd frame magic whose frame does not decode is unscanned when its frame header is
+//! plausible (`Decoder::plausible_frame`: the reserved bit clear, the dictionary id absent or
+//! one the server ships), unless it lies in the stored
 //! bytes of a span a confirmed block or a parsed log covers (the decoded form holds it), or in
 //! a form that was decoded opportunistically: an unconfirmed LZ4 block or a size-prefixed LZ4
 //! body found by probing. Those probes decode random bytes now and then, and what they decode
 //! is searched for markers, but a truncated frame in it proves nothing. The gate fails on any
 //! unscanned count. Random bytes outside a covered span hold the four-byte magic with a
-//! probability of about 2^-32 per offset, which the gate then reports as unscanned.
+//! probability of about 2^-32 per offset, and about one in eight of those has a plausible
+//! header, which the gate then reports as unscanned. A frame that decodes at the depth limit
+//! and holds a plausible frame of its own is unscanned (`depth`).
 
 use crate::leak::{Decoder, Marker};
 use std::collections::{BTreeMap, BTreeSet};
@@ -54,6 +60,20 @@ const BLOB_HEADER: usize = 30;
 const BLOB_RECORD_HEADER: usize = 32;
 const BLOB_FOOTER: usize = 32;
 const MAX_DEPTH: usize = 3;
+/// A block-based table's footer (`FooterBuilder::Build`, `table/format.cc`): checksum type,
+/// a 40-byte part 2, format version (`u32`) and magic (`u64`), little-endian.
+const FOOTER_LEN: usize = 53;
+const BLOCK_BASED_MAGIC: u64 = 0x88e2_41b7_85f4_cff7;
+/// Part 2's first bytes from format version 6 (`kExtendedMagic`).
+const EXTENDED_MAGIC: [u8; 4] = [0x3e, 0x00, 0x7a, 0x00];
+/// A block's trailer: compression type and checksum.
+const BLOCK_TRAILER: usize = 5;
+/// A block footer's restart count, its hash-index bit (31) masked; any other bit above it is a
+/// format this reader does not know (`DataBlockFooter`, `table/block_based/data_block_footer.cc`).
+const HASH_INDEX_BIT: u32 = 1 << 31;
+const MAX_RESTARTS: u32 = (1 << 28) - 1;
+const PROPERTIES_BLOCK: &[u8] = b"rocksdb.properties";
+const COMPRESSION_PROPERTY: &[u8] = b"rocksdb.compression";
 
 /// A byte range of a file: start, end.
 pub type Span = (usize, usize);
@@ -250,7 +270,10 @@ pub fn blob_values(data: &[u8]) -> Result<(u8, Vec<Span>), &'static str> {
     if magic != BLOB_MAGIC || data.len() < BLOB_HEADER {
         return Err("blob-format");
     }
-    let compression = data[12];
+    // The header (`BlobLogHeader::EncodeTo`, `db/blob/blob_log_format.cc`): magic, version
+    // and column family id (`u32` each), then the flags byte (offset 12, `has_ttl`), then the
+    // compression byte (offset 13), then the expiration range.
+    let compression = data[13];
     if compression != NO_COMPRESSION && compression != LZ4_COMPRESSION {
         return Err("blob-codec");
     }
@@ -278,6 +301,115 @@ pub fn blob_values(data: &[u8]) -> Result<(u8, Vec<Span>), &'static str> {
         at = stop;
     }
     Ok((compression, values))
+}
+
+fn varint64(src: &[u8], at: usize) -> Option<(u64, usize)> {
+    let mut value = 0u64;
+    for (shift, index) in (at..at + 10).enumerate() {
+        let byte = *src.get(index)?;
+        value |= ((byte & 0x7f) as u64) << (7 * shift);
+        if byte & 0x80 == 0 {
+            return Some((value, index + 1));
+        }
+    }
+    None
+}
+
+/// The entries of an uncompressed block (`BlockBuilder`): key (prefix-shared with the one
+/// before) and value, then the restart offsets and their count.
+fn block_entries(block: &[u8]) -> Option<Vec<(Vec<u8>, &[u8])>> {
+    let packed = u32::from_le_bytes(block.get(block.len().checked_sub(4)?..)?.try_into().ok()?)
+        & !HASH_INDEX_BIT;
+    if packed == 0 || packed > MAX_RESTARTS {
+        return None;
+    }
+    let restarts = block.len().checked_sub(4 + 4 * packed as usize)?;
+    let (mut entries, mut key, mut at) = (Vec::new(), Vec::new(), 0);
+    while at < restarts {
+        let (shared, next) = varint32(block, at)?;
+        let (unshared, next) = varint32(block, next)?;
+        let (length, next) = varint32(block, next)?;
+        let delta = next.checked_add(unshared)?;
+        let end = delta.checked_add(length)?;
+        if shared > key.len() || end > restarts {
+            return None;
+        }
+        key.truncate(shared);
+        key.extend_from_slice(&block[next..delta]);
+        entries.push((key.clone(), &block[delta..end]));
+        at = end;
+    }
+    Some(entries)
+}
+
+/// The uncompressed block a handle (`varint64` offset and size) names, its trailer's type
+/// byte checked.
+fn uncompressed_block(data: &[u8], offset: usize, size: usize) -> Option<&[u8]> {
+    let end = offset.checked_add(size)?;
+    (*data.get(end)? == NO_COMPRESSION && end + BLOCK_TRAILER <= data.len())
+        .then(|| &data[offset..end])
+}
+
+/// Whether every block of an SST is compressed with a codec the probe reads, from its table
+/// properties: `Ok` when the `rocksdb.compression` property names LZ4 or no compression only.
+/// From format version 7 the property is `<compression manager>;<types>;...`, the types used
+/// (no compression left out) as two uppercase hex digits each (`PostPopulateCompressionProperties`,
+/// `table/block_based/block_based_table_builder.cc`); before it, a legacy name. `sst-format` when
+/// the footer, the metaindex or the properties block does not parse, `sst-compression` when
+/// another codec is named or none is.
+pub fn sst_compression(data: &[u8]) -> Result<(), &'static str> {
+    let format = "sst-format";
+    let footer = data.len().checked_sub(FOOTER_LEN).ok_or(format)?;
+    let magic = u64::from_le_bytes(data[data.len() - 8..].try_into().unwrap());
+    let version = u32::from_le_bytes(data[data.len() - 12..data.len() - 8].try_into().unwrap());
+    if magic != BLOCK_BASED_MAGIC {
+        return Err(format);
+    }
+    let metaindex = if version >= 6 {
+        if data[footer + 1..footer + 5] != EXTENDED_MAGIC {
+            return Err(format);
+        }
+        let size = u32::from_le_bytes(data[footer + 13..footer + 17].try_into().unwrap()) as usize;
+        let offset = footer
+            .checked_sub(BLOCK_TRAILER)
+            .and_then(|end| end.checked_sub(size))
+            .ok_or(format)?;
+        uncompressed_block(data, offset, size)
+    } else {
+        varint64(data, footer + 1).and_then(|(offset, next)| {
+            let (size, _) = varint64(data, next)?;
+            uncompressed_block(data, offset as usize, size as usize)
+        })
+    }
+    .ok_or(format)?;
+    let handle = block_entries(metaindex)
+        .ok_or(format)?
+        .into_iter()
+        .find(|(key, _)| key == PROPERTIES_BLOCK)
+        .ok_or(format)?
+        .1;
+    let (offset, next) = varint64(handle, 0).ok_or(format)?;
+    let (size, _) = varint64(handle, next).ok_or(format)?;
+    let properties = uncompressed_block(data, offset as usize, size as usize).ok_or(format)?;
+    let entries = block_entries(properties).ok_or(format)?;
+    let value = entries
+        .iter()
+        .find(|(key, _)| key == COMPRESSION_PROPERTY)
+        .ok_or("sst-compression")?
+        .1;
+    let value = std::str::from_utf8(value).map_err(|_| "sst-compression")?;
+    let readable = if version >= 7 {
+        let mut fields = value.split(';');
+        let (_, types) = (fields.next(), fields.next().ok_or("sst-compression")?);
+        types.len() % 2 == 0
+            && types
+                .as_bytes()
+                .chunks(2)
+                .all(|pair| pair == b"04" || pair == b"00")
+    } else {
+        value == "LZ4" || value == "NoCompression"
+    };
+    readable.then_some(()).ok_or("sst-compression")
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -328,11 +460,13 @@ impl Visit<'_> {
                     self.search(&decoded);
                     if depth < MAX_DEPTH {
                         self.frames(&decoded, depth + 1, counts, &|_| false);
+                    } else if counts && self.decoder.holds_frame(&decoded) {
+                        *self.unscanned.entry("depth").or_default() += 1;
                     }
                     at = start + size;
                 }
                 Err(_) => {
-                    if counts && !covered(start) {
+                    if counts && !covered(start) && self.decoder.plausible_frame(&view[start..]) {
                         *self.unscanned.entry("zstd").or_default() += 1;
                     }
                     at = start + 1;
@@ -436,7 +570,12 @@ impl RawScan {
         visit.search(data);
         let mut covered: Vec<Span> = Vec::new();
         match kind {
-            Kind::Sst => covered = visit.blocks(data, true),
+            Kind::Sst => {
+                if let Err(class) = sst_compression(data) {
+                    *visit.unscanned.entry(class).or_default() += 1;
+                }
+                covered = visit.blocks(data, true);
+            }
             Kind::Blob => match blob_values(data) {
                 Ok((compression, values)) => {
                     for (start, end) in values {
@@ -579,6 +718,40 @@ mod tests {
         block
     }
 
+    /// A block-based table's tail as RocksDB 11.8 writes it at format version 7: a properties
+    /// block holding `rocksdb.compression`, the metaindex naming it, and the footer.
+    fn table(mut data: Vec<u8>, compression: &str) -> Vec<u8> {
+        fn block(entries: &[(&[u8], Vec<u8>)]) -> Vec<u8> {
+            let mut out = Vec::new();
+            for (key, value) in entries {
+                out.push(0);
+                out.extend_from_slice(&varint(key.len()));
+                out.extend_from_slice(&varint(value.len()));
+                out.extend_from_slice(key);
+                out.extend_from_slice(value);
+            }
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out
+        }
+        let properties = block(&[(COMPRESSION_PROPERTY, compression.as_bytes().to_vec())]);
+        let mut handle = varint(data.len());
+        handle.extend_from_slice(&varint(properties.len()));
+        data.extend_from_slice(&properties);
+        data.extend_from_slice(&[0; BLOCK_TRAILER]);
+        let metaindex = block(&[(PROPERTIES_BLOCK, handle)]);
+        data.extend_from_slice(&metaindex);
+        data.extend_from_slice(&[0; BLOCK_TRAILER]);
+        data.push(1);
+        data.extend_from_slice(&EXTENDED_MAGIC);
+        data.extend_from_slice(&[0; 8]);
+        data.extend_from_slice(&(metaindex.len() as u32).to_le_bytes());
+        data.extend_from_slice(&[0; 24]);
+        data.extend_from_slice(&7u32.to_le_bytes());
+        data.extend_from_slice(&BLOCK_BASED_MAGIC.to_le_bytes());
+        data
+    }
+
     fn scan(name: &str, data: &[u8]) -> RawScan {
         let mut scan = RawScan::default();
         scan.add(&Decoder::new().unwrap(), &markers(), name, data);
@@ -621,7 +794,7 @@ mod tests {
         // The compressed block holds the marker as a literal, but not the whole text.
         assert!(find(&block, &inner).is_none());
         data.extend_from_slice(&block);
-        let scan = scan("000012.sst", &data);
+        let scan = scan("000012.sst", &table(data, ";04;"));
         assert!(scan.kinds[&Kind::Sst].lz4 >= 1);
         assert!(scan.kinds[&Kind::Sst].frames >= 1);
         assert_eq!(hit(&scan, "control-one", Kind::Sst), 1);
@@ -646,7 +819,7 @@ mod tests {
     fn an_undecodable_frame_outside_a_block_is_unscanned() {
         let mut data = frame(&text(PRIVATE));
         data.truncate(data.len() / 2);
-        let scan = scan("000013.sst", &data);
+        let scan = scan("000013.sst", &table(data, ";04;"));
         assert_eq!(unscanned(&scan, Kind::Sst), 1);
         assert_eq!(hit(&scan, "private-one", Kind::Sst), 0);
         assert!(
@@ -662,7 +835,7 @@ mod tests {
         let mut inner = b"x".repeat(32);
         inner.extend_from_slice(&frame(&text(PRIVATE)));
         let data = sst_block(&inner, LZ4_COMPRESSION);
-        let scan = scan("000014.sst", &data);
+        let scan = scan("000014.sst", &table(data, ";04;"));
         assert_eq!(unscanned(&scan, Kind::Sst), 0);
         assert_eq!(hit(&scan, "private-one", Kind::Sst), 1);
     }
@@ -674,7 +847,7 @@ mod tests {
         let mut inner = b"y".repeat(24);
         inner.extend_from_slice(&broken);
         let data = sst_block(&inner, LZ4_COMPRESSION);
-        let scan = scan("000015.sst", &data);
+        let scan = scan("000015.sst", &table(data, ";04;"));
         assert!(unscanned(&scan, Kind::Sst) >= 1);
     }
 
@@ -736,44 +909,179 @@ mod tests {
         assert_eq!(unscanned(&scan, Kind::Manifest), 1);
     }
 
-    fn blob_file(compression: u8, values: &[Vec<u8>]) -> Vec<u8> {
-        let mut out = BLOB_MAGIC.to_le_bytes().to_vec();
-        out.extend_from_slice(&1u32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.push(compression);
-        out.push(0);
-        out.extend_from_slice(&[0; 16]);
-        for value in values {
-            let key = b"blob-key";
-            out.extend_from_slice(&(key.len() as u64).to_le_bytes());
-            out.extend_from_slice(&(value.len() as u64).to_le_bytes());
-            out.extend_from_slice(&[0; 16]);
-            out.extend_from_slice(key);
-            out.extend_from_slice(value);
+    /// The files of a store the `rocksdb` crate wrote with `configure`, holding `values`,
+    /// flushed: each file's name and bytes.
+    fn real_files(
+        name: &str,
+        configure: impl FnOnce(&mut rocksdb::Options),
+        values: &[Vec<u8>],
+    ) -> Vec<(String, Vec<u8>)> {
+        let dir = std::env::temp_dir().join(format!(
+            "upgrade-store-inspector-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let mut options = rocksdb::Options::default();
+            options.create_if_missing(true);
+            configure(&mut options);
+            let db = rocksdb::DB::open(&options, &dir).unwrap();
+            for (index, value) in values.iter().enumerate() {
+                db.put(format!("key-{index:04}"), value).unwrap();
+            }
+            db.flush().unwrap();
         }
-        out.extend_from_slice(&BLOB_MAGIC.to_le_bytes());
-        out.extend_from_slice(&(values.len() as u64).to_le_bytes());
-        out.extend_from_slice(&[0; 20]);
-        out
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            files.push((name, std::fs::read(entry.path()).unwrap()));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        files.sort();
+        files
+    }
+
+    /// A value whose LZ4 form cannot hold `marker` whole: the marker's prefix occurs first, so
+    /// the compressor encodes the marker's own occurrence as a match.
+    fn split_text(marker: &str) -> Vec<u8> {
+        let mut value = marker.as_bytes()[..marker.len() - 4].to_vec();
+        value.extend_from_slice(b"|");
+        value.extend_from_slice(&text(marker));
+        value
+    }
+
+    fn of_kind(files: &[(String, Vec<u8>)], kind: Kind) -> Vec<&(String, Vec<u8>)> {
+        files
+            .iter()
+            .filter(|(name, _)| Kind::of(name) == kind)
+            .collect()
     }
 
     #[test]
-    fn blob_file_values_are_decoded() {
-        let mut value = varint(text(PRIVATE).len());
-        value.extend_from_slice(&lz4_flex::block::compress(&text(PRIVATE)));
-        let data = blob_file(LZ4_COMPRESSION, &[value, b"\x01\x02".to_vec()]);
-        let (compression, values) = blob_values(&data).unwrap();
-        assert_eq!((compression, values.len()), (LZ4_COMPRESSION, 2));
-        let scan = scan("000030.blob", &data);
-        assert_eq!(hit(&scan, "private-one", Kind::Blob), 1);
-        // The second value is not an LZ4 value.
+    fn blob_files_written_by_rocksdb_are_decoded() {
+        use rocksdb::DBCompressionType;
+        for (name, compression, code) in [
+            ("blob-lz4", DBCompressionType::Lz4, LZ4_COMPRESSION),
+            ("blob-none", DBCompressionType::None, NO_COMPRESSION),
+        ] {
+            let files = real_files(
+                name,
+                |options| {
+                    options.set_enable_blob_files(true);
+                    options.set_min_blob_size(0);
+                    options.set_blob_compression_type(compression);
+                },
+                &[split_text(PRIVATE), split_text(CONTROL)],
+            );
+            let blobs = of_kind(&files, Kind::Blob);
+            assert_eq!(blobs.len(), 1, "{name}");
+            let (file, data) = blobs[0];
+            let (read, values) = blob_values(data).unwrap();
+            assert_eq!((read, values.len()), (code, 2), "{name}");
+            if code == LZ4_COMPRESSION {
+                assert!(
+                    find(data, PRIVATE.as_bytes()).is_none(),
+                    "{name}: stored whole"
+                );
+            }
+            let scan = scan(file, data);
+            assert_eq!(hit(&scan, "private-one", Kind::Blob), 1, "{name}");
+            assert_eq!(hit(&scan, "control-one", Kind::Blob), 1, "{name}");
+            assert_eq!(unscanned(&scan, Kind::Blob), 0, "{name}");
+            if code == LZ4_COMPRESSION {
+                // A value whose decoded size no longer matches its body is unscanned.
+                let mut broken = data.clone();
+                broken[values[0].0] ^= 0x01;
+                let scan = self::scan(file, &broken);
+                assert_eq!(
+                    scan.kinds[&Kind::Blob].unscanned.get("blob-lz4"),
+                    Some(&1),
+                    "{name}"
+                );
+            }
+        }
+        let scan = scan("000032.blob", b"not a blob file at all");
         assert_eq!(unscanned(&scan, Kind::Blob), 1);
-        let plain = blob_file(NO_COMPRESSION, &[text(CONTROL)]);
-        let scan = self::scan("000031.blob", &plain);
-        assert_eq!(hit(&scan, "control-one", Kind::Blob), 1);
-        assert_eq!(unscanned(&scan, Kind::Blob), 0);
-        let scan = self::scan("000032.blob", b"not a blob file at all");
-        assert_eq!(unscanned(&scan, Kind::Blob), 1);
+    }
+
+    #[test]
+    fn sst_files_are_unscanned_unless_their_compression_is_read() {
+        use rocksdb::DBCompressionType;
+        for (name, compression, readable) in [
+            ("sst-lz4", DBCompressionType::Lz4, true),
+            ("sst-none", DBCompressionType::None, true),
+            ("sst-zstd", DBCompressionType::Zstd, false),
+            ("sst-snappy", DBCompressionType::Snappy, false),
+        ] {
+            let values: Vec<Vec<u8>> = (0..64)
+                .map(|index| {
+                    let mut value = split_text(if index == 7 { PRIVATE } else { CONTROL });
+                    value.extend_from_slice(format!("{index}").as_bytes());
+                    value
+                })
+                .collect();
+            let files = real_files(
+                name,
+                |options| options.set_compression_type(compression),
+                &values,
+            );
+            let ssts = of_kind(&files, Kind::Sst);
+            assert_eq!(ssts.len(), 1, "{name}");
+            let (file, data) = ssts[0];
+            assert_eq!(
+                sst_compression(data),
+                if readable {
+                    Ok(())
+                } else {
+                    Err("sst-compression")
+                },
+                "{name}"
+            );
+            let scan = scan(file, data);
+            if readable {
+                assert_eq!(unscanned(&scan, Kind::Sst), 0, "{name}");
+                assert_eq!(hit(&scan, "private-one", Kind::Sst), 1, "{name}");
+            } else {
+                assert_eq!(
+                    scan.kinds[&Kind::Sst].unscanned.get("sst-compression"),
+                    Some(&1),
+                    "{name}"
+                );
+            }
+        }
+        assert_eq!(sst_compression(b"not an sst file"), Err("sst-format"));
+    }
+
+    #[test]
+    fn a_stray_magic_outside_a_covered_span_needs_a_plausible_header() {
+        for (descriptor, expected) in [(0x20u8, 1u64), (0x28, 0)] {
+            let mut data = b"random bytes of a sealed value ".to_vec();
+            data.extend_from_slice(&ZSTD_MAGIC);
+            data.push(descriptor);
+            data.extend_from_slice(&[0x5a; 24]);
+            let scan = scan("000040.other", &data);
+            assert_eq!(unscanned(&scan, Kind::Other), expected, "{descriptor:02x}");
+        }
+    }
+
+    #[test]
+    fn a_frame_past_the_depth_limit_is_unscanned() {
+        let mut data = text(PRIVATE);
+        for _ in 0..5 {
+            data = frame(&data);
+        }
+        // zstd may keep the marker as a raw literal at every level, so only the count tells.
+        let scan = scan("000041.other", &data);
+        assert_eq!(scan.kinds[&Kind::Other].unscanned.get("depth"), Some(&1));
+        let mut data = text(PRIVATE);
+        for _ in 0..4 {
+            data = frame(&data);
+        }
+        assert_eq!(
+            unscanned(&self::scan("000042.other", &data), Kind::Other),
+            0
+        );
     }
 
     #[test]
@@ -781,8 +1089,9 @@ mod tests {
         let mut scan = RawScan::default();
         let decoder = Decoder::new().unwrap();
         let markers = markers();
-        scan.add(&decoder, &markers, "000001.sst", &text(CONTROL));
-        scan.add(&decoder, &markers, "000002.sst", &text(CONTROL));
+        let sst = table(text(CONTROL), ";04;");
+        scan.add(&decoder, &markers, "000001.sst", &sst);
+        scan.add(&decoder, &markers, "000002.sst", &sst);
         scan.add(&decoder, &markers, "CURRENT", b"MANIFEST-000005\n");
         let report = scan.render();
         assert_eq!(
@@ -793,8 +1102,8 @@ mod tests {
                  kind name=other files=1 bytes=16 frames=0 lz4=0 unscanned=0\n\
                  hit label=control-one kind=sst files=2\n\
                  end files=3 bytes={} unscanned=0\n",
-                2 * text(CONTROL).len(),
-                2 * text(CONTROL).len() + 16
+                2 * sst.len(),
+                2 * sst.len() + 16
             )
         );
         assert!(!report.contains(CONTROL));

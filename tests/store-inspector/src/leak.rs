@@ -16,9 +16,12 @@
 //!   (`crates/store/src/search/codec.rs`, trailer `1`) and the compressed headers inside a
 //!   message metadata row (`crates/email/src/message/metadata/row.rs`). Every occurrence of the
 //!   frame magic in a value, and in what a frame decodes to, is decoded; one that does not
-//!   decode makes the value unscanned.
+//!   decode makes the value unscanned when its frame header is plausible
+//!   (`Decoder::plausible_frame`), and a frame at the depth limit whose decoded form holds a
+//!   plausible frame makes it unscanned too.
 //! - LZ4 bodies with a little-endian `u32` size prefix: the blob codec's (trailer `0xa1`, column
-//!   family `t`) and an archive whose marker has the LZ4 bit and whose integrity hash holds.
+//!   family `t`) and an archive whose marker has the LZ4 bit and whose integrity hash holds, or
+//!   which has no hash and whose size prefix an LZ4 body of its length can decode to.
 //! - Plain values, archives without compression and the blob codec's plain trailers are
 //!   searched as they are stored.
 //!
@@ -84,8 +87,11 @@ pub enum Unscanned {
     BlobCodec,
     /// An encrypted blob.
     Encrypted,
-    /// An archive whose hash holds and whose LZ4 body does not decode.
+    /// An archive whose LZ4 body does not decode: its hash holds, or it has none and its size
+    /// prefix is one an LZ4 body of its length can decode to.
     ArchiveLz4,
+    /// A frame at the depth limit whose decoded form holds a frame.
+    Depth,
 }
 
 impl Unscanned {
@@ -97,6 +103,7 @@ impl Unscanned {
             Unscanned::BlobCodec => "blob-codec",
             Unscanned::Encrypted => "encrypted",
             Unscanned::ArchiveLz4 => "archive-lz4",
+            Unscanned::Depth => "depth",
         }
     }
 }
@@ -164,6 +171,45 @@ impl Decoder {
         Ok((out, size))
     }
 
+    /// Whether the bytes at `data`'s head (the frame magic) begin a frame header the server
+    /// could have written: the descriptor's reserved bit (3) clear and its dictionary id
+    /// absent, zero or one of the shipped dictionaries' (RFC 8878, 3.1.1.1.1). A magic in
+    /// random bytes passes about one time in eight; one too short to tell passes.
+    pub fn plausible_frame(&self, data: &[u8]) -> bool {
+        let Some(&descriptor) = data.get(4) else {
+            return true;
+        };
+        if descriptor & 0x08 != 0 {
+            return false;
+        }
+        let width = [0, 1, 2, 4][(descriptor & 0x03) as usize];
+        if width == 0 {
+            return true;
+        }
+        // The window descriptor byte is absent in a single-segment frame.
+        let at = 5 + usize::from(descriptor & 0x20 == 0);
+        let Some(bytes) = data.get(at..at + width) else {
+            return true;
+        };
+        let id = bytes
+            .iter()
+            .rev()
+            .fold(0u32, |id, &byte| (id << 8) | byte as u32);
+        id == 0 || self.dictionaries.iter().any(|(known, _)| *known == id)
+    }
+
+    /// Whether `data` holds a frame magic with a plausible header.
+    pub fn holds_frame(&self, data: &[u8]) -> bool {
+        let mut at = 0;
+        while let Some(found) = find(&data[at..], &ZSTD_MAGIC) {
+            if self.plausible_frame(&data[at + found..]) {
+                return true;
+            }
+            at += found + 1;
+        }
+        false
+    }
+
     /// Every zstd frame in `data`, and in what each decodes to, up to `MAX_DEPTH`.
     fn frames(&self, data: &[u8], depth: usize, out: &mut Decoded) {
         let mut at = 0;
@@ -174,12 +220,16 @@ impl Decoder {
                     out.frames += 1;
                     if depth < MAX_DEPTH {
                         self.frames(&decoded, depth + 1, out);
+                    } else if self.holds_frame(&decoded) {
+                        out.fail(Unscanned::Depth);
                     }
                     out.views.push(decoded);
                     at = start + size;
                 }
                 Err(_) => {
-                    out.fail(Unscanned::Zstd);
+                    if self.plausible_frame(&data[start..]) {
+                        out.fail(Unscanned::Zstd);
+                    }
                     at = start + 1;
                 }
             }
@@ -278,10 +328,29 @@ fn archive_lz4(value: &[u8]) -> Option<Result<Vec<u8>, ()>> {
             return None;
         }
         Some(lz4(body).ok_or(()))
+    } else if plausible_lz4(contents) {
+        // Without a hash an LZ4 marker cannot be told from a plain value's last byte; a size
+        // prefix an LZ4 body of this length can decode to makes it an archive.
+        Some(lz4(contents).ok_or(()))
     } else {
-        // Without a hash an LZ4 marker cannot be told from a plain value's last byte.
-        lz4(contents).map(Ok)
+        None
     }
+}
+
+/// Whether `body`'s little-endian `u32` size prefix is one an LZ4 block of the body's length
+/// can decode to: at most `MAX_DECODED`, at most 255 times the body (a match's length bytes
+/// add at most 255 each), and at least what LZ4's bound (`LZ4_COMPRESSBOUND`: n + n/255 + 16)
+/// allows for that length.
+fn plausible_lz4(body: &[u8]) -> bool {
+    let Some(prefix) = body.get(..4) else {
+        return false;
+    };
+    let size = u32::from_le_bytes(prefix.try_into().unwrap()) as u64;
+    let length = (body.len() - 4) as u64;
+    length > 0
+        && (1..=MAX_DECODED).contains(&size)
+        && size <= length * 255
+        && length <= size + size / 255 + 16
 }
 
 /// A marker the scan counts: its label (the only form the report prints) and its bytes.
@@ -586,6 +655,95 @@ mod tests {
                 decoder.decode(cf, &value).unscanned,
                 Some(reason),
                 "{reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_frame_past_the_depth_limit_is_unscanned() {
+        let decoder = Decoder::new().unwrap();
+        // Five frames, each inside the one before: the scan decodes four levels and finds a
+        // frame in the fourth's decoded form that it does not follow.
+        let mut value = text();
+        for _ in 0..5 {
+            value = frame(None, &value);
+        }
+        value.push(ARCHIVE_MAGIC | ARCHIVE_HASHED | ARCHIVE_ZSTD);
+        let decoded = decoder.decode("p", &value);
+        assert!(!sees(&decoded), "the scan followed every level");
+        assert_eq!(decoded.unscanned.map(Unscanned::as_str), Some("depth"));
+        // Four levels are within the limit.
+        let mut value = text();
+        for _ in 0..4 {
+            value = frame(None, &value);
+        }
+        let decoded = decoder.decode("p", &value);
+        assert_eq!(decoded.unscanned, None);
+        assert!(sees(&decoded));
+    }
+
+    #[test]
+    fn an_undecodable_unhashed_lz4_archive_is_unscanned() {
+        let decoder = Decoder::new().unwrap();
+        // A size prefix an LZ4 body of this length can decode to, then a body that does not
+        // decode, under an unhashed LZ4 archive marker.
+        let mut value = 40u32.to_le_bytes().to_vec();
+        value.extend_from_slice(&[0xff; 12]);
+        value.push(ARCHIVE_MAGIC | ARCHIVE_LZ4);
+        assert_eq!(
+            decoder.decode("p", &value).unscanned.map(Unscanned::as_str),
+            Some("archive-lz4")
+        );
+        // An unhashed one that decodes is read.
+        let mut value = lz4_flex::block::compress_prepend_size(&text());
+        value.push(ARCHIVE_MAGIC | ARCHIVE_LZ4);
+        let decoded = decoder.decode("p", &value);
+        assert_eq!(decoded.unscanned, None);
+        assert!(sees(&decoded));
+        // A size prefix no LZ4 body of this length can decode to: a plain value.
+        let mut value = text();
+        value.push(ARCHIVE_MAGIC | ARCHIVE_LZ4);
+        assert_eq!(decoder.decode("p", &value).unscanned, None);
+        let mut value = 1_000_000u32.to_le_bytes().to_vec();
+        value.extend_from_slice(&[0xff; 12]);
+        value.push(ARCHIVE_MAGIC | ARCHIVE_LZ4);
+        assert_eq!(decoder.decode("p", &value).unscanned, None);
+    }
+
+    /// The four-byte magic, then a frame header descriptor and whatever follows it.
+    fn stray(descriptor: &[u8]) -> Vec<u8> {
+        let mut value = b"ciphertext-like bytes ".to_vec();
+        value.extend_from_slice(&ZSTD_MAGIC);
+        value.extend_from_slice(descriptor);
+        value.extend_from_slice(&[0x5a; 24]);
+        value
+    }
+
+    #[test]
+    fn a_stray_magic_is_unscanned_only_with_a_plausible_frame_header() {
+        let decoder = Decoder::new().unwrap();
+        let known = get_dict_id_from_dict(DICTIONARIES[1]).unwrap().get();
+        let mut known_header = vec![0x23];
+        known_header.extend_from_slice(&known.to_le_bytes());
+        let mut unknown_header = vec![0x23];
+        unknown_header.extend_from_slice(&(known ^ 0x5a5a).to_le_bytes());
+        for (descriptor, plausible) in [
+            // No dictionary, the reserved bit clear: a frame that does not decode.
+            (vec![0x20], true),
+            (vec![0xe4], true),
+            // A shipped dictionary's id.
+            (known_header, true),
+            // The reserved bit set: no zstd frame.
+            (vec![0x28], false),
+            // A dictionary the server does not ship.
+            (unknown_header, false),
+            (vec![0x21, 0x07], false),
+        ] {
+            let value = stray(&descriptor);
+            assert_eq!(
+                decoder.decode("p", &value).unscanned,
+                plausible.then_some(Unscanned::Zstd),
+                "{descriptor:02x?}"
             );
         }
     }
