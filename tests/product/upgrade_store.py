@@ -25,6 +25,7 @@ import imaplib
 import json
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import signal
@@ -45,6 +46,7 @@ from fresh_store import GateError, expect, http, tls_context  # noqa: E402
 import runner  # noqa: E402  (process control, redaction, retained logs)
 import upgrade_matrix  # noqa: E402  (part B2's control matrix)
 import upgrade_passkey_masked  # noqa: E402  (Task 2's fixture origin)
+import upgrade_vacation  # noqa: E402  (part C's sink, clients and checks)
 
 PREFIX = "upgrade store: "
 DOMAIN = "upgrade-store.test"
@@ -385,8 +387,10 @@ class LaneServer(fresh_store.FreshServer):
     the flags of that start reach the process.
     """
 
-    def __init__(self, binary, state_root, record, admin, redactor, log_dir, label):
+    def __init__(self, binary, state_root, record, admin, redactor, log_dir, label,
+                 role="candidate"):
         self.binary = str(Path(binary).resolve())
+        self.role = role
         self.directory = Path(state_root)
         self.child = None
         self.redactor = redactor
@@ -461,6 +465,31 @@ class LaneServer(fresh_store.FreshServer):
         self.child = None
         self.close_log()
         return status, Path(start["log"]).read_text(errors="replace")
+
+    def interrupt(self, flags, delay):
+        """A start killed (SIGKILL, by its own pid) `delay` seconds after launch, or as soon
+        as its output holds `delay` when it is a string: the crash of a start in progress.
+        Returns the start and the seconds it ran."""
+        start = self.launch(dict(flags))
+        started = time.monotonic()
+        try:
+            if isinstance(delay, str):
+                path = Path(start["log"])
+                while delay not in path.read_text(errors="replace"):
+                    expect(self.child.poll() is None and time.monotonic() - started < 300,
+                           f"{self.label}: the start ended or ran on without printing its "
+                           "summary")
+                    time.sleep(0.002)
+            else:
+                time.sleep(delay)
+            elapsed = time.monotonic() - started
+            if self.child.poll() is None:
+                self.child.kill()
+            start["status"] = self.child.wait(timeout=30)
+        finally:
+            self.child = None
+            self.close_log()
+        return start, elapsed
 
     def stop_clean(self, timeout=STOP_TIMEOUT):
         child, self.child = self.child, None
@@ -744,9 +773,12 @@ FIXTURE = {
 
 
 def account_record(record, target):
-    """An account of Task 6's fixture, or one of the shared base that Copy B adds."""
-    if target in record["accounts"]:
+    """An account of Task 6's fixture, one of the shared base that Copy B adds, or one of
+    part C's vacation fixture."""
+    if target in record.get("accounts", {}):
         return record["accounts"][target]
+    if target in record.get("vacation", {}).get("accounts", {}):
+        return record["vacation"]["accounts"][target]
     return record["production"]["accounts"][target]
 
 
@@ -1249,6 +1281,18 @@ class Run:
         self.lane_roles = None
         # Copy B's secrets and private markers: process memory only, never the record.
         self.production = {}
+        # Part C: the vacation fixture's settings and subject markers (memory only), the
+        # outbound sink, and the negative seed (its own store, ports and administrator).
+        self.vacation = {"tokens": {}, "texts": []}
+        self.sink = None
+        self.negative = None
+
+    def classify_reply(self, subject):
+        """The responder whose subject marker a relayed reply carries, or None."""
+        for label, token in self.vacation["tokens"].items():
+            if token in subject:
+                return label
+        return None
 
     def log(self, line):
         line = self.redactor.sanitize(line)
@@ -1279,6 +1323,8 @@ class Run:
             self.prepare()
             self.step("seed the store with the writer", self.seed)
             self.step("seal and inspect the seed", self.seal_seed)
+            if NEGATIVE_LANE in self.args.lanes:
+                self.step("seed the negative store with the writer", seed_negative, self)
             for lane in self.args.lanes:
                 self.step(f"lane {lane}", self.lane, lane)
                 self.check_seed(f"after lane {lane}")
@@ -1295,6 +1341,8 @@ class Run:
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, previous)
+            if self.sink is not None:
+                self.sink.close()
             for server in self.servers:
                 try:
                     server.close()
@@ -1336,14 +1384,19 @@ class Run:
             self.work.mkdir(mode=0o700)
             self.work = self.work.resolve()
         os.chmod(self.work, 0o700)
-        for name in ("seed", "lanes", "server-logs", "scratch"):
+        for name in ("seed", "negative", "lanes", "copies", "server-logs", "scratch"):
             (self.work / name).mkdir(mode=0o700)
         self.seed_root = self.work / "seed" / "state"
         self.seed_root.mkdir(mode=0o700)
         log_dir = Path(args.log_dir).absolute()
-        roots = [self.seed_root] + [self.work / "lanes" / lane for lane in args.lanes]
+        roots = ([self.seed_root, self.work / "negative" / "state"]
+                 + [self.work / "lanes" / lane for lane in args.lanes])
         check_distinct_roots(roots + [log_dir])
         self.inspector = Inspector(args.inspector, self.work / "scratch")
+        # The outbound sink of every server of the run: the vacation route relays the replies
+        # to the test senders' remote domain here, and nothing else is routed to it.
+        self.sink = upgrade_vacation.Sink(0, self.classify_reply)
+        self.log(f"vacation sink listening on 127.0.0.1:{self.sink.port}")
 
     # The seed.
     def seed(self):
@@ -1419,6 +1472,11 @@ class Run:
     def check_seed(self, when):
         expect(tree_digest(self.seed_root) == self.sealed, f"the seed changed ({when})")
         check_sealed(self.seed_root)
+        if self.negative is not None and self.negative.get("sealed"):
+            root = self.negative["root"]
+            expect(tree_digest(root) == self.negative["sealed"],
+                   f"the negative seed changed ({when})")
+            check_sealed(root)
         self.log(f"seed unchanged {when}")
 
     # Lanes.
@@ -1451,13 +1509,14 @@ class Run:
     def cleanup(self):
         if self.work is None:
             return
-        if self.seed_root is not None and self.seed_root.exists():
-            unseal(self.seed_root)
+        for root in (self.seed_root, self.work / "negative" / "state"):
+            if root is not None and root.exists():
+                unseal(root)
         if self.owned_work:
             shutil.rmtree(self.work, ignore_errors=True)
         else:
             # Keep only nothing that is a store: remove seed and lanes, keep nothing else.
-            for name in ("seed", "lanes", "scratch"):
+            for name in ("seed", "negative", "lanes", "copies", "scratch"):
                 shutil.rmtree(self.work / name, ignore_errors=True)
 
     def retain(self, logs):
@@ -1499,11 +1558,17 @@ class LaneContext:
     def registry(self, step):
         return Registry(self.server, self.run.evidence, f"{self.name}: {step}")
 
+    def use(self, server):
+        """Make `server` (another binary on a copy, or on this copy) the lane's server; every
+        server of a lane listens on the seed's ports, so the lane's mail calls follow it."""
+        previous, self.server = self.server, server
+        return previous
+
     def start(self, **flags):
-        """Start the candidate with this start's flags only; check that each flag acted and
-        that an absent flag did not."""
-        start = self.run.step(f"{self.name}: start the candidate", self.server.start, False,
-                              flags)
+        """Start the lane's server with this start's flags only; check that each flag acted
+        and that an absent flag did not."""
+        start = self.run.step(f"{self.name}: start the {self.server.role}", self.server.start,
+                              False, flags)
         self.log(f"{self.name}: start {start['number']} (pid {start['pid']}), flags "
                  f"{sorted(start['flags']) or 'none'}")
         output = self.server.start_output(start)
@@ -1526,7 +1591,7 @@ class LaneContext:
         return start
 
     def stop(self):
-        self.run.step(f"{self.name}: stop the candidate", self.server.stop_clean)
+        self.run.step(f"{self.name}: stop the {self.server.role}", self.server.stop_clean)
 
     def restart(self):
         self.stop()
@@ -2787,6 +2852,918 @@ def lane_matrix(lane):
 
 
 LANES["matrix"] = lane_matrix
+
+
+# Part C: the legacy vacation conversion (Copy C), the negative seed, rollback (Copy D) and
+# the rollback remedy. Expected outcomes: CHANGELOG-fork.md (vacation steps 1 to 4, the
+# remedy table, the suppression paragraph, Rollback, the search bullet on running the old
+# binary), the design's delayed-conversion fixture and rollback step, the plan's Copy C and
+# Copy D, Task 7's record and Task 6's rollback remedy.
+
+VACATION_DOMAIN = "vacation-store.test"
+NEGATIVE_DOMAIN = "vacation-negative.test"
+REMOTE_DOMAIN = "vacation-remote.test"
+SINK_ROUTE = "vacation-sink"
+CONVERT = "STALWART_CONVERT_LEGACY_VACATION"
+JMAP_VACATION = ("urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail",
+                 "urn:ietf:params:jmap:vacationresponse", "urn:ietf:params:jmap:sieve")
+ANSWERED = f"answered@{REMOTE_DOMAIN}"
+FRESH = {"recompile": f"fresh-recompile@{REMOTE_DOMAIN}",
+         "converted": f"fresh-converted@{REMOTE_DOMAIN}"}
+OTHER_SENDER = f"other@{REMOTE_DOMAIN}"
+# The main seed's vacation accounts: label -> (key account, legacy responder enabled). The
+# writer reserves the name `vacation` (ManageSieve and SieveScript/set refuse it, and refuse
+# any write to the responder's script but VacationResponse/set), so the design's same-name
+# user script without legacy settings cannot be written through its protocols; Task 7's
+# conversion test plants it.
+VACATION_ACCOUNTS = {"v-on": (False, True), "v-key-on": (True, True),
+                     "v-off": (False, False), "v-key-off": (True, False),
+                     "v-rules": (False, False)}
+LEGACY = tuple(VACATION_ACCOUNTS)
+ENABLED = tuple(label for label, (_, enabled) in VACATION_ACCOUNTS.items() if enabled)
+# Filing mailboxes and the subject word each account's own filing acts on.
+FILING = {"v-off": ("Filed", "file-me"), "v-rules": ("Ruled", "rule-me")}
+FILING_SCRIPT = 'require ["fileinto"];\r\nif header :contains "subject" "{word}" {{\r\n' \
+                '  fileinto "{mailbox}";\r\n}}\r\n'
+INCLUDE_SCRIPT = 'require ["include"];\r\ninclude :personal "{name}";\r\n'
+# The negative seed: one account per conflict the plan names, and a clean control. The
+# writer allows one edit of a responder's script, a rename and then PUTSCRIPT under the new
+# name, which the conversion reports as `repurposed` (checked before the source); an edited
+# source under the name `vacation` (`source_mismatch`) cannot be written through the writer's
+# protocols and rests on Task 7's source tests.
+NEGATIVE_ACCOUNTS = {"n-include-managed": (False, False), "n-edited": (False, False),
+                     "n-key-included": (True, False), "n-control": (False, True)}
+NEGATIVE_CONFLICTS = {"n-include-managed": "included_managed", "n-edited": "repurposed",
+                      "n-key-included": "included_legacy"}
+EDITED_NAME = "away-edited"
+NEGATIVE_LANE = "negative"
+# The interrupted apply's probes: bisections of the kill delay, then random delays across
+# the last bracket.
+BISECTIONS = 12
+PROBES = 40
+
+
+def copy_root(run, label):
+    """A new root for a disposable copy: its path never contains another root's."""
+    return run.work / "copies" / f"{label}-{uuid.uuid4().hex}"
+
+
+def copy_stopped(source_root, copy_root):
+    """A disposable copy of a stopped lane store, its configuration moved into the copy.
+
+    Lanes open only the sealed seed (`copy_lane`); this copies a state a lane produced, so a
+    `check` or a killed start can run on it without changing the lane's own store.
+    """
+    copy_root = Path(copy_root)
+    expect(not os.path.lexists(copy_root), "a copy root already exists")
+    shutil.copytree(source_root, copy_root, symlinks=True, copy_function=shutil.copy2)
+    config_path = copy_root / "store.json"
+    config = rewrite_config(json.loads(config_path.read_text()), Path(source_root), copy_root)
+    check_config_paths(config, copy_root, Path(source_root))
+    config_path.write_text(json.dumps(config))
+    os.chmod(config_path, 0o600)
+    check_copied_paths(copy_root, Path(source_root))
+    return copy_root
+
+
+def vacation_infrastructure(server, sink_port):
+    """A loopback LMTP listener for inbound test mail, a ManageSieve listener (implicit TLS)
+    for user scripts, and a relay route that sends mail for the remote test domain to the
+    sink; every other route is kept. The caller restarts the server."""
+    ports = {"lmtp": runner.port(), "managesieve": runner.port()}
+    server.create("NetworkListener", {"name": "vacation-lmtp", "protocol": "lmtp",
+                  "bind": {f"127.0.0.1:{ports['lmtp']}": True}, "useTls": False})
+    server.create("NetworkListener", {"name": "vacation-managesieve",
+                  "protocol": "manageSieve",
+                  "bind": {f"127.0.0.1:{ports['managesieve']}": True},
+                  "useTls": True, "implicitTls": True})
+    server.create("MtaRoute", {"@type": "Relay", "name": SINK_ROUTE, "host": "127.0.0.1",
+                               "port": sink_port, "protocol": "smtp", "implicitTls": False,
+                               "allowInvalidCerts": True})
+    prepend_match(server, "MtaOutboundStrategy", "route",
+                  f"rcpt_domain == '{REMOTE_DOMAIN}'", f"'{SINK_ROUTE}'")
+    # Upstream requires authentication on every port but 25 (`MtaStageAuth.require`); the
+    # loopback LMTP listener stands for the MX that delivers inbound mail.
+    prepend_match(server, "MtaStageAuth", "require", f"local_port == {ports['lmtp']}",
+                  "false")
+    return ports
+
+
+def prepend_match(server, kind, field, condition, value):
+    """A singleton's expression with one match prepended; its other matches and its else
+    are kept."""
+    found = server.jmap(f"x:{kind}/get", {"ids": ["singleton"]}).get("list")
+    expect(isinstance(found, list) and len(found) == 1,
+           f"x:{kind}/get did not return the singleton")
+    expression = found[0].get(field) or {}
+    matches = expression.get("match") or {}
+    ordered = [matches[key] for key in sorted(matches, key=int)]
+    server.update(kind, "singleton", {field: {
+        "match": {str(index): item for index, item in enumerate(
+            [{"if": condition, "then": value}, *ordered])},
+        "else": expression.get("else")}})
+
+
+def vacation_accounts(server, users, domain_name, accounts):
+    """Create the accounts (a key account through the vault setup flow) and read their ids."""
+    domain = server.domain(domain_name)
+    created = {}
+    for label, (key, _) in accounts.items():
+        username, password = server.account(domain, domain_name, label, key=key)
+        users[label] = (username, password)
+        created[label] = {"address": username, "key": key}
+    registry = {obj.get("name"): obj for obj in server.objects("Account")
+                if obj.get("domainId") == domain}
+    for label, account in created.items():
+        expect(label in registry, f"{label}: the registry does not list the account")
+        account["registry"] = registry[label]["id"]
+        status, body = http(server.url + "/jmap/session", auth=users[label])
+        expect(status == 200, f"JMAP session for {label} answered HTTP {status}")
+        primary = json.loads(body).get("primaryAccounts", {})
+        account["mail"] = runner.response_string(primary, "urn:ietf:params:jmap:mail",
+                                                 "JMAP session")
+        account["number"] = decode_id(account["registry"])
+    return created
+
+
+def new_settings(run, label, enabled, html):
+    """A responder's synthetic settings, its reply subject carrying the label's marker."""
+    token = uuid.uuid4().hex[:16]
+    run.vacation["tokens"][label] = token
+    subject = f"Away {token}"
+    text = f"Synthetic upgrade vacation reply {uuid.uuid4().hex}."
+    for value in (token, subject, text):
+        run.redactor.secret(value)
+    return {"isEnabled": enabled, "fromDate": None if enabled else "2026-12-01T09:00:00Z",
+            "toDate": "2030-01-01T00:00:00Z", "subject": subject, "textBody": text,
+            "htmlBody": f"<p>{text}</p>" if html else None}
+
+
+def set_vacation(mail, label, settings):
+    ((name, result),) = mail.calls(label, [("VacationResponse/set", {
+        "accountId": mail.account_of(label), "update": {"singleton": settings}})],
+        JMAP_VACATION)
+    expect(name == "VacationResponse/set" and "singleton" in (result.get("updated") or {}),
+           f"{label}: VacationResponse/set answered {name} {result.get('type')}")
+
+
+def vacation_view(mail, label):
+    """The account's vacation response: isEnabled and the five settings."""
+    ((name, result),) = mail.calls(label, [("VacationResponse/get", {
+        "accountId": mail.account_of(label), "ids": None})], JMAP_VACATION)
+    expect(name == "VacationResponse/get" and len(result.get("list") or []) == 1,
+           f"{label}: VacationResponse/get answered {name} {result.get('type')}")
+    item = result["list"][0]
+    return {field: item.get(field) for field in upgrade_vacation.FIELDS}
+
+
+def sieve_view(server, mail, label, sources):
+    """The account's scripts as [document, name, active, source digest]; the digest (of the
+    source downloaded over JMAP) only for an ordinary account, else None."""
+    account = mail.account_of(label)
+    ((name, result),) = mail.calls(label, [("SieveScript/get", {
+        "accountId": account, "ids": None,
+        "properties": ["id", "name", "isActive", "blobId"]})], JMAP_VACATION)
+    expect(name == "SieveScript/get" and isinstance(result.get("list"), list),
+           f"{label}: SieveScript/get answered {name} {result.get('type')}")
+    view = []
+    for script in result["list"]:
+        digest = None
+        if sources:
+            status, body = http(f"{server.url}/jmap/download/{account}/{script['blobId']}/"
+                                "script", auth=mail.users[label], timeout=60)
+            expect(status == 200, f"{label}: the script source download answered {status}")
+            digest = hashlib.sha256(body).hexdigest()
+        view.append([decode_id(script["id"]), script.get("name"), bool(script.get("isActive")),
+                     digest])
+    return sorted(view)
+
+
+def mailbox_total(mail, label, mailbox):
+    ((name, result),) = mail.calls(label, [("Mailbox/get", {
+        "accountId": mail.account_of(label), "ids": [mailbox],
+        "properties": ["id", "totalEmails"]})])
+    expect(name == "Mailbox/get" and len(result.get("list") or []) == 1,
+           f"{label}: Mailbox/get answered {name} {result.get('type')}")
+    return result["list"][0].get("totalEmails")
+
+
+def create_mailbox(mail, label, mailbox):
+    ((name, result),) = mail.calls(label, [("Mailbox/set", {
+        "accountId": mail.account_of(label), "create": {"box": {"name": mailbox}}})])
+    created = (result.get("created") or {}).get("box", {}).get("id")
+    expect(name == "Mailbox/set" and isinstance(created, str),
+           f"{label}: Mailbox/set did not create {mailbox}")
+    return created
+
+
+def put_scripts(port, auth, label, scripts, active=None, rename=None):
+    """User scripts through ManageSieve: RENAMESCRIPT, PUTSCRIPT each (name, source), then
+    SETACTIVE."""
+    session = upgrade_vacation.SieveSession(port, auth[0], auth[1], f"{label} ManageSieve")
+    try:
+        if rename is not None:
+            session.rename(*rename)
+        for name, source in scripts:
+            session.put(name, source)
+        if active is not None:
+            session.activate(active)
+    finally:
+        session.close()
+
+
+def wait_queue(server, bound=180):
+    """Until the SMTP queue reads empty twice: local delivery and every relayed reply done."""
+    deadline = time.monotonic() + bound
+    empty = 0
+    while True:
+        ids = server.jmap("x:QueuedMessage/query", {}).get("ids")
+        empty = empty + 1 if not ids else 0
+        if empty >= 2:
+            return
+        expect(time.monotonic() < deadline,
+               f"the queue still held {len(ids or [])} messages after {bound} seconds")
+        time.sleep(0.5)
+
+
+def deliver(run, server, port, users, label, sender, subject):
+    upgrade_vacation.lmtp_deliver(port, sender, users[label][0], subject)
+    wait_queue(server)
+
+
+def reply_round(run, server, port, users, plan, phase, enabled):
+    """Each (responder, sender kind, sender, deliveries) of `plan`, one message at a time:
+    the replies relayed to the sink per responder and sender, and nothing else relayed."""
+    rows = []
+    for label, kind, sender, count in plan:
+        before = len(run.sink.snapshot())
+        for number in range(count):
+            deliver(run, server, port, users, label, sender,
+                    f"Vacation fixture {phase} {kind} {number}")
+        relayed = run.sink.snapshot()[before:]
+        mine = sum(1 for recipients, who in relayed if who == label and sender in recipients)
+        expect(mine == len(relayed), f"{phase}: {len(relayed) - mine} unexpected messages "
+               f"reached the sink after {label}'s deliveries")
+        rows.append({"phase": phase, "responder": label, "enabled": label in enabled,
+                     "sender": kind, "deliveries": count, "replies": mine})
+        run.log(f"{phase}: {label} ({'enabled' if label in enabled else 'disabled'}), "
+                f"{kind} sender: {count} deliveries, {mine} replies")
+    return rows
+
+
+def phase_plan(phase):
+    """The deliveries of one phase: an answered and (after the writer) a fresh sender to
+    each enabled responder twice; one message to every other account."""
+    plan = []
+    for label in ENABLED:
+        plan.append((label, "answered", ANSWERED, 2))
+        if phase != "writer":
+            plan.append((label, "fresh", FRESH[phase], 2))
+    for label in VACATION_ACCOUNTS:
+        if label not in ENABLED:
+            plan.append((label, "answered", ANSWERED, 1))
+    return plan
+
+
+def filing_round(run, server, port, users, mail, mailboxes, phase, labels):
+    """One filing message to each account of `labels`: the count of its filing mailbox."""
+    totals = {}
+    relayed = len(run.sink.snapshot())
+    for label in labels:
+        box, word = FILING[label]
+        deliver(run, server, port, users, label, OTHER_SENDER, f"Vacation {phase} {word}")
+        totals[label] = mailbox_total(mail, label, mailboxes[label])
+    expect(len(run.sink.snapshot()) == relayed,
+           f"{phase}: a filing message to an account without an enabled responder was answered")
+    run.log(f"{phase}: filing mailboxes hold " + ", ".join(
+        f"{label} {FILING[label][0]} {total}" for label, total in totals.items()))
+    return totals
+
+
+def view_digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def writer_view(run, server, mail):
+    """The rollback check's view of the store under the old binary: logins, mail and calendar
+    ids and contents, the vacation responders' settings and every vacation account's scripts.
+    The seed records it; a restore must read back the same."""
+    view = {"started": True, "logins": [], "mail": {}, "keyed": {}}
+    for label in sorted(run.users):
+        status, _ = http(server.url + "/jmap/session", auth=run.users[label])
+        if status == 200:
+            view["logins"].append(label)
+    for target in (O1, PLAIN):
+        ((name, result),) = mail.calls("admin", [("Email/query", {
+            "accountId": mail.account_of(target)})])
+        expect(name == "Email/query", f"{target}: Email/query answered {name}")
+        view["mail"][target] = sorted(result.get("ids") or [])
+    for target in KEY_ACCOUNTS:
+        (ids, _), _ = mail.served(target, target, FULL, 300, f"{target}'s keyed read")
+        view["keyed"][target] = sorted(ids)
+    for target in PRODUCTION_KEYS:
+        (ids, _), _ = mail.served(target, target, {"subject": run.production["subjects"][target]},
+                                  300, f"{target}'s keyed read")
+        view["keyed"][target] = sorted(ids)
+    shared = run.record["production"]["shared"]
+    status, body = http(server.url + shared["path"] + SHARED_HREF, auth=run.users[OWNER],
+                        timeout=60)
+    expect(status == 200, f"the owner's shared event answered HTTP {status}")
+    view["calendar"] = {"uid": shared["uid"], "digest": hashlib.sha256(body).hexdigest()}
+    view["vacation"] = {label: vacation_view(mail, label) for label in LEGACY}
+    view["scripts"] = {label: sieve_view(server, mail, label, not VACATION_ACCOUNTS[label][0])
+                       for label in VACATION_ACCOUNTS}
+    return view
+
+
+def seed_vacation(run):
+    """Part C's main fixture under the writer: ordinary and key accounts with an enabled and
+    a disabled response, an unrelated active script that includes a user script, an account
+    for a managed rule the candidate adds before the conversion, a sender answered once, and
+    the include's effect on delivery; then the rollback view of the whole store."""
+    server, mail = run.server, run.mail
+    ports = vacation_infrastructure(server, run.sink.port)
+    run.step("seed: restart the writer with the vacation listeners and route",
+             server.restart)
+    run.log("vacation fixture: LMTP and ManageSieve listeners on loopback; mail for "
+            f"{REMOTE_DOMAIN} relays to the sink")
+    accounts = vacation_accounts(server, run.users, VACATION_DOMAIN, VACATION_ACCOUNTS)
+    run.record["vacation"] = {"domain": VACATION_DOMAIN, "ports": ports, "accounts": accounts}
+    settings = {}
+    for label in LEGACY:
+        enabled = VACATION_ACCOUNTS[label][1]
+        settings[label] = new_settings(run, label, enabled, html=label == "v-key-off")
+        set_vacation(mail, label, settings[label])
+    mailboxes = {label: create_mailbox(mail, label, box) for label, (box, _) in FILING.items()}
+    put_scripts(ports["managesieve"], run.users["v-off"], "v-off", [
+        ("filing", FILING_SCRIPT.format(word=FILING["v-off"][1], mailbox="Filed")),
+        ("rules", INCLUDE_SCRIPT.format(name="filing"))], active="rules")
+    run.log("vacation fixture: responses set on v-on, v-key-on (enabled) and v-off, v-key-off, "
+            "v-rules (disabled); v-off's active script includes its filing script")
+    views = {label: vacation_view(mail, label) for label in LEGACY}
+    for label in LEGACY:
+        expect(views[label] == settings[label],
+               f"{label}: the writer's VacationResponse/get differs from what was set")
+    rows = reply_round(run, server, ports["lmtp"], run.users, phase_plan("writer"), "writer",
+                       ENABLED)
+    upgrade_vacation.suppression_verdict(rows)
+    totals = filing_round(run, server, ports["lmtp"], run.users, mail, mailboxes, "writer",
+                          ("v-off",))
+    expect(totals == {"v-off": 1}, "the writer did not file through the included script")
+    scripts = {label: sieve_view(server, mail, label, not VACATION_ACCOUNTS[label][0])
+               for label in VACATION_ACCOUNTS}
+    for label in LEGACY:
+        names = [name for _, name, _, _ in scripts[label]]
+        expect(names.count("vacation") == 1, f"{label}: the writer holds no vacation script")
+    run.vacation.update(settings=views, mailboxes=mailboxes, writer_rows=rows,
+                        scripts=scripts, totals=totals)
+    rollback = writer_view(run, server, mail)
+    expect(rollback["logins"] == sorted(run.users), "a seeded account could not log in")
+    run.vacation["rollback"] = rollback
+    run.record["vacation"].update(
+        mailboxes=mailboxes, totals=totals, writer_replies=rows,
+        scripts=scripts, settings={label: view_digest(view) for label, view in views.items()},
+        rollback={key: view_digest(value) for key, value in rollback.items()})
+    run.log("vacation fixture: the writer answered each enabled responder's sender once and "
+            "suppressed the repeat; the rollback view is recorded (digests only)")
+
+
+SEED_STEPS.append(("part C's vacation fixture: responders, scripts, an answered sender and "
+                   "the rollback view", seed_vacation))
+
+
+def seed_negative(run):
+    """The negative seed under the writer, on a store of its own: one account per conflict
+    (a reachable include of a user script named `managed` while document 0 is absent, a
+    responder's script renamed and rewritten, a key account whose active script includes
+    the legacy script) and a clean control, each through JMAP and ManageSieve only; then
+    sealed."""
+    root = run.work / "negative" / "state"
+    root.mkdir(mode=0o700)
+    server = fresh_store.FreshServer(run.args.old_binary, root)
+    server.redactor = run.redactor
+    run.redactor.credentials(*server.admin)
+    run.servers.append(server)
+    users, record = {}, {}
+    try:
+        server.bootstrap()
+        ports = vacation_infrastructure(server, run.sink.port)
+        server.restart()
+        record["ports"] = {"http": server.http_port, "imap": server.imap_port,
+                           "smtp": server.smtp_port}
+        mail = Mail(server, users, record, run.evidence)
+        mail.step = "negative seed"
+        accounts = vacation_accounts(server, users, NEGATIVE_DOMAIN, NEGATIVE_ACCOUNTS)
+        record["vacation"] = {"domain": NEGATIVE_DOMAIN, "ports": ports, "accounts": accounts}
+        settings = {}
+        for label, (_, enabled) in NEGATIVE_ACCOUNTS.items():
+            settings[label] = new_settings(run, label, enabled, html=False)
+            set_vacation(mail, label, settings[label])
+        box = create_mailbox(mail, "n-include-managed", "ManagedInclude")
+        put_scripts(ports["managesieve"], users["n-include-managed"], "n-include-managed", [
+            ("managed", FILING_SCRIPT.format(word="managed-me", mailbox="ManagedInclude")),
+            ("main", INCLUDE_SCRIPT.format(name="managed"))], active="main")
+        put_scripts(ports["managesieve"], users["n-edited"], "n-edited", [
+            (EDITED_NAME, 'require ["vacation"];\r\nvacation :days 1 "Edited reply.";\r\n')],
+            rename=("vacation", EDITED_NAME))
+        put_scripts(ports["managesieve"], users["n-key-included"], "n-key-included", [
+            ("main", INCLUDE_SCRIPT.format(name="vacation"))], active="main")
+        deliver(run, server, ports["lmtp"], users, "n-include-managed", OTHER_SENDER,
+                "Negative managed-me")
+        included = mailbox_total(mail, "n-include-managed", box)
+        expect(included == 1, "the writer did not file through the user script `managed`")
+        views = {label: vacation_view(mail, label) for label in NEGATIVE_ACCOUNTS}
+        scripts = {label: sieve_view(server, mail, label, not NEGATIVE_ACCOUNTS[label][0])
+                   for label in NEGATIVE_ACCOUNTS}
+        run.quiesce(server)
+        server.stop_clean()
+    finally:
+        server.close()
+        run.servers.remove(server)
+    shutil.move(str(root / "server.log"), str(run.work / "server-logs" / "writer-negative.log"))
+    digest = tree_digest(root)
+    seal(root)
+    check_sealed(root)
+    record["vacation"].update(scripts=scripts, included=included)
+    run.negative = {"root": root, "record": record, "users": users, "admin": server.admin,
+                    "sealed": digest, "settings": views, "scripts": scripts}
+    run.record["negative"] = {"digest": digest, "accounts": accounts, "scripts": scripts,
+                              "included": included,
+                              "settings": {label: view_digest(view)
+                                           for label, view in views.items()}}
+    run.log(f"negative seed sealed: tree sha256 {digest}; the include of the user script "
+            "`managed` filed its message under the writer")
+
+
+def conversion_on_copy(lane, source, mode, label, record=None, admin=None):
+    """A `check` start on a disposable copy of `source`: its exit status, summary, receipts
+    and run time. A clean run that ends in SIGABRT is rerun once (Known limits)."""
+    run = lane.run
+    root = copy_stopped(source, copy_root(run, label))
+    server = LaneServer(run.args.candidate_binary, root, record or lane.record,
+                        admin or run.admin, run.redactor, run.work / "server-logs", label)
+    run.servers.append(server)
+    try:
+        for attempt in (1, 2):
+            started = time.monotonic()
+            status, output = server.preflight({CONVERT: mode})
+            elapsed = time.monotonic() - started
+            summary, conflicts = upgrade_vacation.parse_conversion(output, mode)
+            lane.log(f"{label}: {mode} exit {status}, {summary}"
+                     + "".join(f"; account {account} script {script} {kind}"
+                               for account, script, kind in conflicts))
+            if not (status == -signal.SIGABRT and not conflicts and attempt == 1):
+                return status, summary, conflicts, elapsed
+    finally:
+        server.close()
+        run.servers.remove(server)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def interrupted_apply(lane, source, calibration, candidates, roots):
+    """Kill `apply` starts on copies of `source`: first at delays bisected around the scan's
+    run time, then at random delays across the last bracket, until one stops between two
+    accounts' transactions or `PROBES` ran. Each probe's remaining candidates are counted
+    by a `check` on a copy of it. Returns the root to resume (the partial one, else the last
+    probe killed before any conversion, else the last), how many candidates it left and the
+    probes."""
+    run = lane.run
+    low, high = 0.3 * calibration, 2.0 * calibration
+    probes, keep = [], {}
+    for number in range(1, PROBES + 1):
+        if number <= BISECTIONS:
+            delay = (low + high) / 2
+        else:
+            delay = random.uniform(max(0.0, low - 0.002), high + 0.002)
+        label = f"{lane.name}-probe{number}"
+        root = copy_stopped(source, copy_root(run, label))
+        roots.append(root)
+        server = LaneServer(run.args.candidate_binary, root, lane.record, run.admin,
+                            run.redactor, run.work / "server-logs", label)
+        run.servers.append(server)
+        try:
+            start, ran = server.interrupt({CONVERT: "apply"}, delay)
+        finally:
+            server.close()
+            run.servers.remove(server)
+        printed = VACATION_SUMMARY.search(Path(start["log"]).read_text(errors="replace"))
+        status, summary, conflicts, _ = conversion_on_copy(lane, root, "check",
+                                                           f"{label}-check")
+        expect(not conflicts and status == 0,
+               f"{label}: the interrupted conversion left a conflict or a failing check")
+        remaining = summary["candidates"]
+        outcome = ("partial" if 0 < remaining < candidates
+                   else "before" if remaining == candidates else "complete")
+        expect(not (printed and remaining),
+               f"{label}: the summary was printed but candidates remain")
+        probes.append({"probe": number, "delay_us": round(delay * 1e6),
+                       "ran_ms": round(ran * 1000, 1), "status": start.get("status"),
+                       "summary_printed": bool(printed), "remaining": remaining,
+                       "outcome": outcome})
+        lane.log(f"{label}: apply killed after {round(ran * 1000, 1)} ms (pid "
+                 f"{start['pid']}): {outcome}, {remaining} of {candidates} candidates remain"
+                 + (", the summary was printed first" if printed else ""))
+        keep[outcome] = (root, remaining)
+        if outcome == "partial":
+            break
+        if number <= BISECTIONS:
+            if outcome == "before":
+                low = delay
+            else:
+                high = delay
+    chosen = keep.get("partial") or keep.get("before") or keep.get("complete")
+    return chosen[0], chosen[1], probes
+
+
+def mail_rules(mail, label):
+    """The account's managed mail rules (x:MailRule/get as the user)."""
+    ((name, result),) = mail.calls(label, [("x:MailRule/get", {
+        "accountId": registry_account_of(mail, label), "ids": None})], JMAP_REGISTRY)
+    expect(name == "x:MailRule/get" and isinstance(result.get("list"), list),
+           f"{label}: x:MailRule/get answered {name} {result.get('type')}")
+    return sorted(result["list"], key=lambda rule: rule.get("id", ""))
+
+
+def registry_account_of(mail, label):
+    status, body = http(mail.server.url + "/jmap/session", auth=mail.users[label])
+    expect(status == 200, f"JMAP session for {label} answered HTTP {status}")
+    return runner.response_string(json.loads(body).get("primaryAccounts", {}),
+                                  "urn:stalwart:jmap", "JMAP session")
+
+
+def add_managed_rule(mail, label, mailbox):
+    """A managed filing rule set through the registry before the conversion."""
+    rule = {"name": "vacation-fixture-file", "isEnabled": True, "position": 0,
+            "conditions": {"matchAll": {"0": {"@type": "Subject", "operator": "contains",
+                                              "values": {FILING[label][1]: True}}}},
+            "actions": {"moveTo": {mailbox: True}, "stopProcessing": True}}
+    ((name, result),) = mail.calls(label, [("x:MailRule/set", {
+        "accountId": registry_account_of(mail, label), "create": {"rule": rule}})],
+        JMAP_REGISTRY)
+    expect(name == "x:MailRule/set" and "rule" in (result.get("created") or {}),
+           f"{label}: x:MailRule/set answered {name} {result.get('type')}")
+
+
+def expect_selection(lane, before, after):
+    """The conversion's selections (CHANGELOG-fork.md, vacation step 3; the design's
+    delayed-conversion checks): the legacy script is gone from every converted account; an
+    enabled responder makes document 0 active; a disabled one is imported into an inactive
+    document 0 unless document 0 was already active, and the active pointer is kept; every
+    user script keeps its id, name, state and source.
+    """
+    for label in VACATION_ACCOUNTS:
+        old, new = before[label], after[label]
+        legacy = [script for script in old if script[1] == "vacation"]
+        users = [script for script in old if script[1] != "vacation" and script[0] != 0]
+        managed = [script for script in new if script[0] == 0]
+        rest = [script for script in new if script[0] != 0]
+        expect(rest == users, f"{lane.name}: {label}'s user scripts changed")
+        expect(not any(script[0] == legacy[0][0] for script in new),
+               f"{lane.name}: {label}'s legacy script survived its conversion")
+        expect(len(managed) == 1, f"{lane.name}: {label} holds no managed script")
+        was_active = any(script[2] for script in old if script[0] == 0)
+        should = VACATION_ACCOUNTS[label][1] or was_active
+        expect(managed[0][2] == should, f"{lane.name}: {label}'s managed script is "
+               f"{'active' if managed[0][2] else 'inactive'}")
+        old_active = [script[0] for script in old if script[2]]
+        new_active = [script[0] for script in new if script[2]]
+        if not VACATION_ACCOUNTS[label][1]:
+            expect(old_active == new_active,
+                   f"{lane.name}: {label}'s active script changed at the conversion")
+    lane.log(f"{lane.name}: selections as the changelog states: the enabled responders' "
+             "managed scripts are active, the disabled ones' inactive with the active "
+             "script kept, user scripts unchanged in id, name, state and source")
+
+
+def lane_vacation(lane):
+    """Copy C: the delayed conversion on a copy of the main seed."""
+    run, vac = lane.run, lane.record["vacation"]
+    port = vac["ports"]["lmtp"]
+    mailboxes = run.vacation["mailboxes"]
+    roots = []
+    try:
+        # A 1.2.3 start without the conversion flag that serves mail: the legacy responders
+        # keep answering, and the changelog says each is recompiled on first use. The start
+        # carries the role update (Cutover step 4), without which the user's managed rule
+        # below is forbidden.
+        lane.start(STALWART_UPDATE_ROLE_PERMISSIONS="true")
+        rows = reply_round(run, lane.server, port, run.users, phase_plan("recompile"),
+                           "recompile", ENABLED)
+        # A recompile is not visible through the protocols. Every delivery reads the script's
+        # archive from the store and the reply memory is keyed by the archive's hash (Task 7's
+        # record), so a responder rewritten at its first delivery answers the already-answered
+        # sender at its second; no such reply means its program loaded unchanged. Observed,
+        # not asserted: the allowance holds either way.
+        recompiled = sorted(row["responder"] for row in rows
+                            if row["sender"] == "answered" and row["replies"])
+        lane.record.setdefault("observations", {})[
+            f"{lane.name} legacy responders rewritten before the conversion"] = recompiled
+        lane.log(f"{lane.name}: responders whose answered sender was answered again before "
+                 f"the conversion (a rewrite at the first delivery): {recompiled or 'none'}")
+        add_managed_rule(lane.mail, "v-rules", mailboxes["v-rules"])
+        totals = filing_round(run, lane.server, port, run.users, lane.mail, mailboxes,
+                              "recompile", tuple(FILING))
+        expect(totals == {"v-off": 2, "v-rules": 1},
+               f"{lane.name}: filing before the conversion gave {totals}")
+        rules = {label: mail_rules(lane.mail, label) for label in VACATION_ACCOUNTS}
+        expect(len(rules["v-rules"]) == 1 and not any(
+            rules[label] for label in VACATION_ACCOUNTS if label != "v-rules"),
+            f"{lane.name}: the managed rules before the conversion are not v-rules' one")
+        before = {label: sieve_view(lane.server, lane.mail, label,
+                                    not VACATION_ACCOUNTS[label][0])
+                  for label in VACATION_ACCOUNTS}
+        for label in VACATION_ACCOUNTS:
+            if label != "v-rules":
+                expect(before[label] == run.vacation["scripts"][label],
+                       f"{lane.name}: {label}'s scripts changed before the conversion")
+        lane.stop()
+        source = lane.server.directory
+        status, summary, conflicts, elapsed = conversion_on_copy(
+            lane, source, "check", f"{lane.name}-check")
+        expect(status == 0 and not conflicts and summary["candidates"] == len(LEGACY)
+               and summary["converted"] == 0,
+               f"{lane.name}: the check after the unflagged serving start reported {summary}, "
+               f"exit {status}")
+        lane.log(f"{lane.name}: every legacy responder is still a clean candidate after the "
+                 "unflagged start served mail to it")
+        root, remaining, probes = interrupted_apply(lane, source, elapsed, len(LEGACY), roots)
+        lane.record.setdefault("observations", {})[f"{lane.name} interrupted apply"] = probes
+        resumed = LaneServer(run.args.candidate_binary, root, lane.record, run.admin,
+                             run.redactor, run.work / "server-logs", f"{lane.name}-resumed")
+        run.servers.append(resumed)
+        candidate = lane.use(resumed)
+        try:
+            start = lane.start(**{CONVERT: "apply"})
+            expect(start["vacation"]["candidates"] == remaining,
+                   f"{lane.name}: the resumed apply found {start['vacation']['candidates']} "
+                   f"candidates where the interrupted one left {remaining}")
+            lane.stop()
+            start = lane.start(**{CONVERT: "apply"})
+            expect(start["vacation"]["candidates"] == 0 and start["vacation"]["converted"] == 0,
+                   f"{lane.name}: the rerun after success reported {start['vacation']}")
+            lane.log(f"{lane.name}: the resumed apply converted the {remaining} remaining "
+                     "accounts; the rerun after success found nothing to convert")
+            views = {label: vacation_view(lane.mail, label) for label in LEGACY}
+            upgrade_vacation.legacy_fields_verdict(run.vacation["settings"], views)
+            lane.log(f"{lane.name}: every converted responder's isEnabled and five settings "
+                     "read back as the writer recorded them")
+            after = {label: sieve_view(lane.server, lane.mail, label,
+                                       not VACATION_ACCOUNTS[label][0])
+                     for label in VACATION_ACCOUNTS}
+            expect_selection(lane, before, after)
+            rules_after = {label: mail_rules(lane.mail, label) for label in VACATION_ACCOUNTS}
+            expect(rules_after == rules,
+                   f"{lane.name}: the managed rules changed at the conversion")
+            lane.log(f"{lane.name}: v-rules' managed rule is unchanged; no other account "
+                     "gained a rule")
+            rows += reply_round(run, lane.server, port, run.users, phase_plan("converted"),
+                                "converted", ENABLED)
+            totals = filing_round(run, lane.server, port, run.users, lane.mail, mailboxes,
+                                  "converted", tuple(FILING))
+            expect(totals == {"v-off": 3, "v-rules": 2},
+                   f"{lane.name}: filing after the conversion gave {totals}")
+            lane.log(f"{lane.name}: the include still files v-off's message and v-rules' "
+                     "managed rule still files its own")
+            upgrade_vacation.suppression_verdict(rows)
+            lane.record.setdefault("observations", {})[f"{lane.name} replies"] = (
+                run.vacation["writer_rows"] + rows)
+            lane.log(f"{lane.name}: replies within the changelog's allowance: "
+                     + "; ".join(f"{row['phase']} {row['responder']} {row['sender']} "
+                                 f"{row['replies']}/{row['deliveries']}" for row in rows))
+            lane.stop()
+        finally:
+            resumed.close()
+            run.servers.remove(resumed)
+            lane.use(candidate)
+    finally:
+        for root in roots:
+            shutil.rmtree(root, ignore_errors=True)
+    lane.log(f"{lane.name}: the edit racing the conversion is covered by Task 7's "
+             "deterministic transaction tests (upgrade_legacy_vacation_conversion), not "
+             "reproduced on the binaries")
+
+
+def lane_negative(lane):
+    """The negative seed: `check` and `apply` refuse the whole store; after the writer's
+    remedies a new copy checks clean and `apply` converts."""
+    run, negative = lane.run, lane.run.negative
+    expect(negative is not None and negative.get("sealed"), "the negative seed is missing")
+    record, users = negative["record"], negative["users"]
+    accounts = record["vacation"]["accounts"]
+    expected = {accounts[label]["number"]: kind for label, kind in NEGATIVE_CONFLICTS.items()}
+    logs = run.work / "server-logs"
+    refused = copy_root(run, f"{lane.name}-refused")
+    fixed = copy_root(run, f"{lane.name}-fixed")
+    try:
+        copy_lane(negative["root"], negative["root"], refused, negative["sealed"])
+        server = LaneServer(run.args.candidate_binary, refused, record, negative["admin"],
+                            run.redactor, logs, f"{lane.name}-refused")
+        run.servers.append(server)
+        try:
+            outcomes = {}
+            for mode in ("check", "apply"):
+                status, output = server.preflight({CONVERT: mode}, timeout=180)
+                summary, conflicts = upgrade_vacation.parse_conversion(output, mode)
+                expect(status != 0, f"{lane.name}: the {mode} of the negative seed exited 0")
+                outcomes[mode] = (summary, conflicts)
+                lane.log(f"{lane.name}: {mode} exit {status}, {summary}"
+                         + "".join(f"; account {account} script {script} {kind}"
+                                   for account, script, kind in conflicts))
+            run.step(f"{lane.name}: start the candidate without the flag for the readback",
+                     server.start)
+            mail = Mail(server, users, record, run.evidence)
+            mail.step = lane.name
+            after = {label: sieve_view(server, mail, label, not NEGATIVE_ACCOUNTS[label][0])
+                     for label in NEGATIVE_ACCOUNTS}
+            server.stop_clean()
+        finally:
+            server.close()
+            run.servers.remove(server)
+        for mode, (summary, conflicts) in outcomes.items():
+            upgrade_vacation.negative_verdict(summary, conflicts, expected,
+                                              negative["scripts"], after)
+        lane.log(f"{lane.name}: check and apply each reported exactly the three seeded "
+                 "conflicts, converted nothing, and every account (the clean control "
+                 "included) reads back its writer scripts")
+        # The remedies, under the writer on a new copy (CHANGELOG-fork.md, vacation step 2).
+        copy_lane(negative["root"], negative["root"], fixed, negative["sealed"])
+        writer = LaneServer(run.args.old_binary, fixed, record, negative["admin"],
+                            run.redactor, logs, f"{lane.name}-writer", role="writer")
+        run.servers.append(writer)
+        try:
+            run.step(f"{lane.name}: start the writer for the remedies", writer.start)
+            mail = Mail(writer, users, record, run.evidence)
+            mail.step = lane.name
+            port = record["vacation"]["ports"]["managesieve"]
+            for label in ("n-include-managed", "n-key-included"):
+                put_scripts(port, users[label], label, [("main", "keep;\r\n")])
+            edited = [script for script in negative["scripts"]["n-edited"]
+                      if script[1] == EDITED_NAME]
+            expect(len(edited) == 1, f"{lane.name}: n-edited holds no edited script")
+            ((name, result),) = mail.calls("n-edited", [("SieveScript/set", {
+                "accountId": mail.account_of("n-edited"),
+                "destroy": [encode_script_id(mail, "n-edited", edited[0][0])]})],
+                JMAP_VACATION)
+            expect(name == "SieveScript/set" and len(result.get("destroyed") or []) == 1,
+                   f"{lane.name}: SieveScript/set destroy answered {name} "
+                   f"{result.get('type')} {result.get('notDestroyed')}")
+            writer.stop_clean()
+        finally:
+            writer.close()
+            run.servers.remove(writer)
+        lane.log(f"{lane.name}: remedies under the writer: the includes of `managed` and of "
+                 "the legacy script removed (ManageSieve), the renamed and edited legacy script "
+                 "destroyed (SieveScript/set destroy)")
+        status, summary, conflicts, _ = conversion_on_copy(
+            lane, fixed, "check", f"{lane.name}-recheck", record, negative["admin"])
+        expect(status == 0 and not conflicts and summary["candidates"] == 3,
+               f"{lane.name}: the check after the remedies reported {summary}, exit {status}")
+        candidate = LaneServer(run.args.candidate_binary, fixed, record, negative["admin"],
+                               run.redactor, logs, f"{lane.name}-apply")
+        run.servers.append(candidate)
+        try:
+            start = run.step(f"{lane.name}: start the candidate with apply", candidate.start,
+                             False, {CONVERT: "apply"})
+            summary, conflicts = upgrade_vacation.parse_conversion(
+                candidate.start_output(start), "apply")
+            expect(not conflicts and summary["converted"] == summary["candidates"] == 3,
+                   f"{lane.name}: the apply after the remedies reported {summary}")
+            mail = Mail(candidate, users, record, run.evidence)
+            mail.step = lane.name
+            converted = [label for label in NEGATIVE_ACCOUNTS if label != "n-edited"]
+            views = {label: vacation_view(mail, label) for label in converted}
+            upgrade_vacation.legacy_fields_verdict(
+                {label: negative["settings"][label] for label in converted}, views)
+            candidate.stop_clean()
+        finally:
+            candidate.close()
+            run.servers.remove(candidate)
+        lane.log(f"{lane.name}: after the remedies the new copy checks clean and apply "
+                 "converts the three remaining responders with their settings")
+    finally:
+        for root in (refused, fixed):
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def encode_script_id(mail, label, document):
+    """The JMAP id of a script document, as SieveScript/get lists it."""
+    ((name, result),) = mail.calls(label, [("SieveScript/get", {
+        "accountId": mail.account_of(label), "ids": None, "properties": ["id"]})],
+        JMAP_VACATION)
+    expect(name == "SieveScript/get", f"{label}: SieveScript/get answered {name}")
+    for script in result.get("list") or []:
+        if decode_id(script["id"]) == document:
+            return script["id"]
+    raise GateError(f"{label}: script {document} is not listed")
+
+
+def lane_rollback(lane):
+    """Copy D: a candidate-only change after the production order on a rehearsal copy, then
+    the untouched seed restored with the old binary and its configuration."""
+    run = lane.run
+    vacation_check_copy(lane)
+    lane.start(**{CONVERT: "apply", "STALWART_UPDATE_ROLE_PERMISSIONS": "true"})
+    grant_masked_permissions(lane)
+    reindex(lane, (O1, *KEY_ACCOUNTS, *PRODUCTION_ACCOUNTS))
+    marker = new_marker("rollback")
+    run.redactor.secret(marker)
+    imap_append(lane.server, run.users[O1], plain_message(
+        f"control@{DOMAIN}", run.users[O1][0], f"Rollback change {marker}",
+        "A candidate-only message."), f"{lane.name}: the candidate-only message")
+    deadline = time.monotonic() + 180
+    while True:
+        found = lane.mail.query("admin", O1, {"subject": marker})
+        if found is not None and len(found[0]) == 1:
+            break
+        expect(time.monotonic() < deadline,
+               f"{lane.name}: the candidate-only message was not found")
+        time.sleep(1)
+    changed = dict(run.vacation["settings"]["v-on"], subject=f"Candidate change {marker}")
+    set_vacation(lane.mail, "v-on", changed)
+    seen = vacation_view(lane.mail, "v-on")["subject"] == changed["subject"]
+    rehearsal = {"change": {"mail": found[0][0], "vacation": "v-on"},
+                 "seen": {"mail": True, "vacation": seen}}
+    lane.log(f"{lane.name}: candidate-only changes made and read back on the rehearsal copy: "
+             f"a message in O1 ({found[0][0]}) and v-on's vacation subject")
+    lane.stop()
+    restore = copy_root(run, f"{lane.name}-restore")
+    try:
+        copy_lane(run.seed_root, run.seed_root, restore, run.sealed)
+        lane.log(f"{lane.name}: restored the untouched seed (tree sha256 {run.sealed}) with "
+                 "its configuration")
+        writer = LaneServer(run.args.old_binary, restore, lane.record, run.admin,
+                            run.redactor, run.work / "server-logs", f"{lane.name}-restore",
+                            role="writer")
+        run.servers.append(writer)
+        candidate = lane.use(writer)
+        run.lane_roles = None
+        try:
+            lane.start()
+            restored = writer_view(run, writer, lane.mail)
+            ((name, result),) = lane.mail.calls("admin", [("Email/query", {
+                "accountId": lane.mail.account_of(O1), "filter": {"subject": marker}})])
+            expect(name == "Email/query" and not result.get("ids"),
+                   f"{lane.name}: the restore finds the candidate-only message")
+            upgrade_vacation.rollback_verdict(run.vacation["rollback"], rehearsal, restored)
+            lane.stop()
+        finally:
+            writer.close()
+            run.servers.remove(writer)
+            lane.use(candidate)
+    finally:
+        shutil.rmtree(restore, ignore_errors=True)
+    lane.log(f"{lane.name}: the old binary on the restored seed: every old login, O1's and "
+             "the ordinary account's mail ids, the key accounts' served ids, the shared "
+             "event's content, the responders' settings and every vacation account's scripts "
+             "read back as recorded; the candidate-only changes are absent")
+
+
+def lane_remedy(lane):
+    """Task 6's rollback remedy, labelled as the remedy, not a rollback: the candidate
+    rebuilds K1 (version 2), then the old binary on the same copy refuses K1's keyed read,
+    runs K1's reindex task, and serves the next keyed request (version 1 again)."""
+    run = lane.run
+    lane.start()
+    keyed_rebuild(lane, K1)
+    lane.stop()
+    expect_rebuilt(lane, lane.inspect(), K1)
+    lane.log(f"{lane.name}: offline: K1 holds a version 2 manifest")
+    writer = LaneServer(run.args.old_binary, lane.server.directory, lane.record, run.admin,
+                        run.redactor, run.work / "server-logs", f"{lane.name}-writer",
+                        role="writer")
+    run.servers.append(writer)
+    candidate = lane.use(writer)
+    try:
+        lane.start()
+        ((name, result),) = lane.mail.calls(K1, [("Email/get", {
+            "accountId": lane.mail.account_of(K1), "ids": [lane.record["keys"][K1]["needle"]],
+            "properties": ["id"]})])
+        expect(name == "error" and (result.get("type") == "serverUnavailable"
+                                    or is_unavailable(result)),
+               f"{lane.name}: K1's keyed Email/get under the old binary answered {name} "
+               f"{result.get('type')}")
+        lane.log(f"{lane.name}: the old binary refuses K1's keyed Email/get "
+                 f"({result.get('type')})")
+        reindex(lane, (K1,))
+        (ids, _), unavailable = lane.mail.served(K1, K1, FULL, lane.args.rebuild_bound,
+                                                 f"{lane.name}: K1")
+        expect(ids == [lane.record["keys"][K1]["needle"]],
+               f"{lane.name}: K1's served query returned {ids}")
+        lane.log(f"{lane.name}: after the reindex under the old binary K1's keyed query is "
+                 f"served after {unavailable} unavailable answers")
+        lane.stop()
+        inspection = lane.inspect()
+        expect(inspection["field152"].get(lane.number(K1)) == 1,
+               f"{lane.name}: K1's field 152 is not a version 1 manifest after the remedy")
+        lane.log(f"{lane.name}: offline: K1 holds a version 1 manifest again")
+    finally:
+        writer.close()
+        run.servers.remove(writer)
+        lane.use(candidate)
+
+
+LANES.update({"vacation": lane_vacation, NEGATIVE_LANE: lane_negative,
+              "rollback": lane_rollback, "remedy": lane_remedy})
 
 
 def lane_list(text):
