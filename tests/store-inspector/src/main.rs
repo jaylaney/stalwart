@@ -4,7 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
-//! `upgrade-store-inspector [tokens | leak-scan --markers <file> | raw-scan --markers <file>]
+//! `upgrade-store-inspector [tokens | leak-scan --markers <file> | raw-scan --markers <file> |
+//! terms --markers <file>]
 //! --db <rocksdb directory> --scratch <empty directory>`
 //!
 //! Opens a stopped store read-only. Without a subcommand it prints field 152 of every account
@@ -14,7 +15,9 @@
 //! the server's value encodings and counts the markers of the marker file by label, in the
 //! format of `Scan::render`. `raw-scan` reads every file under the store directory byte by
 //! byte, without opening the store, and counts the markers by label and kind of file, in the
-//! format of `RawScan::render`. RocksDB's info log goes to the scratch directory, so the
+//! format of `RawScan::render`. `terms` counts the search index's term keys (column family
+//! `z`) by index and account and, for each marker with a 16-hex token, the keys of that token,
+//! in the format of `TermScan::render`. RocksDB's info log goes to the scratch directory, so the
 //! store's own files are left as they were.
 
 use rocksdb::{DB, IteratorMode, Options};
@@ -25,6 +28,7 @@ use upgrade_store_inspector::{
     manifest, principal_link,
     raw::RawScan,
     render,
+    terms::{TERM_CF, TermScan},
     tokens::{TokenGrants, render_tokens, token_record_account, token_record_grants},
 };
 
@@ -34,6 +38,7 @@ enum Command {
     Tokens,
     LeakScan,
     RawScan,
+    Terms,
 }
 
 struct Arguments {
@@ -49,6 +54,7 @@ fn arguments() -> Result<Arguments, String> {
         Some("tokens") => Command::Tokens,
         Some("leak-scan") => Command::LeakScan,
         Some("raw-scan") => Command::RawScan,
+        Some("terms") => Command::Terms,
         _ => Command::Inspect,
     };
     if command != Command::Inspect {
@@ -60,7 +66,12 @@ fn arguments() -> Result<Arguments, String> {
         match flag.as_str() {
             "--db" => db = Some(PathBuf::from(value)),
             "--scratch" => scratch = Some(PathBuf::from(value)),
-            "--markers" if matches!(command, Command::LeakScan | Command::RawScan) => {
+            "--markers"
+                if matches!(
+                    command,
+                    Command::LeakScan | Command::RawScan | Command::Terms
+                ) =>
+            {
                 markers = Some(PathBuf::from(value))
             }
             _ => return Err("unknown flag".into()),
@@ -68,7 +79,11 @@ fn arguments() -> Result<Arguments, String> {
     }
     let db = db.ok_or("--db is required")?;
     let scratch = scratch.ok_or("--scratch is required")?;
-    if matches!(command, Command::LeakScan | Command::RawScan) && markers.is_none() {
+    if matches!(
+        command,
+        Command::LeakScan | Command::RawScan | Command::Terms
+    ) && markers.is_none()
+    {
         return Err("--markers is required".into());
     }
     if !db.join("CURRENT").is_file() {
@@ -155,6 +170,20 @@ fn leak_scan(db: &DB, families: &[String], markers: &PathBuf) -> Result<String, 
     Ok(scan.render())
 }
 
+fn terms(db: &DB, markers: &PathBuf) -> Result<String, String> {
+    let text = std::fs::read_to_string(markers).map_err(|_| "the marker file is unreadable")?;
+    let markers = parse_markers(&text)?;
+    let handle = db
+        .cf_handle(TERM_CF)
+        .ok_or_else(|| format!("column family {TERM_CF} is missing"))?;
+    let mut scan = TermScan::default();
+    for item in db.iterator_cf(&handle, IteratorMode::Start) {
+        let (key, _) = item.map_err(|err| format!("read {TERM_CF}: {err}"))?;
+        scan.add(&markers, &key);
+    }
+    Ok(scan.render(&markers))
+}
+
 /// Every regular file under `directory`, by path relative to it, sorted.
 fn files(
     directory: &std::path::Path,
@@ -216,6 +245,10 @@ fn run() -> Result<String, String> {
         Command::LeakScan => leak_scan(
             &db,
             &families,
+            arguments.markers.as_ref().ok_or("--markers is required")?,
+        ),
+        Command::Terms => terms(
+            &db,
             arguments.markers.as_ref().ok_or("--markers is required")?,
         ),
         Command::RawScan => Err("the raw scan does not open the store".into()),

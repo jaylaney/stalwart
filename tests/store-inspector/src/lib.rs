@@ -20,10 +20,11 @@
 //!   and commits (`hash`, 32 bytes) have other lengths.
 //!
 //! `leak` holds the leak scan's decoder and report, `raw` the raw pass over the store's files,
-//! and `tokens` field 153's reader.
+//! `terms` the search index's term keys by account, and `tokens` field 153's reader.
 
 pub mod leak;
 pub mod raw;
+pub mod terms;
 pub mod tokens;
 
 pub const PROPERTY_CF: &str = "p";
