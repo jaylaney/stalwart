@@ -6,23 +6,57 @@ The inherited [CHANGELOG.md](CHANGELOG.md) records upstream Stalwart history.
 
 ## Unreleased
 
-Removing a passkey from an ordinary account triggers best-effort revocation of all the account's
-OAuth grants, including grants issued after signing in with a password or a different passkey.
-Apps using revoked grants will ask you to sign in again. If grant cleanup encounters a storage
-error, the server logs it and can still report that the passkey was removed. Any grants left in
-the store can remain usable.
+Nothing beyond the `0.5.0-beta.1` candidate below.
 
-Ordinary accounts keep upstream's request-body tracing. With body tracing enabled, an ordinary
-account's password sent to `x:Passkey/registrationOptions` appears in `HttpEvent::RequestBody`,
-as `x:AccountPassword/set` already does. Key accounts' JMAP bodies stay untraced. (Project owner
-decision, 2026-12-07.)
+## 0.5.0-beta.1 — candidate, not yet published
 
-Operator note: if `setup-token` stops after writing its pending record (a crash, or its
-`setup-token cleanup incomplete, retry` answer), an account that also holds a password can keep a
-pending record without a marker. Until it is withdrawn, the account is treated as a zero-access
-account for passkey sign-in and registration, masked-address changes and invitations to its masked
-addresses. Run `setup-token` for the account again: it answers a 409 (usually `account already has
-credentials`, or an earlier data blocker) and withdraws the stale record.
+Tag on publication: `fork-v0.5.0-beta.1`. A prerelease candidate that moves the fork from upstream
+Stalwart `v1.0.3` to `v1.2.3` and supports a direct in-place upgrade of a store written by
+`0.4.0-beta.1`. Its date, source commit and verification results are added at publication. Until
+the two-binary upgrade test and the candidate's final qualification have run, the upgrade below is
+specified but **its compatibility is pending**, and no claim of general client or production
+readiness is made.
+
+### Provenance
+
+- Fork source: the commit the tag `fork-v0.5.0-beta.1` will name. The published release notes and
+  the shipped `stalwart.provenance.json` record the full commit.
+- Fully integrated upstream base: Stalwart `v1.2.3`, commit
+  `a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e`, merged through the `v1.1.1` checkpoint
+  (`3adead91f3c87e7415b58c9ed8e6ec05a5dda521`) and including `v1.1.0` to `v1.2.2`; see the
+  [upstream changelog](CHANGELOG.md). Pinned in `fork-release.toml` and in the verifier's
+  `PINNED_UPSTREAM_TAGS`. Internal crates and numeric compatibility checks follow `1.2.3`; the
+  fork-owned `vault` crate keeps `0.16.25`.
+- No additional upstream backports.
+- `--version` prints
+  `Stalwart Server fork v0.5.0-beta.1 (upstream v1.2.3 a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e; source <commit>; clean)`.
+- The upgrade's [outcome note](docs/superpowers/plans/2026-12-07-stalwart-1.2.3-upgrade-outcome.md)
+  records the merge, the decisions, the reviews and the test evidence.
+
+### Supported upgrade source
+
+The one supported source is a store written by `0.4.0-beta.1` (upstream `v1.0.3`), OSS edition,
+on a single RocksDB node. The store schema version is unchanged (base 7 with the OSS flag), and
+the fork's stored fields (150 to 153) and log classes do not collide with upstream's new ones, so
+the candidate opens such a store without a conversion step beyond the two below (vacation
+responses and search indexes). Earlier releases, the enterprise edition, other store backends and
+clusters are not supported sources for this release; each would need its own evidence. Fresh
+stores are supported.
+
+**Compatibility is pending.** The direct upgrade is to be proven by a two-binary test (the
+`0.4.0-beta.1` artifact writes a seeded store, this candidate opens it) and by the candidate's
+final qualification. Until both report, treat the upgrade as untested.
+
+### Before the upgrade
+
+- **Back up first.** Stop the server and take a complete snapshot of the database, the blob store
+  and the configuration; wait until the snapshot has completed before any start of the new
+  binary, recovery mode included, since a start can write registry defaults. Keep the matching
+  `0.4.0-beta.1` binary and configuration with it.
+- **Hold traffic.** Keep inbound mail and client traffic held from the stop until the vacation
+  conversion and the ordinary-account reindex below have finished.
+
+### Operator actions
 
 Vacation responses after the upgrade to Stalwart 1.2.3. 0.4.0-beta.1 kept each account's
 vacation response as a Sieve script named `vacation`; 1.2.3 keeps it in the account's managed
@@ -82,6 +116,11 @@ recompiled on first use, which can allow each sender it already answered one mor
 the conversion's own. Bootstrap and recovery mode ignore the variable. Accounts with zero-access keys
 convert the same way, as vacation responses are stored unencrypted.
 
+Check mode and startup writes: `check` itself writes nothing, but the start that runs it does what
+every start does before the scan: it inserts any missing registry defaults and, on a store without
+one, writes the schema marker. Run `check` only on a disposable restored copy, never on the
+production store.
+
 Search after the upgrade to Stalwart 1.2.3. 1.2.3 indexes mail differently: an address's local
 part, its domain labels and parent domains are searchable; a Message-ID header search matches the
 identifier with or without angle brackets; and an impossible Date header (such as 31 February)
@@ -128,6 +167,166 @@ whole identifier.
     account. It resets the index without the keys, and the next request that holds the keys
     rebuilds it as version 1.
   - A cluster that mixes 0.4.0-beta.1 and 1.2.3 nodes is unsupported.
+
+Other actions:
+
+- **Default roles.** Upstream 1.1 and 1.2 add permissions that default roles created earlier lack
+  (passkeys `sysPasskey*`; mail rules `sysMailRule*`; junk e-mail lists `sysBlockedSender*` and
+  `sysSafeSender*`; calendar settings `sysCalendarSettings*`). Start once with
+  `STALWART_UPDATE_ROLE_PERMISSIONS=true`, or add them with the recovery administrator, then
+  remove the variable. Review custom roles separately, in particular `SysQueuedMessageGet` and
+  `FetchAnyBlob`, which reads any blob and is equivalent to operator access to message content.
+- **WebUI.** Upgrade the WebUI to a version compatible with upstream 1.2 (upstream 1.2.0 names
+  2.1.1) and check sign-in.
+- **Spam-filter rules.** Run a `SpamFilterMaintenance` task with `maintenanceType` `updateRules`
+  to install rules 3.0.5 or later, which score the new QR-code tags (upstream 1.2.2).
+- **SMTP relay credentials.** Upstream 1.2.2 does not carry over relay routes' `authUsername` and
+  `authSecret`. Enter them again in the route's new `auth` setting (`auth.@type` `Basic`,
+  `auth.username`, `auth.secret`).
+- **Renamed setting.** Upstream 1.2.3 renames `archiveDeletedItemsFor` to `archiveDeletedEmailsFor`;
+  stored settings are kept, but deployment JSON that uses the old name must be updated.
+- **Online backups.** Upstream 1.2.2 adds scheduled online backups. Read back `backupTarget` after
+  the upgrade; it should be `Disabled`, the default, unless you mean to enable it.
+- **Resource accounts.** Upstream 1.2 adds room and equipment accounts with booking and delegates.
+  They are ordinary accounts: setup refuses to enrol one as a key account (`setup-token` answers
+  409 `not a user account`), and an existing account cannot be converted to a resource
+  (`x:Account/set` answers `invalidProperties` on `@type`, "Cannot change the type of an existing
+  account.").
+- **Tell key-account users** that a calendar colour they set over CalDAV under `0.4.0-beta.1` is
+  not carried over; they set it again after the upgrade.
+- **Outbound lookups.** Upstream's default ASN and GeoIP settings download location databases from
+  `github.com/sapics/ip-location-db` at every start and every 24 hours, which tells GitHub the
+  server's IP address and user agent. The fork keeps upstream's default. To avoid it, set the
+  `x:Asn` setting to `Disabled` or point its URLs at local `file://` copies.
+
+Operator note: if `setup-token` stops after writing its pending record (a crash, or its
+`setup-token cleanup incomplete, retry` answer), an account that also holds a password can keep a
+pending record without a marker. Until it is withdrawn, the account is treated as a zero-access
+account for passkey sign-in and registration, masked-address changes and invitations to its masked
+addresses. Run `setup-token` for the account again: it answers a 409 (usually `account already has
+credentials`, or an earlier data blocker) and withdraws the stale record.
+
+### Authentication and session changes
+
+- **A credential change ends open sessions.** A key account's open IMAP, POP3, ManageSieve, SMTP
+  AUTH, WebSocket and EventSource sessions end at their next command, request or push once the
+  credential they logged in with is no longer valid: a password change, a second-factor change or
+  a recovery ends the sessions opened with the password; revoking an app password ends that app
+  password's sessions, while the password's sessions and other app passwords' stay; a browser
+  token's sessions end at its expiry, at its grant's revocation and at any of the password
+  changes above. IMAP
+  answers `* BYE`, SMTP `421`, ManageSieve `NO` then closes, POP3 closes, and a WebSocket closes
+  with code 1008. Setting a key account up ends the sessions it had while it was ordinary,
+  master-user and impersonated sessions included. A session also ends when its account's key
+  record cannot be read. Ordinary accounts follow upstream: a revoked grant or an expired app
+  password or API key ends the session, and an account change that leaves the permissions
+  unchanged renews it once.
+- **Traces stay quiet across a credential change.** From the moment an account's cached
+  credentials are invalidated until an open session has renewed, the session's raw input is traced
+  as `[redacted]`, for every account.
+- **Passkeys.** Ordinary accounts can register passkeys and sign in with them (upstream 1.1). Key
+  accounts cannot: `x:Passkey/registrationOptions` answers `forbidden`, a passkey create answers
+  `forbidden`, and a key account's passkey sign-in fails without issuing a grant. Setup refuses an
+  account that holds a passkey (`account already has credentials`).
+- **Masked addresses** (open source from upstream 1.1.1) are refused for key accounts
+  (`x:MaskedEmail/set` answers `forbidden`), and setup refuses an account that holds one
+  (`account already holds masked addresses`).
+- **Working hours** (upstream 1.2) are refused for key accounts: `x:CalendarSettings/set`
+  answers `forbidden`, a CalDAV `calendar-availability` PROPPATCH answers 403, and setup refuses an
+  account that saved some (`account already holds working hours`). A key account's free/busy
+  answers 3.7 and contributes no periods (issue #110).
+- **MDN** (upstream 1.2): `MDN/send` and `MDN/parse` answer `forbidden` for a key account, or an
+  account being set up, as caller or as the request's account, and the session and
+  `Principal/get` do not offer the MDN capability to it.
+- **Device-code polling.** A malformed `device_code` now answers `invalid_grant` instead of
+  `expired_token`, for every account (upstream's check). A well-formed unknown device code still
+  answers `expired_token`, and a pending one `authorization_pending`.
+- **Self-registered OAuth clients** may request the full scope and use the device flow, as upstream
+  1.2 allows. The full scope carries the account's whole role, so key accounts should hold no
+  administrative or extra permissions. Device grants stay keyless for key accounts.
+
+Removing a passkey from an ordinary account triggers best-effort revocation of all the account's
+OAuth grants, including grants issued after signing in with a password or a different passkey.
+Apps using revoked grants will ask you to sign in again. If grant cleanup encounters a storage
+error, the server logs it and can still report that the passkey was removed. Any grants left in
+the store can remain usable.
+
+Ordinary accounts keep upstream's request-body tracing. With body tracing enabled, an ordinary
+account's password sent to `x:Passkey/registrationOptions` appears in `HttpEvent::RequestBody`,
+as `x:AccountPassword/set` already does. Key accounts' JMAP bodies stay untraced. (Project owner
+decision, 2026-12-07.)
+
+### Changes for every account
+
+The owner accepted these upstream changes for every account:
+
+- Free/busy is shared by default within a tenant (`shareFreeBusy`), over CalDAV scheduling and
+  JMAP `Principal/getAvailability`. Key accounts still answer 3.7 and contribute no periods.
+- Local delivery adds a `Return-Path` header (about 33 bytes), which counts toward quota.
+- A Sieve `reject` sends its notice only to a verified return path, so over LMTP it is silent by
+  default.
+- Cancelling an `EmailSubmission` already delivered to any recipient answers `cannotUnsend`.
+- An IMAP APPEND to INBOX no longer trains the spam classifier as ham; only Junk, `$Junk` and
+  `$NotJunk` train.
+- Vacation replies are base64-encoded.
+- `Email/import` and IMAP APPEND raise no `EmailDelivery` push; only delivery does.
+- IMAP: STARTTLS is refused after login; messages delivered while a mailbox is selected appear after
+  the next NOOP or command response; IDLE no longer follows `EXISTS` with `FETCH`.
+- JMAP: `/get` lists a repeated id once; `sentAt` is `null` for an impossible `Date` header or a
+  year outside 1900 to 3000; `shareWith` is `null` when nothing is shared; the session gains
+  `urn:ietf:params:jmap:mail:share` and `urn:ietf:params:jmap:mdn`; `SieveScript/set` errors use
+  RFC 9661's names; `ContactCard/parse` returns a list; a same-UID `CalendarEvent/set` competitor
+  of an ordinary account gets a method-level `serverUnavailable` (a key account's gets a
+  per-object `forbidden`).
+- CalDAV: OPTIONS advertises `calendar-availability` and `inbox-availability`; VAVAILABILITY and
+  AVAILABLE components are not storable in a calendar; `calendar-color` and `calendar-order` are
+  live per-user properties (on a key calendar the colour is sealed and the order is visible); a
+  delegate's REQUEST can be refused with `SenderIsNotOrganizer`; attendees with `RSVP=FALSE` are
+  invited, key organizers included.
+- The Sieve string limit defaults to 8192; the spam filter adds `HTML_IMAGE_ONLY`; a DSN's
+  delivery-status part is 7-bit.
+- POP3's NOOP, CAPA and QUIT skip the access check, so QUIT still commits deletions marked before a
+  credential change.
+
+### Upstream benefits
+
+Among upstream 1.1 to 1.2.3's changes (see the [upstream changelog](CHANGELOG.md)): open sessions
+end when their OAuth grant is revoked or their app password or API key expires; mailbox-sharing
+authorization fixes; concurrent thread merges no longer swap or drop messages; concurrent creates
+with the same calendar UID no longer store duplicates; pipelined IMAP FETCH no longer corrupts
+large literals; ordinary accounts gain passkeys, masked addresses, managed mail rules and sender
+lists, working hours and resource accounts; and JMAP blob downloads honour a single byte range.
+Microsoft Exchange protocols stay out of the product build.
+
+### Known limits
+
+- Key accounts do not support working hours or free/busy (issue #110).
+- A key account's open session is not woken by a credential change: an idle IMAP or POP3 session
+  keeps its keys in memory until its next command, wake or timeout, and serves nothing before it
+  renews (issue #111).
+- A key account's browser grant replayed without its secret is refused before rotation, so
+  upstream's replay revocation does not delete the grant; it stays until it expires or is revoked.
+- A key calendar colour set over CalDAV under `0.4.0-beta.1` is lost (above).
+- An early exit from startup (a refusal, a vacation `check`, a conflicting `apply`) can end in
+  `SIGABRT` instead of its exit status, about once in thirty runs: upstream's background
+  ASN/GeoIP download can still be running while the exit-time destructors run (aws-lc issue
+  #3818). It fails safe: the exit is nonzero either way, and nothing is written on a refusal.
+  A shutdown by SIGTERM is unaffected.
+
+### Rollback
+
+Once the candidate has started, rollback means restoring the completed pre-upgrade snapshot
+together with the matching `0.4.0-beta.1` binary and configuration, and loses every write since.
+The shared schema marker cannot tell an older binary that the store was written by a newer one,
+so running `0.4.0-beta.1` on a store this candidate wrote is not a rollback (the search entry
+above gives one effect). After real writes have been acknowledged, prefer a forward fix; a
+restore needs an explicit decision on the data it loses.
+
+### Verification and outstanding gates
+
+Recorded at publication. Pending now: the two-binary upgrade test on Linux, the candidate's final
+qualification and product build, native client verification, and the gates carried over from
+`0.4.0-beta.1`.
 
 ## 0.4.0-beta.1 — 2026-11-21
 

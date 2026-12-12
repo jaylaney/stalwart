@@ -106,9 +106,44 @@ the clean-context whole-branch review carried over from `0.2.0-beta.1`.
 `fork-release.toml` is the fork identity source: it records the fork version and upstream base
 tag/full commit. The shipping `stalwart` package version must match it.
 
-### Current prerelease `0.4.0-beta.1`
+### Candidate `0.5.0-beta.1`
 
-The current prerelease is `0.4.0-beta.1` (tag `fork-v0.4.0-beta.1`, titled
+The next prerelease, `0.5.0-beta.1` (tag `fork-v0.5.0-beta.1` on publication), is a candidate and
+not yet published. It integrates upstream Stalwart `v1.2.3`
+(`a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e`), merged through the `v1.1.1` checkpoint. Internal
+upstream crate versions and numeric compatibility checks follow `1.2.3`; the fork-owned `vault`
+crate retains `0.16.25`.
+
+It is the fork's first release that supports a direct in-place upgrade of existing data. The
+supported source is a store written by `0.4.0-beta.1`, OSS edition, on a single RocksDB node.
+Earlier releases, the enterprise edition, other store backends and clusters are not supported
+sources; each would need its own evidence. The store schema version is unchanged, and no stored
+struct layout changes. Two conversions run on the upgraded store: a legacy vacation response is
+converted at one startup under `STALWART_CONVERT_LEGACY_VACATION` (`check` on a restored copy,
+then `apply` on the first start that serves mail, with every other node stopped), and each key
+account's search index is rebuilt at its first keyed mail request, after which its clients resync
+once. Ordinary accounts' existing mail is reindexed by the operator's per-account task, with
+traffic held until the index queue is empty. A previously answered sender can get at most one
+more vacation reply across the conversion. The [fork changelog](../CHANGELOG-fork.md) holds the
+procedures, the other operator actions (default-role permissions, rules 3.0.5, relay
+credentials, resource accounts) and the changes to authentication and sessions.
+
+Back up before the upgrade: stop the server, take a complete snapshot of the database, blob store
+and configuration, and wait for it to complete before any start of the candidate, recovery mode
+included, since a start can write registry defaults. Once the candidate has started, rollback
+means restoring that snapshot together with the matching `0.4.0-beta.1` binary and
+configuration, and loses every write since; the shared schema marker cannot detect a downgrade,
+so running the older binary on the upgraded store is not a rollback. After real writes have been
+acknowledged, prefer a forward fix, and decide explicitly on any loss before a restore.
+
+Compatibility is pending until the two-binary upgrade test (the `0.4.0-beta.1` artifact writes a
+seeded store, the candidate opens it) and the candidate's final qualification report. Its other
+pending gates are those carried over from `0.4.0-beta.1` below. It stays a prerelease until its
+applicable gates pass.
+
+### Prerelease `0.4.0-beta.1`
+
+The previous prerelease is `0.4.0-beta.1` (tag `fork-v0.4.0-beta.1`, titled
 `release-0.4.0-beta-1`, published 2026-11-21). It integrates upstream Stalwart `v1.0.3`
 (`8b32686532d34623e9ce8e1237cf2bed9554af38`) and adds release 7 (mail search and threads for
 key accounts) and release 6 (JMAP calendars and browser sign-in for key accounts). Internal
