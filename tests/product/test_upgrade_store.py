@@ -1442,3 +1442,442 @@ class RollbackTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+TERMS_REPORT = textwrap.dedent("""\
+    upgrade-store-terms 1
+    account index=email account=4 keys=120 inline=100 hashed=20
+    account index=calendar account=4 keys=8 inline=8 hashed=0
+    account index=contacts account=7 keys=3 inline=3 hashed=0
+    token label=control-mail index=email account=4 keys=2
+    token label=control-event index=calendar account=4 keys=1
+    end keys=131 accounts=3 global=0 malformed=0
+    """)
+
+
+class TermIndexTests(unittest.TestCase):
+    """The term-key report over the stopped store: key accounts hold no Email or Calendar
+    term, the ordinary control holds some, the controls' tokens are there and no private
+    marker's is (review A1)."""
+
+    def verdict(self, text, keys=(7, 9), ordinary=(4,), required=("control-mail",
+                                                                   "control-event")):
+        return upgrade_store.terms_verdict(upgrade_store.parse_terms_report(text),
+                                           LEAK_MARKERS, keys, ordinary, required)
+
+    def test_a_clean_report_passes(self):
+        summary = self.verdict(TERMS_REPORT)
+        self.assertEqual(summary["ordinary"], {4: 120})
+        self.assertEqual(summary["controls"], {"control-mail": 2, "control-event": 1})
+        self.assertEqual(summary["keys"], 131)
+
+    def test_a_key_accounts_email_or_calendar_term_fails(self):
+        for index in ("email", "calendar"):
+            text = TERMS_REPORT.replace(
+                "token label=control-mail",
+                f"account index={index} account=9 keys=1 inline=1 hashed=0\n"
+                "token label=control-mail").replace("keys=131 accounts=3",
+                                                    "keys=132 accounts=4")
+            with self.subTest(index=index), self.assertRaises(GateError):
+                self.verdict(text)
+
+    def test_an_ordinary_control_without_email_terms_fails(self):
+        with self.assertRaises(GateError):
+            self.verdict(TERMS_REPORT, ordinary=(4, 5))
+
+    def test_a_private_token_fails(self):
+        text = TERMS_REPORT.replace(
+            "end keys", "token label=private-mail index=email account=9 keys=1\nend keys")
+        with self.assertRaises(GateError):
+            self.verdict(text)
+
+    def test_a_missing_control_token_fails(self):
+        text = TERMS_REPORT.replace(
+            "token label=control-event index=calendar account=4 keys=1\n", "")
+        with self.assertRaises(GateError):
+            self.verdict(text)
+
+    def test_an_untokened_marker_fails(self):
+        text = TERMS_REPORT.replace("upgrade-store-terms 1\n",
+                                    "upgrade-store-terms 1\nuntokened label=private-event\n")
+        with self.assertRaises(GateError):
+            self.verdict(text)
+
+    def test_malformed_term_reports_fail(self):
+        for text in ("", TERMS_REPORT.replace("terms 1", "terms 2"),
+                     TERMS_REPORT.replace("end keys=131", "end keys=130"),
+                     TERMS_REPORT.replace("accounts=3", "accounts=2"),
+                     TERMS_REPORT.replace("malformed=0", "malformed=1"),
+                     TERMS_REPORT.replace("inline=100 hashed=20", "inline=100 hashed=19"),
+                     TERMS_REPORT.replace("token label=control-mail",
+                                          "token label=unknown"),
+                     TERMS_REPORT + "extra\n"):
+            with self.subTest(text=text), self.assertRaises(GateError):
+                self.verdict(text)
+
+
+class ReviewWaveTests(unittest.TestCase):
+    """Task 11's review wave: the log positive control (A3), the raw pass's control in an
+    SST file (A8), the failure line (A15), the binary digests (A16) and the copy digests
+    (A17)."""
+
+    def test_a_log_control_must_be_found_in_a_log(self):
+        report = upgrade_store.parse_leak_report(LEAK_REPORT)
+        summary = upgrade_store.leak_verdict(report, {"control-mail": 2}, LEAK_MARKERS,
+                                             log_controls=("control-mail",))
+        self.assertEqual(summary["log_controls"], {"control-mail": 2})
+        with self.assertRaises(GateError):
+            upgrade_store.leak_verdict(report, {}, LEAK_MARKERS,
+                                       log_controls=("control-mail",))
+        with self.assertRaises(GateError):
+            upgrade_store.leak_verdict(report, {"control-mail": 1, "private-mail": 1},
+                                       LEAK_MARKERS, log_controls=("control-mail",))
+
+    def test_the_raw_pass_can_require_a_control_in_an_sst_file(self):
+        report = upgrade_store.parse_raw_report(RAW_REPORT)
+        summary = upgrade_store.raw_verdict(report, LEAK_MARKERS, sst_control=True)
+        self.assertEqual(summary["kinds"], {"control-mail": ["sst"], "control-event": ["wal"]})
+        moved = upgrade_store.parse_raw_report(RAW_REPORT.replace(
+            "hit label=control-mail kind=sst", "hit label=control-mail kind=wal"))
+        upgrade_store.raw_verdict(moved, LEAK_MARKERS)
+        with self.assertRaises(GateError):
+            upgrade_store.raw_verdict(moved, LEAK_MARKERS, sst_control=True)
+
+    def test_every_exception_in_a_run_ends_in_a_failed_line(self):
+        for error in (RuntimeError("boom"), AttributeError("x"), TypeError("y"),
+                      IndexError("z"), GateError("gate")):
+            with tempfile.TemporaryDirectory() as raw, self.subTest(error=repr(error)):
+                run = upgrade_store.Run.__new__(upgrade_store.Run)
+                run.lines, run.record, run.sink, run.servers = [], {}, None, []
+                run.log = run.lines.append
+                run.args = type("Args", (), {"log_dir": Path(raw).resolve() / "logs",
+                                             "timeout": 60})
+
+                def fail(error=error):
+                    raise error
+                run.prepare = fail
+                run.retain = lambda logs: None
+                run.cleanup = lambda: None
+                status = upgrade_store.Run.run(run)
+                self.assertNotEqual(status, 0)
+                self.assertTrue(any(line.startswith("FAILED: ") for line in run.lines),
+                                run.lines)
+
+    def test_a_binary_changed_during_the_run_fails(self):
+        with tempfile.TemporaryDirectory() as raw:
+            path = Path(raw) / "bin"
+            path.write_bytes(b"one")
+            digest = upgrade_store.sha256_file(path)
+            upgrade_store.expect_same_binary(path, digest, "writer")
+            path.write_bytes(b"two")
+            with self.assertRaises(GateError):
+                upgrade_store.expect_same_binary(path, digest, "writer")
+
+
+class ManifestLane:
+    """A lane with one key account's recorded version 1 links (review A12)."""
+    name = "gate"
+
+    def __init__(self):
+        self.record = {"accounts": {"K3": {"number": 9}},
+                       "offline": {"K3": {"links": ["a" * 64, "b" * 64]}}}
+
+    def number(self, target):
+        return self.record["accounts"][target]["number"]
+
+
+class VersionOneTests(unittest.TestCase):
+    def test_the_v1_manifest_and_links_must_be_present_before_the_deletion(self):
+        lane = ManifestLane()
+        whole = {"field152": {9: 1}, "links": {9: {"a" * 64, "b" * 64, "c" * 64}}}
+        upgrade_store.expect_version_one(lane, whole, "K3")
+        for inspection in ({"field152": {}, "links": whole["links"]},
+                           {"field152": {9: 2}, "links": whole["links"]},
+                           {"field152": {9: 1}, "links": {9: {"a" * 64}}},
+                           {"field152": {9: 1}, "links": {}}):
+            with self.subTest(inspection=inspection), self.assertRaises(GateError):
+                upgrade_store.expect_version_one(lane, inspection, "K3")
+
+
+class CopyStoppedTests(unittest.TestCase):
+    """A copy of a stopped lane store: the source's digest, independence (review A17)."""
+
+    def make_source(self, base):
+        source = base / "source"
+        (source / "data").mkdir(parents=True)
+        (source / "data" / "CURRENT").write_text("MANIFEST-000001\n")
+        (source / "store.json").write_text(json.dumps(
+            {"@type": "RocksDb", "path": str(source / "data")}))
+        return source
+
+    def test_a_copy_equal_to_its_source_passes(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw).resolve()
+            source = self.make_source(base)
+            copy = upgrade_store.copy_stopped(source, base / "copy")
+            self.assertEqual(json.loads((copy / "store.json").read_text())["path"],
+                             str(copy / "data"))
+
+    def test_a_copy_that_differs_from_its_source_fails(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw).resolve()
+            source = self.make_source(base)
+            original = shutil.copytree
+
+            def corrupt(src, dst, **kwargs):
+                result = original(src, dst, **kwargs)
+                (Path(dst) / "data" / "CURRENT").write_text("MANIFEST-000002\n")
+                return result
+            with mock_attr(upgrade_store, "shutil", Shim(copytree=corrupt)), \
+                    self.assertRaises(GateError):
+                upgrade_store.copy_stopped(source, base / "copy")
+
+    def test_a_copy_sharing_a_file_with_its_source_fails(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw).resolve()
+            source = self.make_source(base)
+            original = shutil.copytree
+
+            def link(src, dst, **kwargs):
+                result = original(src, dst, **kwargs)
+                target = Path(dst) / "data" / "CURRENT"
+                target.unlink()
+                os.link(Path(src) / "data" / "CURRENT", target)
+                return result
+            with mock_attr(upgrade_store, "shutil", Shim(copytree=link)), \
+                    self.assertRaises(GateError):
+                upgrade_store.copy_stopped(source, base / "copy")
+
+
+class Shim:
+    """`shutil` with some functions replaced."""
+
+    def __init__(self, **functions):
+        self.functions = functions
+
+    def __getattr__(self, name):
+        return self.functions.get(name) or getattr(shutil, name)
+
+
+@contextlib.contextmanager
+def mock_attr(owner, name, value):
+    previous = getattr(owner, name)
+    setattr(owner, name, value)
+    try:
+        yield
+    finally:
+        setattr(owner, name, previous)
+
+
+class FakeMatrixServer:
+    def __init__(self, queue):
+        self.admin = ("admin", "x")
+        self.queue = queue
+
+    def jmap(self, method, args):
+        return {"ids": list(self.queue)}
+
+
+class MdnSourceMatrix(upgrade_matrix.Matrix):
+    """The MDN step with scripted answers (review A11)."""
+
+    def __init__(self, send, followups=(), keywords_after=None, state_after="s1", queue_after=()):
+        self.server = FakeMatrixServer([])
+        self.log = lambda line: None
+        self.send, self.followups = send, list(followups)
+        self.keywords_after, self.state_after = keywords_after, state_after
+        self.queue_after = list(queue_after)
+        self.gets = 0
+
+    def jmap_call(self, method, target, auth, using, **args):
+        if method == "Email/get" and target == "key":
+            self.gets += 1
+            if self.gets == 1:
+                return method, {"list": [{"id": "e1", "subject": "S", "keywords": {}}]}
+            return method, {"list": [{"id": "e1", "keywords": self.keywords_after or {}}]}
+        if method == "Email/get":
+            if args["ids"]:
+                return method, {"list": [], "notFound": ["e1"], "state": "s1"}
+            return method, {"list": [], "state": self.state_after}
+        if method == "Identity/get":
+            return method, {"list": [{"id": "i1", "email": "plain@x"}]}
+        raise AssertionError(method)
+
+    def jmap_calls(self, auth, using, calls):
+        self.server.queue = self.queue_after
+        return [("MDN/send", self.send, "mdn-send"), *self.followups]
+
+
+class MatrixReviewTests(unittest.TestCase):
+    NOT_FOUND = {"notSent": {"k1": {"type": "notFound", "description": "Email not found."}}}
+
+    def run_step(self, matrix):
+        with mock_attr(upgrade_matrix.time, "sleep", lambda seconds: None):
+            matrix.mdn_inaccessible_source("plain", ("plain@x", "p"), "key", ("k@x", "k"), "S")
+
+    def test_the_design_answer_passes(self):
+        self.run_step(MdnSourceMatrix(self.NOT_FOUND))
+        self.run_step(MdnSourceMatrix(self.NOT_FOUND, [("Email/set", {"notUpdated": {}},
+                                                        "mdn-send")]))
+
+    def test_any_other_answer_or_side_effect_fails(self):
+        for matrix in (
+                MdnSourceMatrix({"sent": {"k1": {}}}),
+                MdnSourceMatrix({"notSent": {"k1": {"type": "forbidden"}}}),
+                MdnSourceMatrix({"notSent": {"k1": {"type": "notFound"}}}),
+                MdnSourceMatrix(self.NOT_FOUND, [("Email/set", {"updated": {"e1": None}},
+                                                  "mdn-send")]),
+                MdnSourceMatrix(self.NOT_FOUND, keywords_after={"$mdnsent": True}),
+                MdnSourceMatrix(self.NOT_FOUND, state_after="s2"),
+                MdnSourceMatrix(self.NOT_FOUND, queue_after=["q1"])):
+            with self.subTest(send=matrix.send), self.assertRaises(GateError):
+                self.run_step(matrix)
+
+
+class MixedMatrix(upgrade_matrix.Matrix):
+    """The mixed-object step with scripted answers (review A11)."""
+
+    def __init__(self, key_created=False, key_updated=False, renamed=False):
+        self.server = FakeMatrixServer([])
+        self.log = lambda line: None
+        self.rows = []
+        self.key_created, self.key_updated, self.renamed = key_created, key_updated, renamed
+        self.masks = {"plain": [], "key": []}
+        self.hours = {"plain": {}, "key": {"enable": False}}
+
+    def account(self, name, password=True, permissions=None):
+        return "plain", ("plain@x", "p")
+
+    def enrolled(self, name):
+        return "key", ("key@x", "k")
+
+    def masked_rows(self, target):
+        return sorted(self.masks[target])
+
+    def settings(self, target, auth):
+        return self.hours[target]
+
+    def jmap_call(self, method, target, auth, using, **args):
+        self.masks[target] = [m for m in self.masks[target] if m not in args["destroy"]]
+        return method, {"destroyed": args["destroy"]}
+
+    def jmap_calls(self, auth, using, calls):
+        answers = []
+        for method, args, call_id in calls:
+            target = args["accountId"]
+            if self.renamed:
+                call_id = call_id + "-x"
+            if method == "x:MaskedEmail/set":
+                (creation,) = args["create"]
+                if target == "plain" or self.key_created:
+                    self.masks[target].append(f"{target}-mask")
+                    answers.append((method, {"created": {creation: {"id": f"{target}-mask"}}},
+                                    call_id))
+                else:
+                    answers.append((method, {"notCreated": {creation: {"type": "forbidden"}}},
+                                    call_id))
+            else:
+                if target == "plain" or self.key_updated:
+                    self.hours[target] = {"timeZone": "Europe/Lisbon"}
+                    answers.append((method, {"updated": {"singleton": None}}, call_id))
+                else:
+                    answers.append((method, {"notUpdated": {"singleton": {
+                        "type": "forbidden",
+                        "description": upgrade_matrix.HOURS_REFUSAL}}}, call_id))
+        return answers
+
+
+class MixedObjectTests(unittest.TestCase):
+    def test_the_design_answers_pass(self):
+        matrix = MixedMatrix()
+        matrix.mixed_objects()
+        self.assertEqual(len(matrix.rows), 1)
+
+    def test_a_key_object_served_fails(self):
+        for matrix in (MixedMatrix(key_created=True), MixedMatrix(key_updated=True)):
+            with self.subTest(created=matrix.key_created), self.assertRaises(GateError):
+                matrix.mixed_objects()
+
+
+class ConcurrentDeliveryTests(unittest.TestCase):
+    """Delivery during a key account's first keyed rebuild (review A9): unavailable while
+    rebuilding, the new message served once the pass completes, never a wrong result."""
+
+    def test_the_design_sequence_passes(self):
+        answers = [{"ids": None, "visible": False}, {"ids": None, "visible": True},
+                   {"ids": [], "visible": False}, {"ids": ["m1"], "visible": True}]
+        summary = upgrade_store.concurrent_verdict(answers, "m1")
+        self.assertEqual(summary, {"answers": 4, "unavailable": 2, "unavailable_after": 1})
+
+    def test_wrong_or_missing_results_fail(self):
+        for answers in (
+                [{"ids": ["m1"], "visible": True}],
+                [{"ids": None, "visible": False}, {"ids": [], "visible": True}],
+                [{"ids": None, "visible": False}, {"ids": ["m2"], "visible": True}],
+                [{"ids": None, "visible": False}, {"ids": ["m1", "m2"], "visible": True}],
+                [{"ids": None, "visible": False}, {"ids": ["m9"], "visible": False}],
+                [{"ids": None, "visible": False}, {"ids": None, "visible": True}],
+                []):
+            with self.subTest(answers=answers), self.assertRaises(GateError):
+                upgrade_store.concurrent_verdict(answers, "m1")
+
+
+class DestroyingFixtureTests(unittest.TestCase):
+    """The v1 Destroying marker's disposable fixture (review A2)."""
+
+    HEAD = "c30546765697b9818a4a3db565da8628de2ce1738dea5ca6ddd24200e2e49de7"
+    THREAD = "e172a7655f405ea602a31f4a5b66406d66c09f00fe604a9c6770a020b6dff2ea"
+
+    def test_the_blob_path_is_the_filesystem_stores(self):
+        # Pairs observed in a store the released writer wrote with depth 2.
+        self.assertEqual(
+            upgrade_store.fs_blob_path(Path("/b"), self.HEAD),
+            Path("/b/c3/5/ymcum0sws12ydcskhw7wlwugfdpczyltrxvfzjw07jbabyxetxtq"))
+        self.assertEqual(
+            upgrade_store.fs_blob_path(
+                Path("/b"), "76557dc259f42786728eb299bceeefdb01c9168cedc414c899b661b5729a9b43"),
+            Path("/b/76/55/ozkx9qsz1qtym2uowkm9z9xp9ma2sfum0xcbjsezwzq9k2u7tnbq"))
+
+    def inspection(self, kind="index", first=1, content=HEAD, links=(HEAD, THREAD)):
+        return {"field152": {2: first}, "heads": {2: {"kind": kind, "content": content}},
+                "links": {2: set(links)}}
+
+    def test_the_index_before_the_reset(self):
+        head, links = upgrade_store.expect_v1_index_head(self.inspection(), 2)
+        self.assertEqual((head, links), (self.HEAD, {self.HEAD, self.THREAD}))
+        for inspection in (self.inspection(first=2), self.inspection(kind="destroying"),
+                           self.inspection(content=None), self.inspection(links=(self.THREAD,)),
+                           {"field152": {}, "heads": {}, "links": {}}):
+            with self.subTest(inspection=inspection), self.assertRaises(GateError):
+                upgrade_store.expect_v1_index_head(inspection, 2)
+
+    def test_the_marker_after_the_refused_read(self):
+        links = {self.HEAD, self.THREAD}
+        upgrade_store.expect_v1_marker(self.inspection(kind="destroying"), 2, self.HEAD, links)
+        for inspection in (self.inspection(), self.inspection(kind="destroying", first=2),
+                           self.inspection(kind="destroying", content=None),
+                           self.inspection(kind="destroying", links=(self.HEAD,)),
+                           {"field152": {}, "heads": {}, "links": {2: links}}):
+            with self.subTest(inspection=inspection), self.assertRaises(GateError):
+                upgrade_store.expect_v1_marker(inspection, 2, self.HEAD, links)
+
+    def test_the_transient_read_error(self):
+        retry = {"status": {"@type": "Retry", "attemptNumber": 1, "failureReason":
+                            "Filesystem error (store.filesystem-error): reason = Permission "
+                            "denied (os error 13), causedBy = x"}}
+        self.assertTrue(upgrade_store.read_refused(retry))
+        self.assertFalse(upgrade_store.read_refused({"status": {"@type": "Pending"}}))
+        for task in ({"status": {"@type": "Failed", "failureReason": "store.filesystem-error "
+                                 "Permission denied"}},
+                     {"status": {"@type": "Retry", "failureReason": "store.assert-value-failed"}},
+                     {"status": {"@type": "Stalled", "failureReason": "store.filesystem-error "
+                                 "Permission denied"}}):
+            with self.subTest(task=task), self.assertRaises(GateError):
+                upgrade_store.read_refused(task)
+
+    def test_the_cleared_account(self):
+        upgrade_store.expect_cleared({"field152": {3: 1}, "links": {3: {self.HEAD}}}, 2)
+        for inspection in ({"field152": {2: 1}, "links": {}},
+                           {"field152": {}, "links": {2: {self.THREAD}}}):
+            with self.subTest(inspection=inspection), self.assertRaises(GateError):
+                upgrade_store.expect_cleared(inspection, 2)

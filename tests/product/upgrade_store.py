@@ -108,6 +108,12 @@ def check_identity(identity, expected, role):
     return dict(identity)
 
 
+def expect_same_binary(path, digest, role):
+    """The binary at `path` still has the digest recorded at the run's start."""
+    expect(sha256_file(path) == digest,
+           f"the {role} binary changed during the run (its SHA-256 differs)")
+
+
 def sha256_file(path):
     digest = hashlib.sha256()
     with open(path, "rb") as source:
@@ -221,6 +227,12 @@ def check_sealed(root):
 def check_independent(seed_root, lane_root):
     """A lane shares no inode with the seed, holds no hard link and no symbolic link."""
     check_sealed(seed_root)
+    check_unshared(seed_root, lane_root)
+
+
+def check_unshared(seed_root, lane_root):
+    """`lane_root` shares no inode with `seed_root`, holds no hard link and no symbolic
+    link."""
     seed = {(info.st_dev, info.st_ino) for info in
             (os.lstat(path) for path in walk_entries(seed_root))}
     lane_root = Path(lane_root)
@@ -869,6 +881,7 @@ def quiesced(queued, indexes, tasks, now):
 INSPECT_FIELD = re.compile(r"^field152 account=(\d+) len=(\d+) first=([0-9a-f]{2}|none)$")
 INSPECT_LINK = re.compile(r"^link account=(\d+) hash=([0-9a-f]{64})$")
 INSPECT_END = re.compile(r"^end field152=(\d+) links=(\d+)$")
+INSPECT_HEAD = re.compile(r"^head account=(\d+) kind=(01|02) content=([0-9a-f]{64}|none)$")
 
 
 def parse_inspection(text):
@@ -878,13 +891,19 @@ def parse_inspection(text):
            "the inspector's report is not in its format")
     end = INSPECT_END.match(lines[-2])
     expect(end is not None, "the inspector's report has no trailer")
-    field152, links, link_count = {}, {}, 0
+    field152, links, heads, link_count = {}, {}, {}, 0
     for line in lines[1:-2]:
         if match := INSPECT_FIELD.match(line):
             account, length, first = int(match[1]), int(match[2]), match[3]
             expect(account not in field152, f"the inspector reported account {account} twice")
             expect((first == "none") == (length == 0), "the inspector's length and byte differ")
             field152[account] = None if first == "none" else int(first, 16)
+        elif match := INSPECT_HEAD.match(line):
+            account = int(match[1])
+            expect(account in field152 and account not in heads,
+                   "the inspector reported a manifest head out of place")
+            heads[account] = {"kind": "index" if match[2] == "01" else "destroying",
+                              "content": None if match[3] == "none" else match[3]}
         elif match := INSPECT_LINK.match(line):
             hashes = links.setdefault(int(match[1]), set())
             expect(match[2] not in hashes, "the inspector reported a link twice")
@@ -894,7 +913,7 @@ def parse_inspection(text):
             raise GateError("the inspector's report holds an unknown line")
     expect((len(field152), link_count) == (int(end[1]), int(end[2])),
            "the inspector's trailer does not match its lines")
-    return {"field152": field152, "links": links}
+    return {"field152": field152, "links": links, "heads": heads}
 
 
 class Inspector:
@@ -951,6 +970,10 @@ class Inspector:
     def raw_scan(self, state_root, running, markers_path):
         raw = self.run_mode("raw-scan", state_root, running, ("--markers", str(markers_path)))
         return parse_raw_report(raw), raw
+
+    def terms(self, state_root, running, markers_path):
+        raw = self.run_mode("terms", state_root, running, ("--markers", str(markers_path)))
+        return parse_terms_report(raw), raw
 
 
 TOKENS_FORMAT = "upgrade-store-tokens 1"
@@ -1026,9 +1049,11 @@ def parse_leak_report(text):
     return {"families": families, "unscanned": unscanned, "hits": hits, "totals": totals}
 
 
-def leak_verdict(report, log_hits, markers):
+def leak_verdict(report, log_hits, markers, log_controls=()):
     """The leak gate: no private marker in the store or a log, every positive control found
-    in the store, no unscanned value. `markers` maps each label to private or control."""
+    in the store, every label of `log_controls` (a positive control the lane's traced
+    requests carry) found in a log, no unscanned value. `markers` maps each label to private
+    or control."""
     for (label, _), _ in report["hits"].items():
         expect(label in markers, f"the leak scan reports an unknown label {label}")
     for label in log_hits:
@@ -1047,11 +1072,18 @@ def leak_verdict(report, log_hits, markers):
     expect(controls, "the leak scan has no positive control")
     for label, count in controls.items():
         expect(count > 0, f"the leak scan did not find positive control {label} in the store")
+    logged = {}
+    for label in log_controls:
+        expect(markers.get(label) == "control", f"log control {label} is not a control")
+        logged[label] = log_hits.get(label, 0)
+        expect(logged[label] > 0, f"the log scan did not find positive control {label} in "
+               "any server log")
     missed = report["totals"]["unscanned"]
     expect(missed == 0, f"the leak scan could not read {missed} values: "
            + ", ".join(f"{family} {kind} {count}"
                        for (family, kind), count in sorted(report["unscanned"].items())))
-    return {"controls": controls, "values": report["totals"]["values"]}
+    return {"controls": controls, "values": report["totals"]["values"],
+            "log_controls": logged}
 
 
 RAW_FORMAT = "upgrade-store-raw-scan 1"
@@ -1098,25 +1130,100 @@ def parse_raw_report(text):
     return {"kinds": kinds, "unscanned": unscanned, "hits": hits, "totals": totals}
 
 
-def raw_verdict(report, markers):
+def raw_verdict(report, markers, sst_control=False):
     """The raw pass's gate: no private marker in any file of the store, every positive
-    control found in one, no unscanned region. `markers` maps each label to its kind."""
-    found = {}
+    control found in one, no unscanned region; with `sst_control`, a positive control in an
+    SST file, so the table decoder is shown to find one. `markers` maps each label to its
+    kind."""
+    found, kinds = {}, {}
     for (label, kind), files in report["hits"].items():
         expect(label in markers, f"the raw pass reports an unknown label {label}")
         expect(markers[label] != "private",
                f"the raw pass found private marker {label} in {files} {kind} files")
         found[label] = found.get(label, 0) + files
+        kinds.setdefault(label, []).append(kind)
     controls = {label: found.get(label, 0) for label, kind in markers.items()
                 if kind == "control"}
     expect(controls, "the raw pass has no positive control")
+    expect(not sst_control or any("sst" in kinds.get(label, ()) for label in controls),
+           "the raw pass found no positive control in an SST file")
     for label, count in controls.items():
         expect(count > 0, f"the raw pass did not find positive control {label} in any file")
     missed = report["totals"]["unscanned"]
     expect(missed == 0, f"the raw pass could not read {missed} regions: "
            + ", ".join(f"{kind} {cls} {count}"
                        for (kind, cls), count in sorted(report["unscanned"].items())))
-    return {"controls": controls, "files": report["totals"]["files"]}
+    return {"controls": controls, "files": report["totals"]["files"],
+            "kinds": {label: sorted(kinds.get(label, ())) for label in controls}}
+
+
+TERMS_FORMAT = "upgrade-store-terms 1"
+TERMS_UNTOKENED = re.compile(r"^untokened label=([a-z0-9-]+)$")
+TERMS_ACCOUNT = re.compile(r"^account index=(email|calendar|contacts|file|other) "
+                           r"account=(\d+) keys=(\d+) inline=(\d+) hashed=(\d+)$")
+TERMS_TOKEN = re.compile(r"^token label=([a-z0-9-]+) index=(email|calendar|contacts|file|"
+                         r"other) account=(\d+) keys=(\d+)$")
+TERMS_END = re.compile(r"^end keys=(\d+) accounts=(\d+) global=(\d+) malformed=(\d+)$")
+# The indexes a key account's sealed mail and calendars would otherwise feed; its address
+# books and files stay in the clear and are indexed as upstream indexes them.
+SEALED_INDEXES = ("email", "calendar")
+
+
+def parse_terms_report(text):
+    """The term-key report: per (index, account) counts, marker tokens found by account."""
+    body, last = report_lines(text, TERMS_FORMAT, "term-key")
+    end = TERMS_END.match(last)
+    expect(end is not None, "the term-key report has no trailer")
+    untokened, accounts, tokens = set(), {}, {}
+    for line in body:
+        if match := TERMS_UNTOKENED.match(line):
+            untokened.add(match[1])
+        elif match := TERMS_ACCOUNT.match(line):
+            key = (match[1], int(match[2]))
+            keys, inline, hashed = int(match[3]), int(match[4]), int(match[5])
+            expect(key not in accounts and keys == inline + hashed and keys > 0,
+                   "the term-key report holds a malformed account line")
+            accounts[key] = keys
+        elif match := TERMS_TOKEN.match(line):
+            key = (match[1], match[2], int(match[3]))
+            expect(key not in tokens and int(match[4]) > 0,
+                   "the term-key report holds a malformed token line")
+            tokens[key] = int(match[4])
+        else:
+            raise GateError("the term-key report holds an unknown line")
+    expect(int(end[4]) == 0, f"the term-key report found {end[4]} malformed keys")
+    expect((sum(accounts.values()) + int(end[3]), len(accounts)) == (int(end[1]), int(end[2])),
+           "the term-key report's trailer does not match its accounts")
+    return {"untokened": untokened, "accounts": accounts, "tokens": tokens,
+            "keys": int(end[1])}
+
+
+def terms_verdict(report, markers, keys, ordinary, required):
+    """The term-key gate: no Email or Calendar term key under a key account, Email term keys
+    under every ordinary control account, no private marker's token under any account, and
+    every `required` control's token found. `markers` maps each label to its kind."""
+    expect(not report["untokened"], "markers without a 16-hex token: "
+           + ", ".join(sorted(report["untokened"])))
+    for (label, index, account), count in sorted(report["tokens"].items()):
+        expect(label in markers, f"the term-key report names an unknown label {label}")
+        expect(markers[label] != "private", f"private marker {label}'s token is a {index} "
+               f"term key of account {account} ({count} keys)")
+    for account in keys:
+        for index in SEALED_INDEXES:
+            count = report["accounts"].get((index, account), 0)
+            expect(count == 0, f"key account {account} holds {count} {index} term keys")
+    summary = {}
+    for account in ordinary:
+        summary[account] = report["accounts"].get(("email", account), 0)
+        expect(summary[account] > 0, f"ordinary control account {account} holds no Email "
+               "term key after the reindex")
+    controls = {}
+    for label in required:
+        expect(markers.get(label) == "control", f"required token {label} is not a control")
+        controls[label] = sum(count for (name, _, _), count in report["tokens"].items()
+                              if name == label)
+        expect(controls[label] > 0, f"positive control {label}'s token is not a term key")
+    return {"ordinary": summary, "controls": controls, "keys": report["keys"]}
 
 
 def scan_logs(paths, markers):
@@ -1350,6 +1457,7 @@ class Run:
             for lane in self.args.lanes:
                 self.step(f"lane {lane}", self.lane, lane)
                 self.check_seed(f"after lane {lane}")
+            self.step("hash both binaries again", self.check_binaries)
             failed = False
             word = verdict(self.record, failed=False)[1]
             self.log(f"{word}: seed and lanes {', '.join(self.args.lanes)} "
@@ -1358,7 +1466,7 @@ class Run:
             self.log("HARNESS ERROR: " + str(error))
         except (GateError, fresh_store.GateTimeout) as error:
             self.log("FAILED: " + str(error))
-        except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
+        except Exception as error:  # noqa: BLE001 (every other exception fails the run)
             self.log(f"FAILED: {type(error).__name__} in the harness")
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
@@ -1375,6 +1483,13 @@ class Run:
             os.close(logs)
             self.cleanup()
         return verdict(self.record, failed)[0]
+
+    def check_binaries(self):
+        """Both executables still have the digests checked at the start (review A16)."""
+        for role, path in (("writer", self.args.old_binary),
+                           ("candidate", self.args.candidate_binary)):
+            expect_same_binary(path, self.record[role]["sha256"], role)
+        self.log("both binaries hashed again after the last lane: unchanged")
 
     # Preparation.
     def prepare(self):
@@ -1405,7 +1520,8 @@ class Run:
             self.work.mkdir(mode=0o700)
             self.work = self.work.resolve()
         os.chmod(self.work, 0o700)
-        for name in ("seed", "negative", "lanes", "copies", "server-logs", "scratch"):
+        for name in ("seed", "negative", "destroying", "lanes", "copies", "server-logs",
+                     "scratch"):
             (self.work / name).mkdir(mode=0o700)
         self.seed_root = self.work / "seed" / "state"
         self.seed_root.mkdir(mode=0o700)
@@ -1434,6 +1550,7 @@ class Run:
         for name, function in SEED_STEPS:
             self.step("seed: " + name, function, self)
         self.step("seed: quiesce the writer", self.quiesce, server)
+        self.step("seed: trace the lanes", trace_lanes, self, server)
         server.stop_clean()
         server.close()
         self.servers.remove(server)
@@ -1455,7 +1572,7 @@ class Run:
             tasks = server.objects("Task")
             if quiesced(queued, indexes, tasks, rfc3339(utcnow())):
                 later = sorted(task.get("@type", "?") for task in tasks)
-                self.log("writer quiesced: no queued message, no index work, no task due"
+                self.log("quiesced: no queued message, no index work, no task due"
                          + (f"; scheduled later: {', '.join(later)}" if later else ""))
                 return
             expect(time.monotonic() < deadline, f"work did not drain within {bound} seconds")
@@ -1502,6 +1619,9 @@ class Run:
 
     # Lanes.
     def lane(self, name):
+        if name == DESTROYING_LANE:
+            # A disposable store of its own; the sealed seed is not copied.
+            return lane_destroying(self)
         lane_root = self.work / "lanes" / name
         copy_lane(self.seed_root, self.seed_root, lane_root, self.sealed)
         self.log(f"{name}: copied the sealed seed; the copy's tree sha256 is {self.sealed}, its "
@@ -1537,7 +1657,7 @@ class Run:
             shutil.rmtree(self.work, ignore_errors=True)
         else:
             # Keep only nothing that is a store: remove seed and lanes, keep nothing else.
-            for name in ("seed", "negative", "lanes", "copies", "scratch"):
+            for name in ("seed", "negative", "destroying", "lanes", "copies", "scratch"):
                 shutil.rmtree(self.work / name, ignore_errors=True)
 
     def retain(self, logs):
@@ -1666,15 +1786,18 @@ def seed_search_fixture(run):
                f"{name}: the mail account id and the registry id differ")
     run.record["accounts"] = accounts
     run.record["domain"] = DOMAIN
+    # The needle and the decoy go to O1 as well as to the key accounts, so their bodies are
+    # not private markers (O1 holds them in the clear); they carry a shared search token,
+    # outside the leak scans' marker set (review A13).
     marker = uuid.uuid4().hex
     recipients = [accounts[name]["address"] for name in accounts]
     sender = run.base.user(fresh_store.ORDINARY)
     needle = message(NEEDLE_FROM, recipients, f"Upgrade store needle {marker}",
                      NEEDLE_MESSAGE_ID,
-                     f"Synthetic upgrade fixture; private marker za-upgrade-private-{marker}.")
+                     f"Synthetic upgrade fixture; shared search token za-upgrade-needle-{marker}.")
     decoy = message(DECOY_FROM, recipients, f"Upgrade store decoy {marker}",
                     f"<decoy-{marker}@decoy-relay.example>",
-                    f"Synthetic upgrade decoy; private marker za-upgrade-decoy-{marker}.")
+                    f"Synthetic upgrade decoy; shared search token za-upgrade-decoy-{marker}.")
     for raw in (needle, decoy):
         try:
             with smtplib.SMTP_SSL("127.0.0.1", server.smtp_port, context=tls_context(),
@@ -1756,6 +1879,26 @@ def default_roles(server):
         names = sorted(enabled if isinstance(enabled, dict) else enabled)
         roles[role["id"]] = names
     return roles
+
+
+# The lane servers' tracer level (review A3): request and response bodies and the mail
+# protocols' raw input and output, the request events that can carry content, are written
+# only at `trace` (crates/trc/src/event/enums_impl.rs, `EventType::level`: HttpEvent's
+# RequestBody and ResponseBody, Imap, Pop3, Smtp and ManageSieve RawInput and RawOutput);
+# MessageIngest's Ham, ImapAppend and JmapAppend are `info`. `trace` is the lowest level
+# that writes both. The seed's own steps run at the provisioning level (`warn`); the
+# setting is stored, so every copy of the seed starts at this level.
+LANE_TRACE_LEVEL = "trace"
+
+
+def trace_lanes(run, server):
+    tracers = server.objects("Tracer")
+    expect(tracers, "the seed has no tracer to raise")
+    for tracer in tracers:
+        server.update("Tracer", tracer["id"], {"level": LANE_TRACE_LEVEL})
+    levels = {tracer.get("level") for tracer in server.objects("Tracer")}
+    expect(levels == {LANE_TRACE_LEVEL}, f"the seed's tracers read back at {levels}")
+    run.log(f"seed: {len(tracers)} tracer(s) set to {LANE_TRACE_LEVEL} for the lanes")
 
 
 SEED_STEPS = [("the shared base: ordinary, key owner, key grantee and a share",
@@ -1871,6 +2014,18 @@ def expect_rebuilt(lane, inspection, target):
     expect(not left, f"{lane.name}: {len(left)} of {target}'s version 1 links remain")
 
 
+def expect_version_one(lane, inspection, target):
+    """The lane copy still holds `target`'s version 1 manifest and every link the seed's
+    inspection recorded (the precondition of a destruction check)."""
+    number = lane.number(target)
+    old = set(lane.record["offline"][target]["links"])
+    expect(inspection["field152"].get(number) == 1,
+           f"{lane.name}: {target}'s field 152 is not the version 1 manifest")
+    missing = old - inspection["links"].get(number, set())
+    expect(old and not missing,
+           f"{lane.name}: {len(missing)} of {target}'s version 1 links are missing")
+
+
 def expect_reset(lane, inspection, target):
     number = lane.number(target)
     old = set(lane.record["offline"][target]["links"])
@@ -1911,8 +2066,12 @@ def lane_gate(lane):
     reindex(lane, (O1, K2))
     positive_control(lane)
     lane.stop()
-    expect_reset(lane, lane.inspect(), K2)
-    lane.log(f"{lane.name}: offline: K2's field 152 and version 1 links are gone")
+    inspection = lane.inspect()
+    expect_reset(lane, inspection, K2)
+    expect_version_one(lane, inspection, K3)
+    lane.log(f"{lane.name}: offline: K2's field 152 and version 1 links are gone; K3 still "
+             f"holds its version 1 manifest and all "
+             f"{len(lane.record['offline'][K3]['links'])} recorded links before its deletion")
     lane.start()
     keyed_rebuild(lane, K2)
     destroy_account(lane, K3)
@@ -1933,8 +2092,129 @@ def lane_gate(lane):
     lane.stop()
 
 
+# Messages delivered to K3 before its first keyed request, so its rebuild spans several
+# passes (ZA_SEARCH_PASS_CAP, 48 items by default) and a delivery can land while it runs.
+CONCURRENT_FILLERS = 300
+
+
+def concurrent_verdict(answers, new_id):
+    """The design's rule for a delivery during the first keyed rebuild (design, "Complete
+    this reindex before key users connect"): the incomplete/unavailable answer while
+    rebuilding, the new message only once the relevant pass completes, never another id.
+    Each answer holds the query's ids (None: unavailable) and whether the message was
+    listed by a keyed Email/get made before the query."""
+    expect(answers and answers[0]["ids"] is None,
+           "the first keyed query after the upgrade was served at once: the rebuild did not "
+           "run when the delivery was made")
+    for number, answer in enumerate(answers, 1):
+        ids = answer["ids"]
+        if ids is None:
+            continue
+        allowed = ([[new_id]] if answer["visible"] else [[], [new_id]])
+        expect(ids in allowed, f"keyed query {number} during the concurrent delivery was "
+               f"served {len(ids)} ids where {'the new message' if answer['visible'] else 'none or the new message'} was allowed")
+    expect(answers[-1]["ids"] == [new_id], "the new message was not served once the pass "
+           "completed")
+    after = [answer for answer in answers if answer["visible"] and answer["ids"] is None]
+    return {"answers": len(answers),
+            "unavailable": sum(1 for answer in answers if answer["ids"] is None),
+            "unavailable_after": len(after)}
+
+
+def set_throttles(lane, enabled):
+    """Set the inbound throttles' `enable` (upstream's defaults: 5 messages a second per IP,
+    25 an hour per sender domain and recipient): `enabled` is a bool for every throttle or a
+    {id: bool} map; the previous map is returned. The caller restarts the server."""
+    previous = {}
+    for throttle in lane.server.objects("MtaInboundThrottle"):
+        previous[throttle["id"]] = throttle.get("enable", True)
+        value = enabled if isinstance(enabled, bool) else enabled.get(throttle["id"])
+        if value is not None and value != previous[throttle["id"]]:
+            lane.server.update("MtaInboundThrottle", throttle["id"], {"enable": value})
+    return previous
+
+
+def submit(lane, sender, recipient, messages, label):
+    try:
+        with smtplib.SMTP_SSL("127.0.0.1", lane.server.smtp_port, context=tls_context(),
+                              timeout=120) as smtp:
+            smtp.login(*sender)
+            for raw in messages:
+                expect(not smtp.sendmail(sender[0], [recipient], raw),
+                       f"{label}: SMTP refused the recipient")
+    except (smtplib.SMTPException, OSError) as error:
+        raise GateError(f"{label}: SMTP submission failed: {type(error).__name__}") from None
+
+
+def concurrent_delivery(lane, target):
+    """A message delivered to a key account while its first keyed rebuild runs, then the
+    same search over JMAP and IMAP (review A9). Filler mail makes the rebuild span several
+    requests; the inbound throttles are lifted for the fillers and restored afterwards."""
+    run = lane.run
+    sender, recipient = run.users[O1], run.users[target][0]
+    throttles = set_throttles(lane, False)
+    lane.restart()
+    try:
+        filler = uuid.uuid4().hex[:12]
+        submit(lane, sender, recipient, [plain_message(
+            sender[0], recipient, f"Upgrade filler {filler} {number}",
+            f"Filler message {number}.") for number in range(CONCURRENT_FILLERS)],
+               f"{lane.name}: {target}'s fillers")
+        deadline = time.monotonic() + 600
+        while lane.server.jmap("x:QueuedMessage/query", {}).get("ids"):
+            expect(time.monotonic() < deadline, f"{lane.name}: the fillers stayed queued")
+            time.sleep(1)
+        lane.log(f"{lane.name}: {target}: {CONCURRENT_FILLERS} filler messages delivered "
+                 "before its first keyed request")
+        token = uuid.uuid4().hex[:12]
+        condition = {"subject": token}
+        answers = [{"ids": (lane.mail.query(target, target, condition) or (None,))[0],
+                    "visible": False}]
+        submit(lane, sender, recipient, [plain_message(
+            sender[0], recipient, f"Upgrade concurrent {token}", "Delivered mid-rebuild.")],
+               f"{lane.name}: {target}'s concurrent delivery")
+        new_id, deadline = None, time.monotonic() + lane.args.rebuild_bound
+        while True:
+            ((name, listed),) = lane.mail.calls(target, [("Email/get", {
+                "accountId": lane.mail.account_of(target), "ids": None,
+                "properties": ["subject"]})])
+            expect(name == "Email/get", f"{lane.name}: {target}'s keyed Email/get answered "
+                   f"{name}")
+            found = [email["id"] for email in listed.get("list") or []
+                     if email.get("subject") == f"Upgrade concurrent {token}"]
+            expect(len(found) <= 1, f"{lane.name}: {target} holds {len(found)} copies")
+            new_id = found[0] if found else new_id
+            answer = lane.mail.query(target, target, condition)
+            answers.append({"ids": None if answer is None else answer[0],
+                            "visible": bool(found)})
+            if found and answer is not None:
+                break
+            expect(time.monotonic() < deadline, f"{lane.name}: {target}'s concurrent "
+                   "delivery was not served within the rebuild bound")
+            time.sleep(0.2)
+    finally:
+        set_throttles(lane, throttles)
+    summary = concurrent_verdict(answers, new_id)
+    connection = imap_session(lane.server, run.users[target])
+    try:
+        status, _ = connection.select("INBOX")
+        expect(status == "OK", f"{lane.name}: {target}'s IMAP SELECT answered {status}")
+        uids = imap_search(connection, f'SUBJECT "{token}"', f"{lane.name}: {target}")
+        expect(len(uids) == 1, f"{lane.name}: {target}'s IMAP SEARCH found {len(uids)} "
+               "messages for the concurrent delivery")
+    finally:
+        imap_close(connection)
+    lane.record.setdefault("observations", {})[f"{lane.name} concurrent delivery"] = summary
+    lane.log(f"{lane.name}: {target}: concurrent delivery: the first keyed query was "
+             f"unavailable, the message was delivered during the rebuild, "
+             f"{summary['unavailable']} unavailable answers in {summary['answers']} "
+             f"({summary['unavailable_after']} after it was listed), then served exactly the "
+             "new message over JMAP and IMAP")
+
+
 def lane_untouched(lane):
     lane.start()
+    concurrent_delivery(lane, K3)
     states = {target: keyed_rebuild(lane, target) for target in KEY_ACCOUNTS}
     lane.restart()
     for target, state in states.items():
@@ -1998,7 +2278,220 @@ def lane_cutover(lane):
     lane.stop()
 
 
-LANES = {"gate": lane_gate, "untouched-v1": lane_untouched, "cutover": lane_cutover}
+# The plan's deterministic version 1 destroying marker (Copy A; review A2): a disposable store
+# of its own with RocksDB metadata and filesystem blobs, written by the released writer. The
+# content head's file is made unreadable while the writer is stopped, so the writer's reset
+# commits its destroying marker (its fence) and then fails to open the head to follow the
+# predecessor links: a transient error, the task retried. The candidate retries it.
+DESTROYING_LANE = "v1-destroying"
+DESTROYING_DOMAIN = "destroying.test"
+DESTROYING_MESSAGES = 3
+# The disposable store's task retry delay (`x:TaskManager`'s `FixedDelay`, milliseconds), so
+# the candidate's retry is due within the lane.
+DESTROYING_RETRY_MS = 10000
+# encodify's `STALWART` base32 alphabet, unpadded: a filesystem blob's file name.
+STALWART_BASE32 = "abcdefghijklmnopqrstuvwxyz792013"
+
+
+def fs_blob_path(blobs, digest, depth=2):
+    """`FsStore::build_path` (`crates/store/src/backend/fs/mod.rs`, the same in both
+    releases): one directory per leading byte of the hash, in unpadded lowercase hex, up to
+    the store's depth, then the hash in the `STALWART` base32."""
+    raw = bytes.fromhex(digest)
+    path = Path(blobs)
+    for byte in raw[:depth]:
+        path = path / f"{byte:x}"
+    bits, value, name = 0, 0, []
+    for byte in raw:
+        value, bits = (value << 8) | byte, bits + 8
+        while bits >= 5:
+            bits -= 5
+            name.append(STALWART_BASE32[(value >> bits) & 31])
+    if bits:
+        name.append(STALWART_BASE32[(value << (5 - bits)) & 31])
+    return path / "".join(name)
+
+
+def expect_v1_index_head(inspection, number):
+    """The account's version 1 index manifest, its content head and its links."""
+    head = inspection["heads"].get(number) or {}
+    links = inspection["links"].get(number, set())
+    expect(inspection["field152"].get(number) == 1 and head.get("kind") == "index",
+           "the destroying fixture's key account holds no version 1 index manifest")
+    expect(head.get("content") is not None and head["content"] in links,
+           "the destroying fixture's manifest has no linked content head")
+    return head["content"], set(links)
+
+
+def expect_v1_marker(inspection, number, content, links):
+    """After the refused read: a version 1 destroying marker that still names the content
+    head, and every old link kept (the unlink set was never resolved)."""
+    head = inspection["heads"].get(number) or {}
+    expect(inspection["field152"].get(number) == 1 and head.get("kind") == "destroying",
+           "the writer's reset left no version 1 destroying marker")
+    expect(head.get("content") == content, "the destroying marker does not name the content "
+           "head")
+    expect(inspection["links"].get(number, set()) == links,
+           "the writer's failed reset changed the account's links")
+
+
+def read_refused(task):
+    """True once the reset task is retried for the refused read; False while it is pending.
+    Anything else (a failure, a stall, another error) fails."""
+    status = task.get("status") or {}
+    kind = status.get("@type")
+    if kind == "Pending":
+        return False
+    reason = str(status.get("failureReason", ""))
+    expect(kind == "Retry" and "store.filesystem-error" in reason
+           and "Permission denied" in reason,
+           f"the writer's reset ended {kind} without the transient read error")
+    return True
+
+
+def expect_cleared(inspection, number):
+    expect(number not in inspection["field152"], "the candidate's retry left field 152")
+    expect(not inspection["links"].get(number), "the candidate's retry left the old links")
+
+
+def lane_destroying(run):
+    """The plan's v1 destroying marker: writer, refused read, offline marker, candidate retry."""
+    expect(os.geteuid() != 0, f"{DESTROYING_LANE}: a withheld read permission binds only a "
+           "server that does not run as root")
+    root = run.work / "destroying" / "state"
+    root.mkdir(mode=0o700)
+    blobs = root / "blobs"
+    writer = fresh_store.FreshServer(run.args.old_binary, root)
+    writer.redactor = run.redactor
+    run.redactor.credentials(*writer.admin)
+    run.servers.append(writer)
+    users, withheld, candidate = {}, None, None
+    try:
+        writer.bootstrap()
+        created = writer.jmap("x:BlobStore/set", {"create": {"fs": {
+            "@type": "FileSystem", "path": str(blobs), "depth": 2}}})
+        expect("fs" in (created.get("created") or {}), f"{DESTROYING_LANE}: the filesystem "
+               "blob store was not created")
+        updated = writer.jmap("x:TaskManager/set", {"update": {"singleton": {
+            "strategy": {"@type": "FixedDelay", "delay": DESTROYING_RETRY_MS}}}})
+        expect("singleton" in (updated.get("updated") or {}), f"{DESTROYING_LANE}: the task "
+               "retry delay was not set")
+        writer.restart()
+        domain = writer.domain(DESTROYING_DOMAIN)
+        users["sender"] = writer.account(domain, DESTROYING_DOMAIN, "d-sender", key=False)
+        users["owner"] = writer.account(domain, DESTROYING_DOMAIN, "d-owner", key=True)
+        registry = [item["id"] for item in writer.objects("Account")
+                    if item.get("domainId") == domain and item.get("name") == "d-owner"]
+        expect(len(registry) == 1, f"{DESTROYING_LANE}: the registry does not list d-owner")
+        number = decode_id(registry[0])
+        status, body = http(writer.url + "/jmap/session", auth=users["owner"])
+        expect(status == 200, f"{DESTROYING_LANE}: the owner's session answered {status}")
+        mail_id = runner.response_string(json.loads(body).get("primaryAccounts", {}),
+                                         "urn:ietf:params:jmap:mail", "JMAP session")
+        token = uuid.uuid4().hex[:12]
+        with smtplib.SMTP_SSL("127.0.0.1", writer.smtp_port, context=tls_context(),
+                              timeout=60) as smtp:
+            smtp.login(*users["sender"])
+            for number_ in range(DESTROYING_MESSAGES):
+                expect(not smtp.sendmail(users["sender"][0], [users["owner"][0]], plain_message(
+                    users["sender"][0], users["owner"][0], f"Destroying {token} {number_}",
+                    "Synthetic destroying-marker fixture.")), "the owner was refused")
+        deadline = time.monotonic() + 300
+        while True:
+            status, body = http(writer.url + "/jmap/", "POST", json.dumps({
+                "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+                "methodCalls": [["Email/query", {"accountId": mail_id,
+                                                 "filter": {"subject": token}}, "0"]]}),
+                {"Content-Type": "application/json"}, users["owner"], timeout=60)
+            ((name, result, _),) = json.loads(body)["methodResponses"]
+            if name == "Email/query" and len(result.get("ids") or []) == DESTROYING_MESSAGES:
+                break
+            expect(time.monotonic() < deadline, f"{DESTROYING_LANE}: the writer did not serve "
+                   "the owner's keyed query")
+            time.sleep(1)
+        run.quiesce(writer)
+        writer.stop_clean()
+        inspection, raw = run.inspector.inspect(root, running=False)
+        run.evidence.note(f"{DESTROYING_LANE}: inspection before the reset", report=raw)
+        content, links = expect_v1_index_head(inspection, number)
+        path = fs_blob_path(blobs, content)
+        expect(path.is_file(), f"{DESTROYING_LANE}: the content head's file is not where the "
+               "filesystem store keeps it")
+        mode = stat.S_IMODE(path.stat().st_mode)
+        os.chmod(path, 0)
+        withheld = (path, mode)
+        expect(path.exists() and not os.access(path, os.R_OK),
+               f"{DESTROYING_LANE}: the content head's file is still readable")
+        run.log(f"{DESTROYING_LANE}: the writer's version 1 index holds a content head and "
+                f"{len(links)} links; its file's read permission is withheld, its path visible")
+        writer.start(recovery=False)
+        due = rfc3339(utcnow())
+        created = writer.jmap("x:Task/set", {"create": {"reset": {
+            "@type": "AccountMaintenance", "accountId": registry[0],
+            "maintenanceType": "reindex", "status": {"@type": "Pending", "due": due}}}})
+        task_id = ((created.get("created") or {}).get("reset") or {}).get("id")
+        expect(isinstance(task_id, str), f"{DESTROYING_LANE}: the reset task was not created")
+        deadline = time.monotonic() + 120
+        while True:
+            tasks = writer.jmap("x:Task/get", {"ids": [task_id]}).get("list") or []
+            expect(len(tasks) == 1, f"{DESTROYING_LANE}: the reset task ended under the writer")
+            if read_refused(tasks[0]):
+                break
+            expect(time.monotonic() < deadline, f"{DESTROYING_LANE}: the writer did not run "
+                   "the reset")
+            time.sleep(0.5)
+        writer.stop_clean()
+        inspection, raw = run.inspector.inspect(root, running=False)
+        run.evidence.note(f"{DESTROYING_LANE}: inspection after the refused read", report=raw)
+        expect_v1_marker(inspection, number, content, links)
+        run.log(f"{DESTROYING_LANE}: the writer's reset was retried after the transient read "
+                f"error (store.filesystem-error); offline: a version 1 destroying marker names "
+                f"the content head and the {len(links)} old links are kept")
+        os.chmod(path, mode)
+        withheld = None
+        expect(os.access(path, os.R_OK), f"{DESTROYING_LANE}: the permission was not restored")
+        shutil.move(str(root / "server.log"),
+                    str(run.work / "server-logs" / "writer-destroying.log"))
+        record = {"ports": {"http": writer.http_port, "imap": writer.imap_port,
+                            "smtp": writer.smtp_port}}
+        candidate = LaneServer(run.args.candidate_binary, root, record, writer.admin,
+                               run.redactor, run.work / "server-logs", DESTROYING_LANE)
+        run.servers.append(candidate)
+        candidate.start()
+        deadline = time.monotonic() + 300
+        while True:
+            answer = candidate.jmap("x:Task/get", {"ids": [task_id]})
+            tasks = answer.get("list") or []
+            if not tasks and task_id in (answer.get("notFound") or []):
+                break
+            kind = ((tasks[0] if tasks else {}).get("status") or {}).get("@type")
+            expect(kind in ("Pending", "Retry"), f"{DESTROYING_LANE}: the candidate's retry "
+                   f"ended {kind}")
+            expect(time.monotonic() < deadline, f"{DESTROYING_LANE}: the candidate did not "
+                   "complete the reset")
+            time.sleep(0.5)
+        run.quiesce(candidate)
+        candidate.stop_clean()
+        inspection, raw = run.inspector.inspect(root, running=False)
+        run.evidence.note(f"{DESTROYING_LANE}: inspection after the candidate's retry",
+                          report=raw)
+        expect_cleared(inspection, number)
+        run.record["destroying"] = {"account": number, "links": len(links), "cleared": True}
+        run.log(f"{DESTROYING_LANE}: the candidate retried the reset: the marker and the "
+                f"{len(links)} old links are cleared")
+    finally:
+        if withheld is not None:
+            os.chmod(*withheld)
+        for server in (candidate, writer):
+            if server is not None:
+                server.close()
+                if server in run.servers:
+                    run.servers.remove(server)
+        shutil.rmtree(run.work / "destroying", ignore_errors=True)
+
+
+LANES = {"gate": lane_gate, "untouched-v1": lane_untouched, DESTROYING_LANE: lane_destroying,
+         "cutover": lane_cutover}
 
 
 # Copy B (part B1): the seed's additions and the production lane.
@@ -2736,16 +3229,29 @@ def production_after_restart(lane):
 
 def production_leak_scan(lane):
     """The stopped copy and every server log, searched for the private markers, with the
-    ordinary positive controls."""
+    ordinary positive controls. O1's IMAP read of its control message is traced (the lane
+    servers trace at `trace`), so that control must be in a log; the key owner's read of its
+    private message must not."""
     prod = lane.run.production
-    leak_scans(lane, prod["markers"], prod["kinds"])
+    leak_scans(lane, prod["markers"], prod["kinds"], log_controls=("control-mail",),
+               keys=key_numbers(lane.record, (*KEY_ACCOUNTS, *PRODUCTION_KEYS)),
+               ordinary=key_numbers(lane.record, (O1,)),
+               required=("control-mail", "control-event"), sst_control=True)
 
 
-def leak_scans(lane, markers, kinds):
-    """Both passes over the stopped copy, and every server log: the logical pass over the
-    store's decoded values, then the raw pass over every file of the data directory. A
-    private marker anywhere, a positive control missing from either pass or an unscanned
-    value or region fails the gate."""
+def key_numbers(record, targets):
+    return tuple(account_record(record, target)["number"] for target in targets)
+
+
+def leak_scans(lane, markers, kinds, log_controls=(), keys=(), ordinary=(), required=(),
+               sst_control=False):
+    """The passes over the stopped copy, and every server log: the logical pass over the
+    store's decoded values, the raw pass over every file of the data directory and the
+    term-key pass over the search index. A private marker anywhere (a value, a file, a log or
+    a term key), a positive control missing from a pass or from the logs (`log_controls`),
+    a term key of a key account (`keys`) in a sealed index, an ordinary control account
+    (`ordinary`) without Email term keys, a `required` control's token missing, or an
+    unscanned value or region fails the gate."""
     run = lane.run
     expect(lane.server.child is None, f"{lane.name}: the leak scans need the stopped copy")
     markers_path = run.work / f"markers-{lane.name}.txt"
@@ -2757,14 +3263,18 @@ def leak_scans(lane, markers, kinds):
         report, raw = run.inspector.leak_scan(lane.server.directory, False, markers_path)
         raw_report, raw_text = run.inspector.raw_scan(lane.server.directory, False,
                                                       markers_path)
+        terms_report, terms_text = run.inspector.terms(lane.server.directory, False,
+                                                       markers_path)
     finally:
         markers_path.unlink()
     run.evidence.note(f"{lane.name}: leak scan", report=raw)
     run.evidence.note(f"{lane.name}: raw pass", report=raw_text)
+    run.evidence.note(f"{lane.name}: term keys", report=terms_text)
     logs = sorted(path for path in (run.work / "server-logs").iterdir() if path.is_file())
     log_hits = scan_logs(logs, markers)
-    summary = leak_verdict(report, log_hits, kinds)
-    raw_summary = raw_verdict(raw_report, kinds)
+    summary = leak_verdict(report, log_hits, kinds, log_controls)
+    raw_summary = raw_verdict(raw_report, kinds, sst_control)
+    terms = terms_verdict(terms_report, kinds, keys, ordinary, required)
     families = ", ".join(f"{name} {counts['values']}"
                          for name, counts in sorted(report["families"].items())
                          if counts["values"])
@@ -2773,18 +3283,33 @@ def leak_scans(lane, markers, kinds):
     lane.log(f"{lane.name}: leak scan: {summary['values']} values read, none unscanned "
              f"({families}); private markers {len(kinds) - len(summary['controls'])}, "
              f"none found in the store or in {len(logs)} server logs; controls found: {hits}")
+    lane.log(f"{lane.name}: log scan at tracer level {LANE_TRACE_LEVEL}: log controls found: "
+             + (", ".join(f"{label} in {count} logs"
+                          for label, count in sorted(summary["log_controls"].items()))
+                or "none required")
+             + "; no private marker in any log")
+    lane.log(f"{lane.name}: term keys: {terms['keys']} keys; key accounts "
+             f"{', '.join(str(n) for n in keys) or 'none'} hold no Email or Calendar term key; "
+             "ordinary controls' Email term keys: "
+             + ", ".join(f"account {n} {count}" for n, count in sorted(terms["ordinary"].items()))
+             + "; control tokens found: "
+             + ", ".join(f"{label} {count}" for label, count in sorted(terms["controls"].items()))
+             + "; no private marker's token")
     file_kinds = ", ".join(f"{name} {counts['files']} files {counts['bytes']} bytes "
                            f"{counts['lz4']} LZ4 blocks {counts['frames']} zstd frames"
                            for name, counts in sorted(raw_report["kinds"].items()))
     raw_hits = ", ".join(f"{label} in {files} {kind} files"
                          for (label, kind), files in sorted(raw_report["hits"].items()))
     lane.log(f"{lane.name}: raw pass: {raw_summary['files']} files, no unscanned region "
-             f"({file_kinds}); no private marker in any file; controls found: {raw_hits}")
+             f"({file_kinds}); no private marker in any file; controls found: {raw_hits}"
+             + ("; a control is in an SST file" if sst_control else ""))
     lane.record.setdefault("observations", {})[f"{lane.name} leak scan"] = {
         "families": report["families"], "hits": {f"{label} {family}": counts for
                                                  (label, family), counts in report["hits"].items()},
-        "logs": len(logs),
-        "raw": {"kinds": raw_report["kinds"],
+        "logs": len(logs), "log_controls": summary["log_controls"],
+        "terms": {"keys": terms["keys"], "ordinary": terms["ordinary"],
+                  "controls": terms["controls"]},
+        "raw": {"kinds": raw_report["kinds"], "control_kinds": raw_summary["kinds"],
                 "hits": {f"{label} {kind}": files
                          for (label, kind), files in raw_report["hits"].items()}}}
 
@@ -2868,8 +3393,22 @@ def lane_matrix(lane):
     run.matrix_table = upgrade_matrix.render(rows)
     lane.record.setdefault("observations", {})["matrix"] = rows
     lane.log(f"{lane.name}: the control matrix passed, {len(rows)} rows")
+    # The planted markers' delivery, indexing and tasks settle before the stop, so the
+    # scans read what the server wrote for them (review A5).
+    run.step(f"{lane.name}: quiesce after the matrix", run.quiesce, lane.server)
+    call = lane.registry("matrix-drain")
+    drained = drain_index_queue(call, lane.args.page_size, lane.args.drain_rounds,
+                                lane.args.drain_bound)
+    final_total_check(call)
+    lane.log(f"{lane.name}: quiesced after the matrix; Email index queue drained in "
+             f"{drained['rounds']} rounds; final calculateTotal query answered total 0")
     lane.stop()
-    leak_scans(lane, markers, kinds)
+    protected = tuple(decode_id(account) for account in matrix.protected)
+    leak_scans(lane, markers, kinds,
+               log_controls=("matrix-control-mail", "matrix-control-event"),
+               keys=key_numbers(lane.record, (*KEY_ACCOUNTS, *PRODUCTION_KEYS)) + protected,
+               ordinary=key_numbers(lane.record, (O1,)) + (decode_id(matrix.ids["markers-plain"]),),
+               required=("matrix-control-mail", "matrix-control-event"))
 
 
 LANES["matrix"] = lane_matrix
@@ -2901,6 +3440,11 @@ VACATION_ACCOUNTS = {"v-on": (False, True), "v-key-on": (True, True),
                      "v-off": (False, False), "v-key-off": (True, False),
                      "v-rules": (False, False)}
 LEGACY = tuple(VACATION_ACCOUNTS)
+# Ordinary accounts with a disabled legacy responder and nothing else, which only widen the
+# interrupted apply's window: `apply` converts each candidate in its own transaction, so
+# more candidates make a stop between two accounts' transactions likelier (review A6). They
+# are converted with the rest and checked only by count.
+VACATION_BULK = tuple(f"v-bulk-{number:02d}" for number in range(1, 41))
 ENABLED = tuple(label for label, (_, enabled) in VACATION_ACCOUNTS.items() if enabled)
 # Filing mailboxes and the subject word each account's own filing acts on.
 FILING = {"v-off": ("Filed", "file-me"), "v-rules": ("Ruled", "rule-me")}
@@ -2937,7 +3481,13 @@ def copy_stopped(source_root, copy_root):
     """
     copy_root = Path(copy_root)
     expect(not os.path.lexists(copy_root), "a copy root already exists")
+    source_digest = tree_digest(source_root)
     shutil.copytree(source_root, copy_root, symlinks=True, copy_function=shutil.copy2)
+    expect(tree_digest(copy_root) == source_digest,
+           "a copy of a stopped lane store differs from its source")
+    expect(tree_digest(source_root) == source_digest,
+           "a stopped lane store changed while it was copied")
+    check_unshared(source_root, copy_root)
     config_path = copy_root / "store.json"
     config = rewrite_config(json.loads(config_path.read_text()), Path(source_root), copy_root)
     check_config_paths(config, copy_root, Path(source_root))
@@ -3221,6 +3771,14 @@ def seed_vacation(run):
         ("rules", INCLUDE_SCRIPT.format(name="filing"))], active="rules")
     run.log("vacation fixture: responses set on v-on, v-key-on (enabled) and v-off, v-key-off, "
             "v-rules (disabled); v-off's active script includes its filing script")
+    bulk = vacation_accounts(server, run.users, VACATION_DOMAIN,
+                             {label: (False, False) for label in VACATION_BULK})
+    for label in VACATION_BULK:
+        set_vacation(mail, label, new_settings(run, label, False, html=False))
+    run.record["vacation"]["accounts"].update(bulk)
+    run.record["vacation"]["bulk"] = len(bulk)
+    run.log(f"vacation fixture: {len(bulk)} more ordinary accounts with a disabled legacy "
+            "response, to widen the interrupted apply's window")
     views = {label: vacation_view(mail, label) for label in LEGACY}
     for label in LEGACY:
         expect(views[label] == settings[label],
@@ -3501,14 +4059,22 @@ def lane_vacation(lane):
         source = lane.server.directory
         status, summary, conflicts, elapsed = conversion_on_copy(
             lane, source, "check", f"{lane.name}-check")
-        expect(status == 0 and not conflicts and summary["candidates"] == len(LEGACY)
+        expect(status == 0 and not conflicts
+               and summary["candidates"] == len(LEGACY) + len(VACATION_BULK)
                and summary["converted"] == 0,
                f"{lane.name}: the check after the unflagged serving start reported {summary}, "
                f"exit {status}")
         lane.log(f"{lane.name}: every legacy responder is still a clean candidate after the "
                  "unflagged start served mail to it")
-        root, remaining, probes = interrupted_apply(lane, source, elapsed, len(LEGACY), roots)
+        root, remaining, probes = interrupted_apply(lane, source, elapsed,
+                                                    len(LEGACY) + len(VACATION_BULK), roots)
         lane.record.setdefault("observations", {})[f"{lane.name} interrupted apply"] = probes
+        partial = any(probe["outcome"] == "partial" for probe in probes)
+        lane.log(f"{lane.name}: interrupted apply: partial stop observed: "
+                 f"{'yes' if partial else 'no'} ({len(probes)} probes); resume from "
+                 + ("a partial stop is shown" if partial else
+                    "a partial stop is not shown by this run (Task 7's transaction tests cover "
+                    "the pre-commit race)"))
         resumed = LaneServer(run.args.candidate_binary, root, lane.record, run.admin,
                              run.redactor, run.work / "server-logs", f"{lane.name}-resumed")
         run.servers.append(resumed)

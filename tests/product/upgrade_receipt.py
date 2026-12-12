@@ -24,8 +24,8 @@ import sys
 
 FORMAT = "upgrade-store-receipt 1"
 # upgrade_store.LANES, in order (a unit test keeps the two equal).
-LANES = ("gate", "untouched-v1", "cutover", "production", "matrix", "vacation", "negative",
-         "rollback", "remedy")
+LANES = ("gate", "untouched-v1", "v1-destroying", "cutover", "production", "matrix", "vacation",
+         "negative", "rollback", "remedy")
 # The lanes that drain the Email index queue after an operator reindex, that check O1's
 # positive control, and the key accounts each lane rebuilds (one change boundary each).
 DRAIN_LANES = ("gate", "cutover", "production", "matrix", "rollback", "remedy")
@@ -69,6 +69,13 @@ ROLLBACK_READ = re.compile(r"^rollback: the old binary on the restored seed: .* 
                            r"recorded; the candidate-only changes are absent$")
 REMEDY_V1 = re.compile(r"^remedy: offline: K1 holds a version 1 manifest again$")
 MATRIX_PASSED = re.compile(r"^matrix: the control matrix passed, (?P<rows>\d+) rows$")
+MARKER = re.compile(r"^v1-destroying: the writer's reset was retried after the transient read "
+                    r"error \(store\.filesystem-error\); offline: a version 1 destroying marker "
+                    r"names the content head and the (?P<links>\d+) old links are kept$")
+CLEARED = re.compile(r"^v1-destroying: the candidate retried the reset: the marker and the "
+                     r"(?P<links>\d+) old links are cleared$")
+PARTIAL = re.compile(r"^vacation: interrupted apply: partial stop observed: (?P<seen>yes|no) "
+                     r"\((?P<probes>\d+) probes\)")
 
 # Every string a receipt may carry: ids, digests, versions and fixed labels.
 SAFE = re.compile(r"^[A-Za-z0-9 _.,:;()'/=+-]{0,120}$")
@@ -119,6 +126,7 @@ def leak_summary(scan):
     families = scan.get("families") or {}
     raw = scan.get("raw") or {}
     kinds = raw.get("kinds") or {}
+    terms = scan.get("terms") or {}
     return {
         "values": sum(int(item.get("values", 0)) for item in families.values()),
         "unscanned": sum(int(item.get("unscanned", 0)) for item in families.values()),
@@ -127,6 +135,12 @@ def leak_summary(scan):
         "raw_files": sum(int(item.get("files", 0)) for item in kinds.values()),
         "raw_unscanned": sum(int(item.get("unscanned", 0)) for item in kinds.values()),
         "raw_control_hits": len(raw.get("hits") or {}),
+        "sst_control": any("sst" in (found or []) for found in
+                           (raw.get("control_kinds") or {}).values()),
+        "log_controls": len(scan.get("log_controls") or {}),
+        "term_keys": terms.get("keys"),
+        "term_ordinary": len(terms.get("ordinary") or {}),
+        "term_controls": len(terms.get("controls") or {}),
     }
 
 
@@ -142,6 +156,7 @@ def build(log_dir, inputs):
               if str(note.get("step", "")).endswith(": queue drain")}
     totals = {item["lane"]: int(item["total"]) for item in matches(lines, TOTAL)}
     boundaries = {(item["lane"], item["account"]) for item in matches(lines, BOUNDARY)}
+    partial = matches(lines, PARTIAL)
     receipt = {
         "format": FORMAT,
         "verdict": verdicts[-1]["word"] if verdicts else "missing",
@@ -186,6 +201,12 @@ def build(log_dir, inputs):
                      "old_reads_matched": bool(matches(lines, ROLLBACK_READ)),
                      "recorded_views": sorted((get(record, "vacation", "rollback") or {}))},
         "remedy": {"version_1_again": bool(matches(lines, REMEDY_V1))},
+        "destroying": {
+            "marker_links": int((matches(lines, MARKER) or [{"links": -1}])[-1]["links"]),
+            "cleared_links": int((matches(lines, CLEARED) or [{"links": -1}])[-1]["links"])},
+        "concurrent_delivery": {
+            key: get(observations, "untouched-v1 concurrent delivery", key)
+            for key in ("answers", "unavailable", "unavailable_after")},
         "matrix": {"rows_passed": int((matches(lines, MATRIX_PASSED) or [{"rows": -1}])[-1]
                                       ["rows"]),
                    "cases": [{"case": row.get("case"), "evidence": row.get("evidence")}
@@ -202,6 +223,7 @@ def build(log_dir, inputs):
                                                                  "remaining")}
                                   for row in observations.get("vacation interrupted apply")
                                   or [] if isinstance(row, dict)],
+            "partial_stop_observed": partial[-1]["seen"] == "yes" if partial else None,
         },
     }
     missing = [name for name, value in (("record.json", record or None),
@@ -276,18 +298,30 @@ def problems(receipt):
     need(rollback["old_reads_matched"], "the rollback's old-binary readback is missing")
     need(len(rollback["recorded_views"]) >= 5, "the rollback's recorded views are missing")
     need(receipt["remedy"]["version_1_again"], "the remedy's version 1 manifest is missing")
+    destroying = receipt["destroying"]
+    need(destroying["marker_links"] > 0 and destroying["cleared_links"]
+         == destroying["marker_links"], "the version 1 destroying marker's lane is missing")
+    concurrent = receipt["concurrent_delivery"]
+    need(all(isinstance(concurrent[key], int) for key in concurrent)
+         and concurrent["answers"] >= 2 and concurrent["unavailable"] >= 1,
+         "the concurrent delivery's answers are missing")
     matrix = receipt["matrix"]
     need(matrix["rows_passed"] > 0 and matrix["rows_passed"] == len(matrix["cases"]),
          "the control matrix's rows are missing")
     for lane, scan in receipt["leak_scans"].items():
         need(isinstance(scan, dict) and scan["values"] > 0 and scan["unscanned"] == 0
              and scan["control_hits"] > 0 and scan["raw_files"] > 0
-             and scan["raw_unscanned"] == 0 and scan["raw_control_hits"] > 0,
+             and scan["raw_unscanned"] == 0 and scan["raw_control_hits"] > 0
+             and scan["log_controls"] > 0 and isinstance(scan["term_keys"], int)
+             and scan["term_ordinary"] > 0 and scan["term_controls"] > 0
+             and (lane != "production" or scan["sst_control"]),
              f"lane {lane}: the leak scan or raw pass is missing or incomplete")
     phases = {row["phase"] for row in receipt["vacation"]["replies"]}
     need({"writer"} < phases and len(phases) >= 3, "the vacation reply counts are missing")
     need(bool(receipt["vacation"]["interrupted_apply"]),
          "the interrupted apply's probes are missing")
+    need(receipt["vacation"]["partial_stop_observed"] is not None,
+         "the interrupted apply's partial-stop line is missing")
     found.extend(unsafe(receipt))
     return found
 

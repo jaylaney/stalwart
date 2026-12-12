@@ -67,6 +67,8 @@ def record():
                 for phase in ("writer", "converted", "recompile")],
             "vacation interrupted apply": [{"probe": 1, "outcome": "complete", "remaining": 0,
                                             "delay_us": 1}],
+            "untouched-v1 concurrent delivery": {"answers": 4, "unavailable": 2,
+                                                 "unavailable_after": 1},
         },
     }
 
@@ -74,7 +76,9 @@ def record():
 def scan():
     return {"families": {"b": {"values": 10, "unscanned": 0}},
             "hits": {"control-mail c": {"keys": 0, "values": 1}}, "logs": 3,
-            "raw": {"hits": {"control-mail sst": 1},
+            "log_controls": {"control-mail": 2},
+            "terms": {"keys": 40, "ordinary": {"4": 30}, "controls": {"control-mail": 3}},
+            "raw": {"hits": {"control-mail sst": 1}, "control_kinds": {"control-mail": ["sst"]},
                     "kinds": {"sst": {"files": 4, "unscanned": 0}}}}
 
 
@@ -103,6 +107,15 @@ def log_lines():
                          "read back as recorded; the candidate-only changes are absent")
         if lane == "remedy":
             lines.append("remedy: offline: K1 holds a version 1 manifest again")
+        if lane == "v1-destroying":
+            lines.append("v1-destroying: the writer's reset was retried after the transient "
+                         "read error (store.filesystem-error); offline: a version 1 destroying "
+                         "marker names the content head and the 2 old links are kept")
+            lines.append("v1-destroying: the candidate retried the reset: the marker and the 2 "
+                         "old links are cleared")
+        if lane == "vacation":
+            lines.append("vacation: interrupted apply: partial stop observed: no (40 probes); "
+                         "a partial stop is not shown by this run")
         lines.append(f"seed unchanged after lane {lane}")
     lines.append("PASSED: seed and lanes " + ", ".join(upgrade_receipt.LANES)
                  + " (pinned-digest evidence)")
@@ -256,6 +269,41 @@ class ReceiptTests(unittest.TestCase):
         data = record()
         data["observations"]["vacation interrupted apply"] = []
         self.assertFails(self.receipt(data=data), "interrupted apply")
+
+    def test_the_review_waves_evidence_is_required(self):
+        for prefix, problem in (("v1-destroying: the writer's", "destroying marker"),
+                                ("v1-destroying: the candidate", "destroying marker"),
+                                ("vacation: interrupted apply: partial", "partial-stop line")):
+            with self.subTest(prefix=prefix):
+                lines = [line for line in log_lines() if not line.startswith(prefix)]
+                self.assertFails(self.receipt(lines=lines), problem)
+        lines = [line.replace("the 2 old links are cleared", "the 1 old links are cleared")
+                 for line in log_lines()]
+        self.assertFails(self.receipt(lines=lines), "destroying marker")
+        data = record()
+        del data["observations"]["untouched-v1 concurrent delivery"]
+        self.assertFails(self.receipt(data=data), "concurrent delivery")
+        data = record()
+        data["observations"]["untouched-v1 concurrent delivery"]["unavailable"] = 0
+        self.assertFails(self.receipt(data=data), "concurrent delivery")
+        for lane, change in (("production", {"control_kinds": {"control-mail": ["blob"]}}),
+                             ("matrix", {"log_controls": {}}),
+                             ("matrix", {"terms": {"keys": 4, "ordinary": {},
+                                                   "controls": {"x": 1}}}),
+                             ("production", {"terms": {"keys": 4, "ordinary": {"4": 1},
+                                                       "controls": {}}})):
+            with self.subTest(lane=lane, change=change):
+                data = record()
+                scan_ = data["observations"][f"{lane} leak scan"]
+                if "control_kinds" in change:
+                    scan_["raw"]["control_kinds"] = change["control_kinds"]
+                else:
+                    scan_.update(change)
+                self.assertFails(self.receipt(data=data), f"lane {lane}: the leak scan")
+        data = record()
+        data["observations"]["matrix leak scan"]["raw"]["control_kinds"] = {
+            "control-mail": ["blob"]}
+        self.assertEqual(self.receipt(data=data)["problems"], [])
 
     def test_a_value_outside_the_alphabet_is_refused_and_not_copied(self):
         data = record()

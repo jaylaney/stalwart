@@ -49,6 +49,7 @@ CALENDARS = "urn:ietf:params:jmap:calendars"
 PRINCIPALS = "urn:ietf:params:jmap:principals"
 AVAILABILITY = "urn:ietf:params:jmap:principals:availability"
 MDN = "urn:ietf:params:jmap:mdn"
+SUBMISSION = "urn:ietf:params:jmap:submission"
 CALDAV = "urn:ietf:params:xml:ns:caldav"
 CALENDARSERVER = "http://calendarserver.org/ns/"
 DAV = "DAV:"
@@ -759,6 +760,10 @@ class Matrix:
         self.rows = []
         self.domain_id = None
         self.master = None
+        # Registry ids by fixture name, and the enrolled and pending (protected) ones, for
+        # the lane's term-key pass.
+        self.ids = {}
+        self.protected = []
 
     # Fixtures, created through the public interfaces only.
 
@@ -778,7 +783,9 @@ class Matrix:
         if permissions:
             value["permissions"] = {"@type": "Merge", "disabledPermissions": {},
                                     "enabledPermissions": {p: True for p in permissions}}
-        return self.server.create("Account", value), (username, secret)
+        account_id = self.server.create("Account", value)
+        self.ids[name] = account_id
+        return account_id, (username, secret)
 
     def issue(self, username):
         status, raw = self.api.http("/api/vault/setup-token", auth=self.server.admin,
@@ -810,11 +817,13 @@ class Matrix:
     def enrolled(self, name):
         """A key account made through the public setup-token and redeem endpoints."""
         account_id, auth = self.account(name, password=False)
+        self.protected.append(account_id)
         self.redeem(auth, self.issue(auth[0]))
         return account_id, auth
 
     def pending(self, name):
         account_id, auth = self.account(name, password=False)
+        self.protected.append(account_id)
         self.issue(auth[0])
         return account_id, auth
 
@@ -856,6 +865,22 @@ class Matrix:
                f"{method}: unexpected JMAP envelope or call id")
         return replies[0][0], replies[0][1]
 
+    def jmap_calls(self, auth, using, calls):
+        """Every (name, arguments) of one JMAP request of several calls, each answer under
+        its own call id, in order."""
+        reply = self.api.json("/jmap/", auth=auth, body={
+            "using": list(using), "methodCalls": [[method, args, call_id]
+                                                  for method, args, call_id in calls]})
+        replies = reply.get("methodResponses")
+        expect(isinstance(replies, list) and all(
+            isinstance(entry, list) and len(entry) == 3 and isinstance(entry[1], dict)
+            for entry in replies), "unexpected JMAP envelope")
+        answered = [entry[2] for entry in replies]
+        expected = [call_id for _, _, call_id in calls]
+        expect([call_id for call_id in answered if call_id in expected] == expected,
+               f"the JMAP answers' call ids {answered} do not keep the request's {expected}")
+        return [(entry[0], entry[1], entry[2]) for entry in replies]
+
     def admin_set(self, kind, update):
         """An administrator's x:<kind>/set update whose refusals are answers, not errors."""
         name, reply = self.jmap_call(f"x:{kind}/set", self.server.account_id,
@@ -875,7 +900,7 @@ class Matrix:
         self.master = self.account("matrix-master", permissions=("impersonate",))[1]
         for check in (self.passkeys_and_masked, self.working_hours, self.setup_precedence,
                       self.resources, self.calendar_reads, self.sessions, self.bearer_sessions,
-                      self.mail_boundaries, self.markers):
+                      self.mail_boundaries, self.mixed_objects, self.markers):
             try:
                 check()
             except RuntimeError as error:
@@ -1561,6 +1586,7 @@ class Matrix:
         gate.wait_for_drain()
         gate.check_managed_rule()
         gate.check_mdn()
+        self.mdn_inaccessible_source(plain_id, plain, key_id, key, subject)
         for method, arguments in (
                 ("MDN/parse", {"blobIds": ["matrix-unknown-blob"]}),
                 ("MDN/send", {"identityId": pending_id, "send": {"k1": {
@@ -1576,12 +1602,16 @@ class Matrix:
         gate.check_queue_matrix()
         self.row("MDN", "the ordinary account's parse served (its key co-recipient's blob in "
                         "notFound) and offered in its session; the administrator's parse of "
-                        "ordinary mail served",
+                        "ordinary mail served; the ordinary account's send for its key "
+                        "co-recipient's message (not found in its own account) answered "
+                        "notSent notFound \"Email not found.\"",
                  "MDN/parse and MDN/send forbidden for the administrator on the pending "
                  "account",
                  "MDN/parse and MDN/send forbidden for the owner and the administrator; MDN "
                  "not offered in the owner's session",
-                 "no receipt sent (the refusal is a method error)")
+                 "after the ordinary send for the inaccessible source: no follow-up Email/set "
+                 "update, the key co-recipient's message without $mdnsent, the ordinary "
+                 "account's Email state and the queue unchanged")
         self.row("byte ranges", "ordinary 206, If-Range and 416 kept",
                  "n/a (a pending account holds no message)",
                  "sealed slices match the decrypted bytes; keyless and foreign reads carry "
@@ -1595,6 +1625,152 @@ class Matrix:
         self.row("managed mail rules", "the ordinary account's filing rule files delivered "
                                        "mail",
                  "n/a", "the key account's filing rule files delivered mail", "n/a")
+
+    def mdn_inaccessible_source(self, plain_id, plain, key_id, key, subject):
+        """An ordinary caller's MDN/send whose source is its key co-recipient's message: the
+        design's `notSent[creationId]` `notFound` "Email not found.", and no follow-up
+        keyword change, no receipt queued."""
+        name, listed = self.jmap_call("Email/get", key_id, key, (CORE, MAIL), ids=None,
+                                      properties=["subject", "keywords"])
+        expect(name == "Email/get", "the key co-recipient's Email/get was refused")
+        found = [email for email in listed.get("list") or []
+                 if email.get("subject") == subject]
+        expect(len(found) == 1, f"the key co-recipient holds {len(found)} matrix messages")
+        source, keywords = found[0]["id"], found[0].get("keywords") or {}
+        name, view = self.jmap_call("Email/get", plain_id, plain, (CORE, MAIL), ids=[source],
+                                    properties=["id"])
+        expect(name == "Email/get" and not view.get("list")
+               and view.get("notFound") == [source],
+               "precondition: the key co-recipient's message id is found in the ordinary "
+               "account")
+        state = view.get("state")
+        name, identities = self.jmap_call("Identity/get", plain_id, plain,
+                                          (CORE, MAIL, SUBMISSION), ids=None)
+        expect(name == "Identity/get", "the ordinary account's Identity/get was refused")
+        own = [identity["id"] for identity in identities.get("list") or []
+               if identity.get("email") == plain[0]]
+        if not own:
+            name, created = self.jmap_call("Identity/set", plain_id, plain,
+                                           (CORE, MAIL, SUBMISSION),
+                                           create={"i1": {"email": plain[0], "name": "Matrix"}})
+            own = [((created.get("created") or {}).get("i1") or {}).get("id")]
+            expect(name == "Identity/set" and own[0], "the ordinary identity was not created")
+        queued = sorted(self.server.jmap("x:QueuedMessage/query", {}).get("ids") or [])
+        answers = self.jmap_calls(plain, (CORE, MAIL, MDN), [("MDN/send", {
+            "accountId": plain_id, "identityId": own[0], "send": {"k1": {
+                "forEmailId": source, "subject": "Matrix receipt",
+                "disposition": {"actionMode": "manual-action",
+                                "sendingMode": "mdn-sent-manually", "type": "displayed"}}},
+            "onSuccessUpdateEmail": {"#k1": {"keywords/$mdnsent": True}}}, "mdn-send")])
+        name, reply, _ = answers[0]
+        failure = (reply.get("notSent") or {}).get("k1") or {}
+        expect_refused((name, failure.get("type"), failure.get("description")),
+                       ("MDN/send", "notFound", "Email not found."),
+                       "MDN/send for an inaccessible source")
+        expect(not reply.get("sent"), "MDN/send for an inaccessible source sent a receipt")
+        for other, arguments, _ in answers[1:]:
+            expect(other == "Email/set" and not arguments.get("updated"),
+                   f"MDN/send's follow-up answered {other} with an update")
+        time.sleep(2)
+        name, after = self.jmap_call("Email/get", key_id, key, (CORE, MAIL), ids=[source],
+                                     properties=["keywords"])
+        expect(name == "Email/get" and len(after.get("list") or []) == 1
+               and (after["list"][0].get("keywords") or {}) == keywords,
+               "the key co-recipient's keywords changed after the refused send")
+        name, view = self.jmap_call("Email/get", plain_id, plain, (CORE, MAIL), ids=[],
+                                    properties=["id"])
+        expect(name == "Email/get" and view.get("state") == state,
+               "the ordinary account's Email state changed after the refused send")
+        expect(sorted(self.server.jmap("x:QueuedMessage/query", {}).get("ids") or []) == queued,
+               "the queue changed after the refused send")
+        self.log("matrix: MDN/send for an inaccessible source: notSent notFound \"Email not "
+                 "found.\"; no follow-up update, keywords, Email state and queue unchanged")
+
+    # Mixed-object requests.
+
+    def masked_rows(self, target):
+        name, reply = self.jmap_call("x:MaskedEmail/get", target, self.server.admin,
+                                     (CORE, REGISTRY))
+        rows = reply.get("list") if name == "x:MaskedEmail/get" else None
+        expect(isinstance(rows, list), "x:MaskedEmail/get did not answer a list")
+        return sorted(row.get("id") for row in rows)
+
+    def mixed_objects(self):
+        """One request whose calls name an ordinary and a key account, made directly with
+        `using` and without reading the session's capabilities (the design's mixed-object
+        and direct requests): the ordinary object is served, the key account's is refused
+        with the design's set error, each answer under its own call id."""
+        plain_id, _ = self.account("mixed-plain")
+        key_id, key = self.enrolled("mixed-key")
+        admin = self.server.admin
+        before = {target: self.masked_rows(target) for target in (plain_id, key_id)}
+        answers = self.jmap_calls(admin, (CORE, REGISTRY), [
+            ("x:MaskedEmail/set", {"accountId": plain_id, "create": {"m1": {"enable": True}}},
+             "mixed-ordinary"),
+            ("x:MaskedEmail/set", {"accountId": key_id, "create": {"m2": {"enable": True}}},
+             "mixed-key")])
+        expect(len(answers) == 2, "the mixed MaskedEmail request did not answer two calls")
+        (ordinary_name, ordinary, _), (key_name, refused, _) = answers
+        created = ((ordinary.get("created") or {}).get("m1") or {}).get("id")
+        expect_served((ordinary_name, bool(created)), ("x:MaskedEmail/set", True),
+                      "mixed request: the ordinary account's MaskedEmail create")
+        failure = (refused.get("notCreated") or {}).get("m2") or {}
+        expect_refused((key_name, failure.get("type"), "m2" in (refused.get("created") or {})),
+                       ("x:MaskedEmail/set", "forbidden", False),
+                       "mixed request: the key account's MaskedEmail create")
+        expect(self.masked_rows(plain_id) == sorted(before[plain_id] + [created]),
+               "mixed request: the ordinary masked address did not read back")
+        expect_unchanged(before[key_id], self.masked_rows(key_id),
+                         "mixed request: the key account's MaskedEmail rows")
+        name, destroyed = self.jmap_call("x:MaskedEmail/set", plain_id, admin, (CORE, REGISTRY),
+                                         destroy=[created])
+        expect(name == "x:MaskedEmail/set" and created in (destroyed.get("destroyed") or []),
+               "mixed request: the ordinary masked address was not removed")
+
+        hours_before = self.settings(key_id, admin)
+        answers = self.jmap_calls(key, (CORE, REGISTRY), [
+            ("x:CalendarSettings/set", {"accountId": key_id, "update": {
+                "singleton": {"workingHours": PRIVATE_HOURS}}}, "mixed-change"),
+            ("x:CalendarSettings/set", {"accountId": key_id, "update": {
+                "singleton": {"workingHours": hours_before}}}, "mixed-no-op")])
+        for (name, reply, call_id) in answers:
+            failure = (reply.get("notUpdated") or {}).get("singleton") or {}
+            expect_refused((name, failure.get("type"), failure.get("description"),
+                            "singleton" in (reply.get("updated") or {})),
+                           ("x:CalendarSettings/set", "forbidden", HOURS_REFUSAL, False),
+                           f"key owner's x:CalendarSettings/set ({call_id})")
+        expect_unchanged(hours_before, self.settings(key_id, admin),
+                         "key owner's x:CalendarSettings/set")
+        answers = self.jmap_calls(admin, (CORE, REGISTRY), [
+            ("x:CalendarSettings/set", {"accountId": plain_id, "update": {
+                "singleton": {"workingHours": PRIVATE_HOURS}}}, "mixed-ordinary"),
+            ("x:CalendarSettings/set", {"accountId": key_id, "update": {
+                "singleton": {"workingHours": hours_before}}}, "mixed-key")])
+        expect(len(answers) == 2, "the mixed CalendarSettings request did not answer two calls")
+        (name, ordinary, _), (key_name, refused, _) = answers
+        expect_served((name, "singleton" in (ordinary.get("updated") or {})),
+                      ("x:CalendarSettings/set", True),
+                      "mixed request: the ordinary account's working hours")
+        failure = (refused.get("notUpdated") or {}).get("singleton") or {}
+        expect_refused((key_name, failure.get("type"),
+                        "singleton" in (refused.get("updated") or {})),
+                       ("x:CalendarSettings/set", "forbidden", False),
+                       "mixed request: the key account's no-op working hours")
+        expect("Lisbon" in json.dumps(self.settings(plain_id, admin)),
+               "mixed request: the ordinary hours did not read back")
+        expect_unchanged(hours_before, self.settings(key_id, admin),
+                         "mixed request: the key account's working hours")
+        self.log("matrix: mixed-object requests: the ordinary MaskedEmail create and working "
+                 "hours served, the key account's create notCreated forbidden and its change "
+                 "and no-op notUpdated forbidden, each under its own call id")
+        self.row("mixed-object requests (direct, without reading capabilities)",
+                 "in the same request, the ordinary account's MaskedEmail create and working "
+                 "hours update served and read back",
+                 "n/a (pending refusals above)",
+                 "x:MaskedEmail/set notCreated forbidden; x:CalendarSettings/set notUpdated "
+                 "forbidden for a change and a no-op (the owner's with the policy "
+                 "description), each answer under its own call id",
+                 "the key account's MaskedEmail rows and working hours unchanged")
 
     # Markers for the lane's leak scans.
 
