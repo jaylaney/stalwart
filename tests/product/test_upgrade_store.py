@@ -1,0 +1,754 @@
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+"""Failure controls of the two-binary upgrade harness, with the standard library only.
+
+Run with `python3 -B -m unittest discover -s tests/product -p test_upgrade_store.py -v`.
+
+The registry checkers (the reindex task waiter, the index queue pager and the final total
+check) are driven through a scripted fake transport and must end in a gate failure within a
+bounded number of calls (Task 6's "Failure controls: Python unit tests"). The infrastructure
+controls (identities, digests, state roots, lane copies, flags, process stop, fixtures,
+queue work and the offline inspector's output) run against temporary directories and
+stand-in server executables.
+"""
+import contextlib
+import datetime
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import unittest
+
+import upgrade_store
+from upgrade_store import GateError, HarnessError
+
+NOW = datetime.datetime(2026, 12, 12, 8, 0, 0, tzinfo=datetime.timezone.utc)
+WRITER_LINE = ("Stalwart Server fork v0.4.0-beta.1 (upstream v1.0.3 "
+               "8b32686532d34623e9ce8e1237cf2bed9554af38; source "
+               "adb417777a40658ef54acaf06b527dce8c6f8682; clean)")
+CANDIDATE_LINE = ("Stalwart Server fork v0.5.0-beta.1 (upstream v1.2.3 "
+                  "a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e; source "
+                  "26a27edc375b7550cbc9ab0c045865572e83c494; clean)")
+
+
+class Script:
+    """A fake registry transport: a handler per call, and a hard bound on the call count."""
+
+    def __init__(self, handler, limit=200):
+        self.handler = handler
+        self.limit = limit
+        self.calls = []
+
+    def __call__(self, method, arguments):
+        self.calls.append((method, json.loads(json.dumps(arguments))))
+        if len(self.calls) > self.limit:
+            raise AssertionError("the checker did not stop within the call bound")
+        return self.handler(method, arguments, len(self.calls))
+
+
+class Clock:
+    def __init__(self, start=0.0):
+        self.now = start
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def partition(number, failed=False, updates=0, deletions=0, index=1):
+    status = ({"@type": "Failed", "failedAt": "2026-12-12T08:00:00Z", "reason": "x",
+               "nextRetry": "2026-12-12T09:00:00Z"} if failed else {"@type": "Running"})
+    return {"id": f"p{number}", "index": "email", "partition": number,
+            "queuedUpdates": updates, "queuedDeletions": deletions, "status": status}
+
+
+def queue(pages_by_round, statuses_by_round, round_of=None):
+    """A queue script: per round, the sorted partition ids and their status objects.
+
+    A round starts at each query at position 0.
+    """
+    state = {"round": -1}
+
+    def handler(method, arguments, count):
+        if method == "x:IndexQueueStatus/query":
+            if arguments.get("calculateTotal"):
+                return "x:IndexQueueStatus/query", {"ids": [], "total": 0}
+            position = arguments.get("position", 0)
+            if position == 0:
+                state["round"] += 1
+            index = min(state["round"], len(pages_by_round) - 1)
+            ids = pages_by_round[index]
+            limit = arguments["limit"]
+            return "x:IndexQueueStatus/query", {"ids": ids[position:position + limit]}
+        if method == "x:IndexQueueStatus/get":
+            index = min(state["round"], len(statuses_by_round) - 1)
+            statuses = statuses_by_round[index]
+            found = [statuses[i] for i in arguments["ids"] if i in statuses]
+            missing = [i for i in arguments["ids"] if i not in statuses]
+            return "x:IndexQueueStatus/get", {"list": found, "notFound": missing}
+        raise AssertionError(method)
+    return handler
+
+
+def page_one_only(call, page_size):
+    """The test's own mutation: a checker that reads only the first page and accepts a page
+    with no failed partition and no queued counts."""
+    _, result = call("x:IndexQueueStatus/query", {"filter": {"index": "email"},
+                                                  "sort": [{"property": "id"}],
+                                                  "position": 0, "limit": page_size})
+    ids = result["ids"]
+    if not ids:
+        return True
+    _, got = call("x:IndexQueueStatus/get", {"ids": ids})
+    return not any(entry["status"]["@type"] == "Failed" or entry["queuedUpdates"]
+                   or entry["queuedDeletions"] for entry in got["list"])
+
+
+class QueuePagerTests(unittest.TestCase):
+    def drain(self, script, page_size=1, rounds=50, seconds=600):
+        clock = Clock()
+        return upgrade_store.drain_index_queue(script, page_size, rounds, seconds,
+                                               sleep=clock.sleep, clock=clock)
+
+    def test_failed_partition_beyond_page_one(self):
+        statuses = {"p1": partition(1), "p2": partition(2, failed=True)}
+        handler = queue([["p1", "p2"]], [statuses])
+        with self.assertRaises(GateError) as caught:
+            self.drain(Script(handler, limit=20))
+        self.assertIn("p2", str(caught.exception))
+        self.assertIn("account 2", str(caught.exception))
+        # The control: a checker that reads only page one passes this script wrongly.
+        self.assertTrue(page_one_only(Script(queue([["p1", "p2"]], [statuses])), 1))
+
+    def test_persistently_failed_partition_stops_at_the_first_round(self):
+        script = Script(queue([["p7"]], [{"p7": partition(7, failed=True)}]), limit=20)
+        with self.assertRaises(GateError):
+            self.drain(script)
+        queries = [call for call in script.calls if call[0] == "x:IndexQueueStatus/query"
+                   and call[1].get("position") == 0]
+        self.assertEqual(len(queries), 1)
+
+    def test_changing_pages_restart_then_pass_once_drained(self):
+        pages = [["p1", "p2"], ["p1", "p3"], ["p3"], []]
+        statuses = [{"p1": partition(1, updates=4), "p2": partition(2, deletions=1)},
+                    {"p1": partition(1, updates=1)},          # p3 answers notFound
+                    {"p3": partition(3)},
+                    {}]
+        result = self.drain(Script(queue(pages, statuses), limit=60), page_size=2)
+        self.assertGreaterEqual(result["rounds"], 4)
+
+    def test_a_queue_that_never_drains_fails_at_the_bound(self):
+        script = Script(queue([["p1"]], [{"p1": partition(1, updates=3)}]), limit=400)
+        with self.assertRaises(GateError) as caught:
+            self.drain(script, rounds=5)
+        self.assertIn("p1", str(caught.exception))
+        with self.assertRaises(GateError):
+            self.drain(Script(queue([["p1"]], [{"p1": partition(1, updates=3)}]), limit=4000),
+                       rounds=10000, seconds=30)
+
+    def test_summed_counts_at_the_budget_split_the_batch(self):
+        statuses = {"p1": partition(1, updates=6000), "p2": partition(2, updates=4000)}
+
+        def handler(method, arguments, count):
+            ids = arguments["ids"]
+            found = [dict(statuses[i]) for i in ids]
+            if len(ids) > 1:
+                # The server's one budget per request caps the later partition.
+                found[1]["queuedUpdates"] = 10000 - found[0]["queuedUpdates"]
+            return "x:IndexQueueStatus/get", {"list": found, "notFound": []}
+        script = Script(handler)
+        counts = upgrade_store.queue_counts(script, ["p1", "p2"], 2)
+        self.assertEqual({entry["id"]: entry["queuedUpdates"] for entry in counts["list"]},
+                         {"p1": 6000, "p2": 4000})
+        self.assertGreaterEqual(len(script.calls), 3)
+
+    def test_a_count_that_cannot_be_made_exact_is_refused(self):
+        script = Script(lambda method, arguments, count: (
+            "x:IndexQueueStatus/get",
+            {"list": [partition(1, updates=10000)], "notFound": []}), limit=10)
+        with self.assertRaises(GateError):
+            upgrade_store.queue_counts(script, ["p1"], 2)
+
+    def test_method_errors_fail(self):
+        for kind in ("unsupportedSort", "invalidArguments"):
+            script = Script(lambda method, arguments, count, kind=kind: (
+                "error", {"type": kind}), limit=5)
+            with self.assertRaises(GateError) as caught:
+                self.drain(script)
+            self.assertIn(kind, str(caught.exception))
+
+    def test_malformed_query_pages_fail(self):
+        for reply in ({}, {"ids": None}, {"ids": [3]}):
+            script = Script(lambda method, arguments, count, reply=reply: (
+                "x:IndexQueueStatus/query", reply), limit=5)
+            with self.assertRaises(GateError):
+                self.drain(script)
+
+
+class FinalTotalTests(unittest.TestCase):
+    def check(self, reply, name="x:IndexQueueStatus/query"):
+        script = Script(lambda method, arguments, count: (name, reply), limit=3)
+        upgrade_store.final_total_check(script)
+        return script
+
+    def test_total_zero_and_no_ids_passes(self):
+        script = self.check({"ids": [], "total": 0})
+        self.assertTrue(script.calls[0][1]["calculateTotal"])
+        self.assertEqual(script.calls[0][1]["filter"], {"index": "email"})
+
+    def test_malformed_totals_fail(self):
+        for reply in ({"ids": []}, {"ids": [], "total": "0"}, {"ids": ["p1"], "total": 0},
+                      {"total": 0}, {"ids": [], "total": 1}, {"ids": [], "total": False},
+                      {"ids": [], "total": 0.0}):
+            with self.subTest(reply=reply), self.assertRaises(GateError):
+                self.check(reply)
+
+    def test_a_method_error_fails(self):
+        with self.assertRaises(GateError):
+            self.check({"type": "invalidArguments"}, name="error")
+
+
+def task(task_id, account, status="Pending", due="2026-12-12T08:01:00Z", **extra):
+    return {"id": task_id, "@type": "AccountMaintenance", "accountId": account,
+            "maintenanceType": "reindex",
+            "status": {"@type": status, "createdAt": "2026-12-12T08:00:00Z", "due": due},
+            **extra}
+
+
+class TaskWaiterTests(unittest.TestCase):
+    ACCOUNTS = {"o1": "a", "k2": "b"}
+    TASKS = {"o1": "t1", "k2": "t2"}
+
+    def test_creation_requests_a_future_due_and_records_ids(self):
+        def handler(method, arguments, count):
+            create = arguments["create"]
+            return "x:Task/set", {"created": {key: {"id": "t-" + key} for key in create}}
+        script = Script(handler)
+        tasks, due = upgrade_store.create_reindex_tasks(script, self.ACCOUNTS, 60,
+                                                        clock=lambda: NOW)
+        self.assertEqual(tasks, {"o1": "t-o1", "k2": "t-k2"})
+        self.assertEqual(due, "2026-12-12T08:01:00Z")
+        created = script.calls[0][1]["create"]["o1"]
+        self.assertEqual(created, {"@type": "AccountMaintenance", "accountId": "a",
+                                   "maintenanceType": "reindex",
+                                   "status": {"@type": "Pending", "due": due}})
+
+    def test_not_created_fails(self):
+        script = Script(lambda method, arguments, count: (
+            "x:Task/set", {"notCreated": {"o1": {"type": "invalidProperties"}},
+                           "created": {"k2": {"id": "t2"}}}))
+        with self.assertRaises(GateError) as caught:
+            upgrade_store.create_reindex_tasks(script, self.ACCOUNTS, 60, clock=lambda: NOW)
+        self.assertIn("o1", str(caught.exception))
+        script = Script(lambda method, arguments, count: ("error", {"type": "forbidden"}))
+        with self.assertRaises(GateError):
+            upgrade_store.create_reindex_tasks(script, self.ACCOUNTS, 60, clock=lambda: NOW)
+
+    def seen(self, listed, not_found=(), now=NOW):
+        script = Script(lambda method, arguments, count: (
+            "x:Task/get", {"list": listed, "notFound": list(not_found)}))
+        upgrade_store.check_seen(script, self.TASKS, self.ACCOUNTS, clock=lambda: now)
+
+    def test_seen_passes_for_pending_future_tasks(self):
+        self.seen([task("t1", "a"), task("t2", "b")])
+
+    def test_an_unseen_task_fails(self):
+        with self.assertRaises(GateError) as caught:
+            self.seen([task("t1", "a")], not_found=["t2"])
+        self.assertIn("not seen", str(caught.exception))
+        self.assertIn("t2", str(caught.exception))
+
+    def test_a_due_time_already_past_is_a_harness_error(self):
+        with self.assertRaises(HarnessError) as caught:
+            self.seen([task("t1", "a"), task("t2", "b")],
+                      now=NOW + datetime.timedelta(seconds=61))
+        self.assertIn("hold window too short", str(caught.exception))
+
+    def test_a_task_of_another_kind_or_account_fails(self):
+        for listed in ([task("t1", "b"), task("t2", "b")],
+                       [task("t1", "a", maintenanceType="purge"), task("t2", "b")],
+                       [task("t1", "a", status="Retry"), task("t2", "b")]):
+            with self.subTest(listed=listed), self.assertRaises(GateError):
+                self.seen(listed)
+
+    def wait(self, handler, bound=60, limit=200):
+        clock = Clock()
+        return upgrade_store.wait_retired(Script(handler, limit=limit), self.TASKS, bound,
+                                          sleep=clock.sleep, clock=clock)
+
+    def test_retired_tasks_pass(self):
+        def handler(method, arguments, count):
+            if count < 3:
+                return "x:Task/get", {"list": [task("t1", "a"), task("t2", "b")],
+                                      "notFound": []}
+            return "x:Task/get", {"list": [], "notFound": ["t1", "t2"]}
+        self.assertEqual(self.wait(handler), 3)
+
+    def test_a_delayed_account_fails_at_the_bound(self):
+        def handler(method, arguments, count):
+            return "x:Task/get", {"list": [task("t2", "b")], "notFound": ["t1"]}
+        with self.assertRaises(GateError) as caught:
+            self.wait(handler, bound=30)
+        self.assertIn("t2", str(caught.exception))
+        self.assertNotIn("t1", str(caught.exception))
+
+    def test_terminal_task_states_fail_with_the_object(self):
+        for status in ("Retry", "Failed", "Stalled"):
+            def handler(method, arguments, count, status=status):
+                return "x:Task/get", {"list": [task("t2", "b", status=status)],
+                                      "notFound": ["t1"]}
+            with self.subTest(status=status), self.assertRaises(GateError) as caught:
+                self.wait(handler)
+            self.assertIn(status, str(caught.exception))
+            self.assertIn('"accountId": "b"', str(caught.exception))
+
+
+class IdentityTests(unittest.TestCase):
+    def test_both_identities_parse(self):
+        writer = upgrade_store.check_identity(upgrade_store.parse_identity(WRITER_LINE + "\n"),
+                                              upgrade_store.WRITER, "writer")
+        self.assertEqual(writer["source"], "adb417777a40658ef54acaf06b527dce8c6f8682")
+        upgrade_store.check_identity(upgrade_store.parse_identity(CANDIDATE_LINE),
+                                     upgrade_store.CANDIDATE, "candidate")
+
+    def test_an_incorrect_identity_fails(self):
+        for text, expected in ((CANDIDATE_LINE, upgrade_store.WRITER),
+                               (WRITER_LINE, upgrade_store.CANDIDATE),
+                               (WRITER_LINE.replace("clean", "dirty"), upgrade_store.WRITER),
+                               (WRITER_LINE.replace("v1.0.3", "v1.0.2"), upgrade_store.WRITER),
+                               ("Stalwart Server v1.2.3", upgrade_store.CANDIDATE),
+                               (WRITER_LINE + "\nextra", upgrade_store.WRITER)):
+            with self.subTest(text=text), self.assertRaises(GateError):
+                upgrade_store.check_identity(upgrade_store.parse_identity(text), expected, "x")
+
+    def test_an_incorrect_hash_fails(self):
+        upgrade_store.check_digest("ab" * 32, None, "x")
+        upgrade_store.check_digest("ab" * 32, "AB" * 32, "x")
+        with self.assertRaises(GateError):
+            upgrade_store.check_digest("ab" * 32, "cd" * 32, "x")
+
+
+class Roots(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="upgrade-store-test-")).resolve()
+
+    def tearDown(self):
+        for path in [self.root, *self.root.rglob("*")]:
+            if not path.is_symlink():
+                with contextlib.suppress(OSError):
+                    os.chmod(path, 0o700)
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def make_seed(self):
+        seed = self.root / "seed" / "state"
+        (seed / "data").mkdir(parents=True)
+        (seed / "data" / "CURRENT").write_text("MANIFEST-000001\n")
+        (seed / "data" / "OPTIONS-000007").write_text("[DBOptions]\n  wal_dir=\n")
+        (seed / "data" / "000009.sst").write_bytes(os.urandom(512))
+        (seed / "store.json").write_text(json.dumps({"@type": "RocksDb",
+                                                     "path": str(seed / "data")}))
+        digest = upgrade_store.tree_digest(seed)
+        upgrade_store.seal(seed)
+        return seed, digest
+
+
+class LaneCopyTests(Roots):
+    def test_a_lane_is_an_independent_copy_pointing_into_itself(self):
+        seed, digest = self.make_seed()
+        upgrade_store.check_sealed(seed)
+        lane = upgrade_store.copy_lane(seed, seed, self.root / "lane", digest)
+        config = json.loads((lane / "store.json").read_text())
+        self.assertEqual(config["path"], str(lane / "data"))
+        self.assertEqual(upgrade_store.tree_digest(seed), digest)
+
+    def test_escaped_absolute_paths_fail(self):
+        seed, digest = self.make_seed()
+        lane = self.root / "lane"
+        for config in ({"@type": "RocksDb", "path": "/var/lib/stalwart/data"},
+                       {"@type": "RocksDb", "path": str(lane / ".." / "seed" / "state")},
+                       {"@type": "RocksDb", "path": str(seed / "data")}):
+            with self.subTest(config=config), self.assertRaises(GateError):
+                upgrade_store.check_config_paths(config, lane, seed)
+        with self.assertRaises(GateError):
+            upgrade_store.rewrite_config({"path": "/elsewhere/data"}, seed, lane)
+
+    def test_a_path_escaping_through_a_symbolic_link_fails(self):
+        seed, digest = self.make_seed()
+        lane = upgrade_store.copy_lane(seed, seed, self.root / "lane", digest)
+        shutil.rmtree(lane / "data")
+        (lane / "data").symlink_to(self.root / "outside", target_is_directory=True)
+        with self.assertRaises(GateError):
+            upgrade_store.check_config_paths({"path": str(lane / "data")}, lane, seed)
+
+    def test_a_copied_absolute_path_fails(self):
+        seed, digest = self.make_seed()
+        lane = upgrade_store.copy_lane(seed, seed, self.root / "lane", digest)
+        (lane / "data" / "OPTIONS-000007").write_text(f"[DBOptions]\n  wal_dir={seed}/data\n")
+        with self.assertRaises(GateError):
+            upgrade_store.check_copied_paths(lane, seed)
+
+    def test_hard_links_to_the_seed_fail(self):
+        seed, digest = self.make_seed()
+        lane = upgrade_store.copy_lane(seed, seed, self.root / "lane", digest)
+        (lane / "data" / "000009.sst").unlink()
+        os.link(seed / "data" / "000009.sst", lane / "data" / "000009.sst")
+        with self.assertRaises(GateError):
+            upgrade_store.check_independent(seed, lane)
+
+    def test_hard_links_and_symbolic_links_inside_a_lane_fail(self):
+        seed, digest = self.make_seed()
+        lane = upgrade_store.copy_lane(seed, seed, self.root / "lane", digest)
+        os.link(lane / "data" / "CURRENT", lane / "data" / "CURRENT.extra")
+        with self.assertRaises(GateError):
+            upgrade_store.check_independent(seed, lane)
+        (lane / "data" / "CURRENT.extra").unlink()
+        (lane / "data" / "link").symlink_to(seed / "data" / "CURRENT")
+        with self.assertRaises(GateError):
+            upgrade_store.check_independent(seed, lane)
+
+    def test_a_shared_writable_seed_fails(self):
+        seed, digest = self.make_seed()
+        os.chmod(seed / "data" / "000009.sst", 0o644)
+        with self.assertRaises(GateError):
+            upgrade_store.check_sealed(seed)
+        with self.assertRaises(GateError):
+            upgrade_store.copy_lane(seed, seed, self.root / "lane", digest)
+
+    def test_a_restore_starting_from_candidate_state_fails(self):
+        seed, digest = self.make_seed()
+        lane = upgrade_store.copy_lane(seed, seed, self.root / "lane", digest)
+        (lane / "data" / "000010.sst").write_bytes(b"candidate write")
+        with self.assertRaises(GateError):
+            upgrade_store.copy_lane(lane, seed, self.root / "lane-2", digest)
+        os.chmod(seed / "data", 0o755)
+        (seed / "data" / "000010.sst").write_bytes(b"candidate write")
+        os.chmod(seed / "data" / "000010.sst", 0o444)
+        os.chmod(seed / "data", 0o555)
+        with self.assertRaises(GateError) as caught:
+            upgrade_store.copy_lane(seed, seed, self.root / "lane-3", digest)
+        self.assertIn("seed changed", str(caught.exception))
+        self.assertFalse((self.root / "lane-3").exists())
+
+    def test_nested_state_roots_fail(self):
+        upgrade_store.check_distinct_roots([self.root / "a", self.root / "b"])
+        for roots in ([self.root / "a", self.root / "a"],
+                      [self.root / "a", self.root / "a" / "b"],
+                      [self.root / "a" / "b", self.root]):
+            with self.subTest(roots=roots), self.assertRaises(GateError):
+                upgrade_store.check_distinct_roots(roots)
+
+
+class FlagTests(unittest.TestCase):
+    ADMIN = ("admin", "secret")
+
+    def env(self, flags, base=None):
+        return upgrade_store.launch_env(base or {"PATH": "/usr/bin"}, self.ADMIN,
+                                        "http://127.0.0.1:1", flags)
+
+    def test_only_the_selected_flags_reach_a_launch(self):
+        env = self.env({"STALWART_CONVERT_LEGACY_VACATION": "apply",
+                        "STALWART_UPDATE_ROLE_PERMISSIONS": "true"},
+                       base={"PATH": "/usr/bin", "STALWART_CONVERT_LEGACY_VACATION": "check",
+                             "STALWART_ROLE": "x", "ZA_KEY_IDLE_SECS": "1",
+                             "CONFIG_PATH": "/x"})
+        self.assertEqual(env["STALWART_CONVERT_LEGACY_VACATION"], "apply")
+        self.assertEqual(env["STALWART_UPDATE_ROLE_PERMISSIONS"], "true")
+        for name in ("STALWART_ROLE", "ZA_KEY_IDLE_SECS", "CONFIG_PATH"):
+            self.assertNotIn(name, env)
+        self.assertEqual(env["STALWART_RECOVERY_ADMIN"], "admin:secret")
+
+    def test_an_ordinary_start_clears_the_flags(self):
+        env = self.env({}, base={"PATH": "/usr/bin",
+                                 "STALWART_CONVERT_LEGACY_VACATION": "apply",
+                                 "STALWART_UPDATE_ROLE_PERMISSIONS": "true"})
+        self.assertNotIn("STALWART_CONVERT_LEGACY_VACATION", env)
+        self.assertNotIn("STALWART_UPDATE_ROLE_PERMISSIONS", env)
+
+    def test_other_flags_and_values_are_refused(self):
+        for flags in ({"STALWART_RECOVERY_MODE": "1"},
+                      {"STALWART_CONVERT_LEGACY_VACATION": "yes"},
+                      {"STALWART_UPDATE_ROLE_PERMISSIONS": "1"}):
+            with self.subTest(flags=flags), self.assertRaises(GateError):
+                upgrade_store.check_flags(flags)
+
+    def test_a_dropped_conversion_flag_fails(self):
+        summary = "legacy vacation apply: accounts 9 candidates 0 converted 0 conflicts 0\n"
+        found = upgrade_store.vacation_outcome("boot\n" + summary, "apply")
+        self.assertEqual(found["accounts"], 9)
+        with self.assertRaises(GateError):
+            upgrade_store.vacation_outcome("boot\nready\n", "apply")
+        with self.assertRaises(GateError):
+            upgrade_store.vacation_outcome(summary.replace("apply", "check"), "apply")
+        with self.assertRaises(GateError):
+            upgrade_store.vacation_outcome(summary, None)
+        self.assertIsNone(upgrade_store.vacation_outcome("boot\n", None))
+
+    def test_a_dropped_role_flag_fails(self):
+        before = {"r1": ["a", "b"], "r2": ["c"]}
+        upgrade_store.check_role_update(before, {"r1": ["a", "b", "n"], "r2": ["c"]}, True)
+        upgrade_store.check_role_update(before, dict(before), False)
+        for after, updated in ((dict(before), True),
+                               ({"r1": ["a"], "r2": ["c", "n"]}, True),
+                               ({"r1": ["a", "b", "n"], "r2": ["c"]}, False),
+                               ({"r1": ["a", "b"]}, False)):
+            with self.subTest(after=after, updated=updated), self.assertRaises(GateError):
+                upgrade_store.check_role_update(before, after, updated)
+
+
+def fixture_record():
+    accounts = {name: {"address": f"{name}@x.test", "registry": "b", "mail": "b",
+                       "number": 1, "key": name != "o1"} for name in ("o1", "k1", "k2", "k3")}
+    return {"accounts": accounts, "ports": {"http": 1, "imap": 2, "smtp": 3},
+            "o1": {"needle": "m1", "decoy": "m2", "needle_uid": 1, "decoy_uid": 2,
+                   "probe_old": []},
+            "keys": {name: {"needle": "m1", "decoy": "m2", "email_state": "s",
+                            "query_state": "q"} for name in ("k1", "k2", "k3")},
+            "roles": {"r1": ["a"]}, "base": {"accounts": ["ordinary"]}}
+
+
+class FixtureTests(unittest.TestCase):
+    def test_a_complete_fixture_passes(self):
+        upgrade_store.validate_fixture(fixture_record())
+
+    def test_a_missing_fixture_fails(self):
+        for path in (("accounts", "k2"), ("o1", "needle_uid"), ("keys", "k3", "email_state"),
+                     ("ports", "imap"), ("roles",), ("keys", "k1", "needle")):
+            record = fixture_record()
+            target = record
+            for key in path[:-1]:
+                target = target[key]
+            del target[path[-1]]
+            with self.subTest(path=path), self.assertRaises(GateError):
+                upgrade_store.validate_fixture(record)
+
+    def test_an_old_probe_that_matched_fails(self):
+        record = fixture_record()
+        record["o1"]["probe_old"] = ["m1"]
+        with self.assertRaises(GateError):
+            upgrade_store.validate_fixture(record)
+
+
+class QuiesceTests(unittest.TestCase):
+    NOW = "2026-12-12T08:00:00Z"
+    LATER = {"@type": "StoreMaintenance",
+             "status": {"@type": "Pending", "due": "2026-12-12T09:00:00Z"}}
+
+    def test_quiet_with_tasks_scheduled_later(self):
+        self.assertTrue(upgrade_store.quiesced([], [], [self.LATER], self.NOW))
+
+    def test_outstanding_queue_work_is_not_quiet(self):
+        due = {"@type": "MergeThreads",
+               "status": {"@type": "Pending", "due": "2026-12-12T07:59:00Z"}}
+        for queued, indexes, tasks in ((["q1"], [], []),
+                                       ([], [partition(1, updates=1)], []),
+                                       ([], [partition(1, deletions=2)], []),
+                                       ([], [], [due]),
+                                       ([], [], [{"@type": "MergeThreads"}])):
+            with self.subTest(queued=queued, indexes=indexes, tasks=tasks):
+                self.assertFalse(upgrade_store.quiesced(queued, indexes, tasks, self.NOW))
+
+    def test_failed_work_fails(self):
+        for indexes, tasks in (([partition(1, failed=True)], []),
+                               ([], [{"@type": "MergeThreads",
+                                      "status": {"@type": "Failed"}}]),
+                               ([], [{"@type": "MergeThreads",
+                                      "status": {"@type": "Stalled"}}])):
+            with self.subTest(indexes=indexes, tasks=tasks), self.assertRaises(GateError):
+                upgrade_store.quiesced([], indexes, tasks, self.NOW)
+        with self.assertRaises(GateError):
+            upgrade_store.quiesced(None, [], [], self.NOW)
+
+
+INSPECTION = textwrap.dedent("""\
+    upgrade-store-inspector 1
+    field152 account=4 len=120 first=01
+    field152 account=5 len=0 first=none
+    link account=4 hash={a}
+    link account=4 hash={b}
+    end field152=2 links=2
+    """).format(a="aa" * 32, b="bb" * 32)
+
+
+class InspectionTests(unittest.TestCase):
+    def test_a_report_decodes(self):
+        found = upgrade_store.parse_inspection(INSPECTION)
+        self.assertEqual(found["field152"], {4: 1, 5: None})
+        self.assertEqual(found["links"], {4: {"aa" * 32, "bb" * 32}})
+
+    def test_malformed_reports_fail(self):
+        lines = INSPECTION.splitlines()
+        for text in ("\n".join(lines[:-1]) + "\n",
+                     INSPECTION.replace("links=2", "links=3"),
+                     INSPECTION.replace("upgrade-store-inspector 1", "ldb"),
+                     INSPECTION.replace("first=01", "first=1"),
+                     INSPECTION.replace("hash=" + "aa" * 32, "hash=aa"),
+                     INSPECTION.replace("account=5 len=0 first=none",
+                                        "account=4 len=0 first=none"),
+                     INSPECTION + "extra\n", ""):
+            with self.subTest(text=text), self.assertRaises(GateError):
+                upgrade_store.parse_inspection(text)
+
+    def test_the_inspector_refuses_a_running_copy(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tool = Path(raw) / "inspector"
+            tool.write_text("#!/bin/sh\nexit 0\n")
+            tool.chmod(0o700)
+            inspector = upgrade_store.Inspector(tool, Path(raw))
+            with self.assertRaises(GateError):
+                inspector.inspect(Path(raw), running=True)
+
+
+STAND_IN = textwrap.dedent('''\
+    import http.server, json, os, signal, sys, time, urllib.parse
+    MODE, SIDE = {mode!r}, {side!r}
+    with open(os.path.join(SIDE, "pids"), "a") as out:
+        out.write(str(os.getpid()) + "\\n")
+    with open(os.path.join(SIDE, "env-" + str(os.getpid())), "w") as out:
+        json.dump({{k: v for k, v in os.environ.items() if k.startswith("STALWART_")}}, out)
+    if "--version" in sys.argv:
+        print({line!r})
+        sys.exit(0)
+    if MODE == "exit":
+        sys.exit(1)
+    if MODE == "preflight":
+        print("legacy vacation check: accounts 3 candidates 0 converted 0 conflicts 0")
+        sys.exit(3)
+    if MODE == "ignore-term":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    elif MODE == "term-fail":
+        signal.signal(signal.SIGTERM, lambda s, f: os._exit(3))
+    else:
+        signal.signal(signal.SIGTERM, lambda s, f: os._exit(0))
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            body = json.dumps({{"primaryAccounts": {{"urn:stalwart:jmap": "a"}}}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    port = urllib.parse.urlsplit(os.environ["STALWART_PUBLIC_URL"]).port
+    http.server.ThreadingHTTPServer.allow_reuse_address = True
+    http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+''')
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+class ProcessTests(Roots):
+    def setUp(self):
+        super().setUp()
+        self.side = self.root / "side"
+        self.side.mkdir()
+        self.logs = self.root / "logs"
+        self.logs.mkdir()
+        self.state = self.root / "state"
+        self.state.mkdir()
+        (self.state / "store.json").write_text("{}")
+
+    def tearDown(self):
+        for pid in self.pids():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        super().tearDown()
+
+    def pids(self):
+        path = self.side / "pids"
+        return [int(line) for line in path.read_text().split()] if path.exists() else []
+
+    def stand_in(self, mode, line=CANDIDATE_LINE):
+        path = self.root / f"stand-in-{mode}"
+        path.write_text(f"#!{sys.executable} -I\n"
+                        + STAND_IN.format(mode=mode, side=str(self.side), line=line))
+        path.chmod(0o700)
+        return path
+
+    def server(self, mode, label="lane"):
+        record = {"ports": {"http": free_port(), "imap": free_port(), "smtp": free_port()}}
+        redactor = upgrade_store.runner.Redactor()
+        return upgrade_store.LaneServer(self.stand_in(mode), self.state, record,
+                                        ("admin", "secret"), redactor, self.logs, label)
+
+    def assert_gone(self):
+        for pid in self.pids():
+            with self.assertRaises(ProcessLookupError, msg="stand-in left running"):
+                os.kill(pid, 0)
+
+    def test_a_clean_stop_passes_and_flags_reach_only_their_start(self):
+        server = self.server("serve")
+        server.start(flags={"STALWART_UPDATE_ROLE_PERMISSIONS": "true"})
+        server.stop_clean()
+        server.start()
+        server.stop_clean()
+        envs = [json.loads((self.side / f"env-{pid}").read_text()) for pid in self.pids()]
+        self.assertEqual(envs[0].get("STALWART_UPDATE_ROLE_PERMISSIONS"), "true")
+        self.assertNotIn("STALWART_UPDATE_ROLE_PERMISSIONS", envs[1])
+        self.assertEqual(len(server.starts), 2)
+        self.assertNotEqual(server.starts[0]["log"], server.starts[1]["log"])
+        self.assert_gone()
+
+    def test_a_failed_stop_fails_and_the_process_is_killed(self):
+        server = self.server("ignore-term")
+        server.start()
+        started = time.monotonic()
+        with self.assertRaises(GateError) as caught:
+            server.stop_clean(timeout=2)
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertIn("did not stop", str(caught.exception))
+        self.assert_gone()
+
+    def test_a_stop_with_a_failing_status_fails(self):
+        server = self.server("term-fail")
+        server.start()
+        with self.assertRaises(GateError) as caught:
+            server.stop_clean(timeout=10)
+        self.assertIn("status 3", str(caught.exception))
+        self.assert_gone()
+
+    def test_an_exit_before_readiness_is_not_a_preflight(self):
+        server = self.server("exit")
+        with self.assertRaises(GateError) as caught:
+            server.start()
+        self.assertIn("exited before readiness", str(caught.exception))
+        server = self.server("preflight", "preflight")
+        status, output = server.preflight({"STALWART_CONVERT_LEGACY_VACATION": "check"})
+        self.assertEqual(status, 3)
+        self.assertEqual(upgrade_store.vacation_outcome(output, "check")["accounts"], 3)
+        server = self.server("serve", "late")
+        with self.assertRaises(GateError):
+            server.preflight({"STALWART_CONVERT_LEGACY_VACATION": "check"}, timeout=2)
+        self.assert_gone()
+
+    def test_binary_identity_checks_version_and_digest(self):
+        binary = self.stand_in("serve", line=WRITER_LINE)
+        identity = upgrade_store.binary_identity(binary, upgrade_store.WRITER, "writer")
+        self.assertEqual(identity["sha256"], upgrade_store.sha256_file(binary))
+        with self.assertRaises(GateError):
+            upgrade_store.binary_identity(binary, upgrade_store.WRITER, "writer",
+                                          expected_sha="00" * 32)
+        with self.assertRaises(GateError):
+            upgrade_store.binary_identity(binary, upgrade_store.CANDIDATE, "candidate")
+        with self.assertRaises(GateError):
+            upgrade_store.binary_identity(binary, upgrade_store.WRITER, "writer",
+                                          expected_source="0" * 40)
+
+
+if __name__ == "__main__":
+    unittest.main()

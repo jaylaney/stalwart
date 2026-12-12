@@ -1,0 +1,1650 @@
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+"""Prove the direct upgrade of a 0.4.0-beta.1 store with both shipping binaries.
+
+The released writer (OLD) seeds a fresh store through real protocols and is stopped; the
+stopped store is sealed as the immutable seed and inspected offline. Each lane then opens its
+own copy of the seed with the 1.2.3 candidate (NEW), one lane at a time, on the seed's own
+listener ports, accounts and secrets. Part A of Task 11 implements the harness, the seed, the
+offline inspector and the search lanes of the Task 6 specification (GATE, UNTOUCHED-V1 and the
+search half of CUTOVER); later parts add seed steps (`SEED_STEPS`) and lanes (`LANES`).
+
+Run with
+    python3 -B tests/product/upgrade_store.py --old-binary OLD --candidate-binary NEW \\
+        --passkey-client CLIENT --inspector INSPECTOR --log-dir NEW_DIRECTORY
+
+It prints no credential, key or token, and the logs and evidence it keeps are redacted the
+same way. Without expected digests and source the run is development evidence only.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import imaplib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import smtplib
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent / "caldav_client"))
+import fresh_store  # noqa: E402  (FreshServer, Gate, the protocol helpers)
+from fresh_store import GateError, expect, http, tls_context  # noqa: E402
+import runner  # noqa: E402  (process control, redaction, retained logs)
+
+PREFIX = "upgrade store: "
+DOMAIN = "upgrade-store.test"
+O1, K1, K2, K3 = "o1", "k1", "k2", "k3"
+KEY_ACCOUNTS = (K1, K2, K3)
+NEEDLE_FROM = "alerts@mx.migrationneedle.example"
+NEEDLE_MESSAGE_ID = "<migrationneedle-7f3a@mx.migrationneedle.example>"
+DECOY_FROM = "notices@decoy-relay.example"
+PROBE = {"from": "migrationneedle"}
+FULL = {"from": NEEDLE_FROM}
+DECOY = {"from": DECOY_FROM}
+JMAP_MAIL = ("urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail")
+JMAP_REGISTRY = ("urn:ietf:params:jmap:core", "urn:stalwart:jmap")
+UNAVAILABLE = "Search for this account is not available right now; try again shortly."
+# encodify's STALWART base32 numeral alphabet (types::id::Id's text form).
+ID_ALPHABET = "abcdefghijklmnopqrstuvwxyz792013"
+
+WRITER = {"fork": "0.4.0-beta.1", "upstream": "v1.0.3",
+          "upstream_commit": "8b32686532d34623e9ce8e1237cf2bed9554af38"}
+CANDIDATE = {"fork": "0.5.0-beta.1", "upstream": "v1.2.3",
+             "upstream_commit": "a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e"}
+VERSION_LINE = re.compile(
+    r"^Stalwart Server fork v(?P<fork>\S+) \(upstream (?P<upstream>v\S+) "
+    r"(?P<upstream_commit>[0-9a-f]{40}); source (?P<source>[0-9a-f]{40}); "
+    r"(?P<state>clean|dirty)\)$")
+# The only environment a launch may add: the vacation conversion and the default-role
+# update, each for one start; every other STALWART_* or ZA_* value is filtered out.
+ALLOWED_FLAGS = {"STALWART_CONVERT_LEGACY_VACATION": ("check", "apply"),
+                 "STALWART_UPDATE_ROLE_PERMISSIONS": ("true",)}
+VACATION_SUMMARY = re.compile(
+    r"^legacy vacation (?P<mode>check|apply): accounts (?P<accounts>\d+) candidates "
+    r"(?P<candidates>\d+) converted (?P<converted>\d+) conflicts (?P<conflicts>\d+)$", re.M)
+QUEUE_BUDGET = 10000
+INSPECTOR_FORMAT = "upgrade-store-inspector 1"
+TERMINAL_TASK = ("Retry", "Failed", "Stalled")
+DEFAULT_TIMEOUT = 4 * 60 * 60
+STOP_TIMEOUT = 60
+
+
+class HarnessError(GateError):
+    """The harness, not the server, could not establish the run (it never passes)."""
+
+
+# Identity of the two binaries.
+
+def parse_identity(text):
+    """The one line of `--version`: fork version, upstream tag and commit, source, state."""
+    lines = text.splitlines()
+    match = VERSION_LINE.match(lines[0]) if len(lines) == 1 else None
+    expect(match is not None, "--version did not print one fork identity line")
+    return match.groupdict()
+
+
+def check_identity(identity, expected, role):
+    for key in ("fork", "upstream", "upstream_commit"):
+        expect(identity.get(key) == expected[key],
+               f"the {role} binary is not {key} {expected[key]} (it reports {identity.get(key)})")
+    expect(identity.get("state") == "clean", f"the {role} binary was built from a dirty tree")
+    return dict(identity)
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as source:
+        for chunk in iter(lambda: source.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def check_digest(actual, expected, label):
+    if expected is not None:
+        expect(actual.lower() == expected.lower(),
+               f"{label}'s SHA-256 differs from the expected digest")
+    return actual
+
+
+def binary_identity(path, expected, role, expected_sha=None, expected_source=None):
+    """Run `--version`, hash the executable and check both before any start."""
+    path = Path(path)
+    expect(path.is_file() and os.access(path, os.X_OK),
+           f"the {role} binary does not exist or is not executable")
+    try:
+        result = subprocess.run([str(path), "--version"], capture_output=True, text=True,
+                                timeout=60, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise GateError(f"the {role} binary's --version failed: {type(error).__name__}") from None
+    expect(result.returncode == 0, f"the {role} binary's --version exited {result.returncode}")
+    identity = check_identity(parse_identity(result.stdout), expected, role)
+    if expected_source is not None:
+        expect(identity.get("source") == expected_source,
+               f"the {role} binary's source commit differs from the expected one")
+    identity["sha256"] = check_digest(sha256_file(path), expected_sha, f"the {role} binary")
+    identity["path"] = str(path.resolve())
+    return identity
+
+
+def decode_id(text):
+    """types::id::Id's text form to its integer."""
+    expect(isinstance(text, str) and 0 < len(text) <= 13
+           and all(char in ID_ALPHABET for char in text), "an id is not a base32 numeral")
+    value = 0
+    for char in text:
+        value = value * 32 + ID_ALPHABET.index(char)
+    return value
+
+
+# State roots, seed sealing, lane copies.
+
+def tree_digest(root):
+    """SHA-256 over every entry's relative path, kind and content (modes excluded)."""
+    root = Path(root)
+    digest = hashlib.sha256()
+    for directory, dirs, files in os.walk(root, followlinks=False):
+        dirs.sort()
+        for name in sorted(dirs + files):
+            path = Path(directory) / name
+            relative = path.relative_to(root).as_posix()
+            mode = os.lstat(path).st_mode
+            if stat.S_ISLNK(mode):
+                digest.update(b"L\0" + relative.encode() + b"\0"
+                              + os.readlink(path).encode() + b"\0")
+            elif stat.S_ISDIR(mode):
+                digest.update(b"D\0" + relative.encode() + b"\0")
+            elif stat.S_ISREG(mode):
+                digest.update(b"F\0" + relative.encode() + b"\0"
+                              + sha256_file(path).encode() + b"\0")
+            else:
+                digest.update(b"X\0" + relative.encode() + b"\0")
+    return digest.hexdigest()
+
+
+def walk_entries(root):
+    for directory, dirs, files in os.walk(root, followlinks=False):
+        for name in dirs + files:
+            yield Path(directory) / name
+
+
+def seal(root):
+    """Make the seed read-only: no file or directory of it can be written by a lane."""
+    for path in walk_entries(root):
+        mode = os.lstat(path).st_mode
+        if not stat.S_ISLNK(mode):
+            os.chmod(path, stat.S_IMODE(mode) & ~0o222)
+    os.chmod(root, stat.S_IMODE(os.lstat(root).st_mode) & ~0o222)
+
+
+def unseal(root):
+    """Writable again, only to remove the seed at the end of the run."""
+    os.chmod(root, 0o700)
+    for path in walk_entries(root):
+        mode = os.lstat(path).st_mode
+        if not stat.S_ISLNK(mode):
+            os.chmod(path, stat.S_IMODE(mode) | 0o200)
+
+
+def check_sealed(root):
+    """Every entry of the seed is read-only and no entry is a link."""
+    root = Path(root)
+    for path in [root, *walk_entries(root)]:
+        info = os.lstat(path)
+        expect(not stat.S_ISLNK(info.st_mode), "the seed holds a symbolic link")
+        expect(not info.st_mode & 0o222, "the seed is writable: "
+               + path.relative_to(root).as_posix())
+
+
+def check_independent(seed_root, lane_root):
+    """A lane shares no inode with the seed, holds no hard link and no symbolic link."""
+    check_sealed(seed_root)
+    seed = {(info.st_dev, info.st_ino) for info in
+            (os.lstat(path) for path in walk_entries(seed_root))}
+    lane_root = Path(lane_root)
+    for path in walk_entries(lane_root):
+        info = os.lstat(path)
+        relative = path.relative_to(lane_root).as_posix()
+        expect(not stat.S_ISLNK(info.st_mode), f"a lane holds a symbolic link: {relative}")
+        expect((info.st_dev, info.st_ino) not in seed,
+               f"a lane shares a file with the seed: {relative}")
+        expect(stat.S_ISDIR(info.st_mode) or info.st_nlink == 1,
+               f"a lane file has a hard link: {relative}")
+
+
+def check_distinct_roots(roots):
+    """State roots are distinct and none contains another."""
+    resolved = [Path(os.path.realpath(root)) for root in roots]
+    for index, one in enumerate(resolved):
+        for other in resolved[index + 1:]:
+            expect(one != other and not one.is_relative_to(other)
+                   and not other.is_relative_to(one),
+                   "two state or log roots are the same or nested")
+
+
+def check_source(source_root, seed_root, sealed_digest):
+    """A lane opens only the sealed seed, unchanged since it was sealed."""
+    expect(os.path.realpath(source_root) == os.path.realpath(seed_root),
+           "a lane may be opened only from the sealed seed, never from another copy")
+    check_sealed(seed_root)
+    expect(tree_digest(seed_root) == sealed_digest, "the seed changed since it was sealed")
+
+
+def config_paths(value, key=""):
+    """Every path-like string of a data-store JSON, with the key that holds it."""
+    if isinstance(value, dict):
+        for name, item in value.items():
+            yield from config_paths(item, name)
+    elif isinstance(value, list):
+        for item in value:
+            yield from config_paths(item, key)
+    elif isinstance(value, str) and (value.startswith("/") or key.lower().endswith(
+            ("path", "dir", "directory", "file"))):
+        yield key, value
+
+
+def rewrite_config(config, seed_root, lane_root):
+    """The seed's data-store JSON with every absolute path moved into the lane."""
+    seed_root = os.path.normpath(seed_root)
+
+    def move(value, key=""):
+        if isinstance(value, dict):
+            return {name: move(item, name) for name, item in value.items()}
+        if isinstance(value, list):
+            return [move(item, key) for item in value]
+        if [path for _, path in config_paths(value, key)]:
+            expect(value.startswith("/"), f"the data-store setting {key} is a relative path")
+            path = os.path.normpath(value)
+            expect(path == seed_root or path.startswith(seed_root + os.sep),
+                   f"the data-store setting {key} points outside the seed")
+            return str(Path(lane_root) / os.path.relpath(path, seed_root))
+        return value
+
+    expect(isinstance(config, dict), "the data-store JSON is not an object")
+    return move(config)
+
+
+def check_config_paths(config, lane_root, seed_root):
+    """Every path of a lane's data-store JSON is inside the lane and outside the seed."""
+    lane = os.path.realpath(lane_root)
+    seed = os.path.realpath(seed_root)
+    for key, value in config_paths(config):
+        expect(value.startswith("/"), f"the lane's data-store setting {key} is relative")
+        real = os.path.realpath(value)
+        expect(real == lane or real.startswith(lane + os.sep),
+               f"the lane's data-store setting {key} escapes the lane")
+        expect(not (real == seed or real.startswith(seed + os.sep)),
+               f"the lane's data-store setting {key} names the seed")
+
+
+# Files RocksDB and the server read back as configuration; the info log (LOG*) is written,
+# never read, and the tables hold data.
+CONFIG_FILES = re.compile(r"^(store\.json|OPTIONS-\d+|CURRENT|IDENTITY|.*\.(json|toml|conf))$")
+
+
+def check_copied_paths(lane_root, seed_root):
+    """No configuration file of the copy still names the seed's root."""
+    needles = {os.fsencode(str(seed_root)), os.fsencode(os.path.realpath(seed_root))}
+    lane_root = Path(lane_root)
+    for path in walk_entries(lane_root):
+        if path.is_file() and not path.is_symlink() and CONFIG_FILES.match(path.name):
+            content = path.read_bytes()
+            expect(not any(needle in content for needle in needles),
+                   "a copied configuration file names the seed: "
+                   + path.relative_to(lane_root).as_posix())
+
+
+def copy_lane(source_root, seed_root, lane_root, sealed_digest):
+    """Copy the sealed seed as a unit into a new lane root and point its config there."""
+    check_source(source_root, seed_root, sealed_digest)
+    lane_root = Path(lane_root)
+    expect(not os.path.lexists(lane_root), "a lane root already exists")
+    shutil.copytree(source_root, lane_root, symlinks=True, copy_function=shutil.copy2)
+    for path in [lane_root, *walk_entries(lane_root)]:
+        mode = os.lstat(path).st_mode
+        if not stat.S_ISLNK(mode):
+            os.chmod(path, stat.S_IMODE(mode) | 0o200)
+    expect(tree_digest(lane_root) == sealed_digest, "a lane copy differs from the seed")
+    config_path = lane_root / "store.json"
+    config = json.loads(config_path.read_text())
+    config = rewrite_config(config, Path(seed_root), lane_root)
+    check_config_paths(config, lane_root, Path(seed_root))
+    config_path.write_text(json.dumps(config))
+    os.chmod(config_path, 0o600)
+    check_copied_paths(lane_root, Path(seed_root))
+    check_independent(seed_root, lane_root)
+    return lane_root
+
+
+# Launch environment and process control.
+
+def check_flags(flags):
+    """Only the conversion and default-role flags, with their allowed values."""
+    for name, value in flags.items():
+        expect(name in ALLOWED_FLAGS, f"a launch may not set {name}")
+        expect(value in ALLOWED_FLAGS[name], f"{name} may not be {value!r}")
+
+
+def launch_env(base, admin, public_url, flags):
+    """The caller's environment without any STALWART_*, ZA_* or CONFIG_PATH value, plus the
+    fixed server settings and this start's flags only."""
+    check_flags(flags)
+    env = {key: value for key, value in base.items()
+           if not key.startswith(("STALWART_", "ZA_")) and key != "CONFIG_PATH"}
+    env.update(flags)
+    env.update(STALWART_RECOVERY_ADMIN=":".join(admin), STALWART_HOSTNAME="localhost",
+               STALWART_PUBLIC_URL=public_url)
+    return env
+
+
+def vacation_outcome(text, mode):
+    """The conversion's summary line of one start's output, when `mode` asked for one."""
+    found = list(VACATION_SUMMARY.finditer(text))
+    if mode is None:
+        expect(not found and not re.search(r"^legacy vacation ", text, re.M),
+               "a start without the conversion flag ran the conversion")
+        return None
+    expect(len(found) == 1 and found[0]["mode"] == mode,
+           f"the {mode} start printed no conversion summary (the flag did not reach it)")
+    return {key: int(value) for key, value in found[0].groupdict().items() if key != "mode"}
+
+
+def check_role_update(before, after, updated):
+    """Default roles keep the old permissions; the flagged start adds new ones."""
+    expect(set(before) == set(after), "the set of roles changed")
+    gained = []
+    for role, permissions in before.items():
+        lost = set(permissions) - set(after[role])
+        expect(not lost, f"role {role} lost {len(lost)} permissions")
+        gained.extend(sorted(set(after[role]) - set(permissions)))
+    if updated:
+        expect(gained, "no default role gained a permission (the role flag did not reach it)")
+    else:
+        expect(not gained, "a role gained permissions on a start without the role flag")
+    return gained
+
+
+class LaneServer(fresh_store.FreshServer):
+    """A server on an existing store copy: the seed's ports, administrator and secrets.
+
+    It never provisions; each start has its own log file outside the state root, and only
+    the flags of that start reach the process.
+    """
+
+    def __init__(self, binary, state_root, record, admin, redactor, log_dir, label):
+        self.binary = str(Path(binary).resolve())
+        self.directory = Path(state_root)
+        self.child = None
+        self.redactor = redactor
+        self.admin = admin
+        self.http_port = record["ports"]["http"]
+        self.imap_port = record["ports"]["imap"]
+        self.smtp_port = record["ports"]["smtp"]
+        self.url = f"http://127.0.0.1:{self.http_port}"
+        self.public_origin = self.url
+        self.config = self.directory / "store.json"
+        self.log_dir = Path(log_dir)
+        self.label = label
+        self.starts = []
+        self.log = None
+        self.account_id = None
+
+    def open_log(self):
+        number = len(self.starts) + 1
+        path = self.log_dir / f"{self.label}-start{number:02d}.log"
+        log = open(path, "xb")
+        os.chmod(path, 0o600)
+        return number, path, log
+
+    def launch(self, flags):
+        check_flags(flags)
+        expect(self.child is None, f"{self.label}: a server is already running")
+        number, path, log = self.open_log()
+        env = launch_env(os.environ, self.admin, self.public_origin, flags)
+        self.log = log
+        self.child = subprocess.Popen([self.binary, "--config", str(self.config)], env=env,
+                                      cwd=self.directory, stdout=log,
+                                      stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        start = {"number": number, "log": path, "flags": dict(flags), "pid": self.child.pid}
+        self.starts.append(start)
+        return start
+
+    def start(self, recovery=False, flags=None, ready_timeout=120):
+        expect(not recovery, f"{self.label}: a lane never starts in recovery mode")
+        start = self.launch(dict(flags or {}))
+        deadline = time.monotonic() + ready_timeout
+        while time.monotonic() < deadline:
+            status = self.child.poll()
+            if status is not None:
+                self.child = None
+                self.close_log()
+                raise GateError(f"{self.label}: the server exited before readiness "
+                                f"(status {status})")
+            try:
+                session = self.request("/jmap/session")
+                self.account_id = runner.response_string(
+                    session.get("primaryAccounts"), "urn:stalwart:jmap", "JMAP session")
+                return start
+            except (RuntimeError, OSError):
+                time.sleep(0.2)
+        raise GateError(f"{self.label}: the server did not become ready within "
+                        f"{ready_timeout} seconds")
+
+    def preflight(self, flags, timeout=300):
+        """A start that must exit by itself (vacation `check`): its status and output.
+
+        Never a readiness probe; a preflight that is still running at the bound fails.
+        """
+        start = self.launch(dict(flags))
+        try:
+            status = self.child.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            runner.stop_child(self.child)
+            self.child = None
+            self.close_log()
+            raise GateError(f"{self.label}: the preflight did not exit within {timeout} "
+                            "seconds") from None
+        self.child = None
+        self.close_log()
+        return status, Path(start["log"]).read_text(errors="replace")
+
+    def stop_clean(self, timeout=STOP_TIMEOUT):
+        child, self.child = self.child, None
+        if child is None or child.poll() is not None:
+            self.close_log()
+            raise GateError(f"{self.label}: the server was not running when it was to be "
+                            "stopped")
+        child.send_signal(signal.SIGTERM)
+        try:
+            status = child.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait(timeout=30)
+            self.close_log()
+            raise GateError(f"{self.label}: the server did not stop within {timeout} seconds "
+                            f"and was killed (pid {child.pid})") from None
+        self.close_log()
+        if status != 0:
+            raise GateError(f"{self.label}: the server exited with status {status} when "
+                            "stopped")
+
+    def close_log(self):
+        if self.log is not None:
+            self.log.close()
+            self.log = None
+
+    def close(self):
+        try:
+            runner.stop_child(self.child)
+        finally:
+            self.child = None
+            self.close_log()
+
+    def start_output(self, start):
+        return Path(start["log"]).read_text(errors="replace")
+
+
+# Registry checkers: reindex tasks, the index queue and its final total.
+
+class Registry:
+    """Admin calls to the registry, each recorded; method errors are returned, not raised."""
+
+    def __init__(self, server, evidence, step):
+        self.server = server
+        self.evidence = evidence
+        self.step = step
+
+    def __call__(self, method, arguments):
+        body = {"using": list(JMAP_REGISTRY),
+                "methodCalls": [[method, {"accountId": self.server.account_id, **arguments},
+                                 "0"]]}
+        status, raw = http(self.server.url + "/jmap/", "POST", json.dumps(body),
+                           {"Content-Type": "application/json"}, self.server.admin, timeout=60)
+        expect(status == 200, f"{method} answered HTTP {status}")
+        reply = parse_reply(raw, method)
+        self.evidence.record(self.step, "registry", method, arguments, reply)
+        return reply
+
+
+def parse_reply(raw, method):
+    try:
+        response = json.loads(raw)
+    except ValueError:
+        raise GateError(f"{method} returned invalid JSON") from None
+    replies = response.get("methodResponses") if isinstance(response, dict) else None
+    expect(isinstance(replies, list) and len(replies) == 1 and isinstance(replies[0], list)
+           and len(replies[0]) == 3 and isinstance(replies[0][1], dict),
+           f"{method} returned an invalid response")
+    return replies[0][0], replies[0][1]
+
+
+def rfc3339(moment):
+    return moment.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_time(value):
+    expect(isinstance(value, str), "a task's due time is not a string")
+    try:
+        moment = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise GateError("a task's due time is not RFC 3339") from None
+    expect(moment.tzinfo is not None, "a task's due time has no zone")
+    return moment
+
+
+def utcnow():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def answered(name, result, method):
+    """A method's reply, or a gate failure naming its error type."""
+    expect(name != "error", f"{method} answered error {result.get('type')}")
+    expect(name == method, f"{method} answered {name}")
+    return result
+
+
+def dump(value):
+    return json.dumps(value, sort_keys=True)
+
+
+def create_reindex_tasks(call, targets, hold, clock=utcnow):
+    """One reindex task per target account, due `hold` seconds from now: {target: task id}."""
+    due = rfc3339(clock() + datetime.timedelta(seconds=hold))
+    create = {target: {"@type": "AccountMaintenance", "accountId": account,
+                       "maintenanceType": "reindex",
+                       "status": {"@type": "Pending", "due": due}}
+              for target, account in targets.items()}
+    result = answered(*call("x:Task/set", {"create": create}), "x:Task/set")
+    refused = result.get("notCreated") or {}
+    expect(not refused, "x:Task/set did not create the reindex task of "
+           + ", ".join(f"{target} ({(error or {}).get('type')})"
+                       for target, error in sorted(refused.items())))
+    created = result.get("created")
+    expect(isinstance(created, dict), "x:Task/set returned no created map")
+    tasks = {}
+    for target in targets:
+        task_id = (created.get(target) or {}).get("id")
+        expect(isinstance(task_id, str) and task_id, f"x:Task/set returned no id for {target}")
+        tasks[target] = task_id
+    return tasks, due
+
+
+def check_seen(call, tasks, accounts, clock=utcnow, due=None):
+    """Every recorded task is returned, pending, of its type and account, due later.
+
+    A due time the clock passed before the read is the harness's own error: the window was
+    too short to observe the tasks before they ran.
+    """
+    before = clock()
+    if due is not None and parse_time(due) <= before:
+        raise HarnessError("hold window too short: the tasks fell due before they were read")
+    result = answered(*call("x:Task/get", {"ids": sorted(tasks.values())}), "x:Task/get")
+    listed = {task.get("id"): task for task in result.get("list") or []
+              if isinstance(task, dict)}
+    for target, task_id in sorted(tasks.items()):
+        task = listed.get(task_id)
+        expect(task is not None, f"reindex task {task_id} of {target} not seen")
+        status = task.get("status") if isinstance(task.get("status"), dict) else {}
+        expect(task.get("@type") == "AccountMaintenance"
+               and task.get("accountId") == accounts[target]
+               and task.get("maintenanceType") == "reindex"
+               and status.get("@type") == "Pending",
+               f"reindex task {task_id} of {target} is not the pending reindex of its "
+               f"account: {dump(task)}")
+        if parse_time(status.get("due")) <= before:
+            raise HarnessError(f"hold window too short: task {task_id} fell due before it "
+                               "was read")
+
+
+def wait_retired(call, tasks, bound, sleep=time.sleep, clock=time.monotonic):
+    """Until every recorded task answers notFound; a terminal or late task fails."""
+    started = clock()
+    pending = set(tasks.values())
+    polls = 0
+    while True:
+        polls += 1
+        result = answered(*call("x:Task/get", {"ids": sorted(pending)}), "x:Task/get")
+        listed = {task.get("id"): task for task in result.get("list") or []
+                  if isinstance(task, dict)}
+        gone = set(result.get("notFound") or [])
+        expect(pending <= set(listed) | gone, "x:Task/get omitted a requested task")
+        for task_id, task in sorted(listed.items()):
+            kind = (task.get("status") or {}).get("@type")
+            expect(kind not in TERMINAL_TASK,
+                   f"reindex task {task_id} entered {kind}: {dump(task)}")
+        pending -= gone
+        if not pending:
+            return polls
+        expect(clock() - started < bound, f"reindex tasks still present after {bound} "
+               "seconds: " + ", ".join(f"{task_id} {dump(listed[task_id].get('status'))}"
+                                       for task_id in sorted(pending)))
+        sleep(1)
+
+
+def queue_entry(entry, ids):
+    expect(isinstance(entry, dict) and entry.get("id") in ids
+           and entry.get("index") in (None, "email")
+           and isinstance(entry.get("status"), dict),
+           "x:IndexQueueStatus/get returned a malformed entry")
+    for key in ("queuedUpdates", "queuedDeletions"):
+        value = entry.get(key)
+        expect(type(value) is int and value >= 0,
+               f"x:IndexQueueStatus/get returned a malformed {key}")
+    return entry
+
+
+def queue_counts(call, ids, page_size):
+    """x:IndexQueueStatus/get in batches of at most P ids, split until counts are exact.
+
+    The server stops counting at one budget per request, so a batch whose counts reach it is
+    split, and a single partition that reaches it alone cannot be counted exactly.
+    """
+    found, missing = [], []
+    batches = [list(ids[start:start + page_size]) for start in range(0, len(ids), page_size)]
+    while batches:
+        batch = batches.pop(0)
+        result = answered(*call("x:IndexQueueStatus/get", {"ids": batch}),
+                          "x:IndexQueueStatus/get")
+        entries = [queue_entry(entry, batch) for entry in result.get("list") or []]
+        absent = result.get("notFound") or []
+        expect(isinstance(absent, list) and set(batch) == {e["id"] for e in entries} | set(absent),
+               "x:IndexQueueStatus/get did not answer every requested id")
+        total = sum(e["queuedUpdates"] + e["queuedDeletions"] for e in entries)
+        if total >= QUEUE_BUDGET:
+            expect(len(batch) > 1, f"partition {batch[0]}'s queued count reaches the "
+                   f"{QUEUE_BUDGET} budget and cannot be made exact")
+            half = len(batch) // 2
+            batches[:0] = [batch[:half], batch[half:]]
+            continue
+        found.extend(entries)
+        missing.extend(absent)
+    return {"list": found, "notFound": missing}
+
+
+def queue_ids(call, page_size, limit=100000):
+    """Every id of the Email index queue, paged by position until a short page."""
+    ids, position = [], 0
+    while True:
+        result = answered(*call("x:IndexQueueStatus/query", {
+            "filter": {"index": "email"}, "sort": [{"property": "id"}],
+            "position": position, "limit": page_size}), "x:IndexQueueStatus/query")
+        page = result.get("ids")
+        expect(isinstance(page, list) and all(isinstance(i, str) for i in page)
+               and len(page) <= page_size, "x:IndexQueueStatus/query returned a malformed page")
+        ids.extend(page)
+        expect(len(ids) <= limit, "the index queue listing did not end")
+        if len(page) < page_size:
+            return ids
+        position += len(page)
+
+
+def drain_index_queue(call, page_size, bound_rounds, bound_seconds, sleep=time.sleep,
+                      clock=time.monotonic):
+    """Page the Email index queue until a round collects no ids; a failed partition fails.
+
+    Every round reads every page and every listed status; any id left (running, queued,
+    changed or gone between query and get) is another round, up to the bounds.
+    """
+    started = clock()
+    transcript = []
+    rounds = 0
+    while True:
+        rounds += 1
+        ids = queue_ids(call, page_size)
+        if not ids:
+            transcript.append({"round": rounds, "ids": []})
+            return {"rounds": rounds, "transcript": transcript}
+        counts = queue_counts(call, ids, page_size)
+        for entry in counts["list"]:
+            if entry["status"].get("@type") == "Failed":
+                raise GateError(f"index partition {entry['id']} of account "
+                                f"{entry.get('partition')} failed: {dump(entry)}")
+        left = [{"id": e["id"], "partition": e.get("partition"),
+                 "queuedUpdates": e["queuedUpdates"], "queuedDeletions": e["queuedDeletions"],
+                 "status": e["status"].get("@type")} for e in counts["list"]]
+        transcript.append({"round": rounds, "ids": ids, "left": left,
+                           "notFound": counts["notFound"]})
+        expect(rounds < bound_rounds and clock() - started < bound_seconds,
+               f"the Email index queue did not drain in {rounds} rounds; the last round "
+               f"listed {dump(left)} and {len(counts['notFound'])} vanished ids")
+        sleep(1)
+
+
+def final_total_check(call):
+    """A fresh calculateTotal query must answer an integer total 0 and no ids."""
+    result = answered(*call("x:IndexQueueStatus/query", {
+        "filter": {"index": "email"}, "sort": [{"property": "id"}], "calculateTotal": True}),
+        "x:IndexQueueStatus/query")
+    total = result.get("total")
+    ids = result.get("ids")
+    expect(type(total) is int, "the final index queue query returned no integer total")
+    expect(isinstance(ids, list), "the final index queue query returned no ids")
+    expect(total == 0 and not ids,
+           f"the final index queue query answered total {total} with {len(ids)} ids")
+
+
+FIXTURE = {
+    "ports": ("http", "imap", "smtp"),
+    "o1": ("needle", "decoy", "needle_uid", "decoy_uid", "probe_old"),
+}
+
+
+def validate_fixture(record):
+    """The recorded fixture holds every id, state and link set the lanes compare with."""
+    def need(container, key, where):
+        expect(isinstance(container, dict) and key in container and container[key] is not None,
+               f"the seed's record lacks {where}{key}")
+        return container[key]
+
+    accounts = need(record, "accounts", "")
+    for target in (O1, *KEY_ACCOUNTS):
+        account = need(accounts, target, "accounts.")
+        for key in ("address", "registry", "mail", "number", "key"):
+            need(account, key, f"accounts.{target}.")
+        expect(type(account["number"]) is int, f"accounts.{target}.number is not an integer")
+    for section, keys in FIXTURE.items():
+        values = need(record, section, "")
+        for key in keys:
+            need(values, key, f"{section}.")
+    expect(record["o1"]["probe_old"] == [], "the writer's probe matched; it does not "
+           "discriminate old terms from new ones")
+    keys = need(record, "keys", "")
+    for target in KEY_ACCOUNTS:
+        entry = need(keys, target, "keys.")
+        for key in ("needle", "decoy", "email_state", "query_state"):
+            need(entry, key, f"keys.{target}.")
+    expect(need(record, "roles", ""), "the seed's record holds no default role")
+    need(record, "base", "")
+
+
+def quiesced(queued, indexes, tasks, now):
+    """No queued message, no index work, no task due now; a failed task fails."""
+    expect(isinstance(queued, list) and isinstance(indexes, list) and isinstance(tasks, list),
+           "a quiescence listing is malformed")
+    quiet = not queued
+    for entry in indexes:
+        expect(entry.get("status", {}).get("@type") != "Failed",
+               f"index partition {entry.get('id')} failed: {dump(entry)}")
+        if entry.get("queuedUpdates") or entry.get("queuedDeletions"):
+            quiet = False
+    moment = parse_time(now)
+    for task in tasks:
+        status = task.get("status") if isinstance(task.get("status"), dict) else {}
+        kind = status.get("@type")
+        expect(kind not in ("Failed", "Stalled"),
+               f"task {task.get('id')} ({task.get('@type')}) is {kind}")
+        due = status.get("due", task.get("due"))
+        if kind != "Pending" or due is None or parse_time(due) <= moment:
+            quiet = False
+    return quiet
+
+
+# Offline inspection.
+
+INSPECT_FIELD = re.compile(r"^field152 account=(\d+) len=(\d+) first=([0-9a-f]{2}|none)$")
+INSPECT_LINK = re.compile(r"^link account=(\d+) hash=([0-9a-f]{64})$")
+INSPECT_END = re.compile(r"^end field152=(\d+) links=(\d+)$")
+
+
+def parse_inspection(text):
+    """The inspector's report: {account: first byte or None} and {account: set of hashes}."""
+    lines = text.split("\n")
+    expect(len(lines) >= 3 and lines[-1] == "" and lines[0] == INSPECTOR_FORMAT,
+           "the inspector's report is not in its format")
+    end = INSPECT_END.match(lines[-2])
+    expect(end is not None, "the inspector's report has no trailer")
+    field152, links, link_count = {}, {}, 0
+    for line in lines[1:-2]:
+        if match := INSPECT_FIELD.match(line):
+            account, length, first = int(match[1]), int(match[2]), match[3]
+            expect(account not in field152, f"the inspector reported account {account} twice")
+            expect((first == "none") == (length == 0), "the inspector's length and byte differ")
+            field152[account] = None if first == "none" else int(first, 16)
+        elif match := INSPECT_LINK.match(line):
+            hashes = links.setdefault(int(match[1]), set())
+            expect(match[2] not in hashes, "the inspector reported a link twice")
+            hashes.add(match[2])
+            link_count += 1
+        else:
+            raise GateError("the inspector's report holds an unknown line")
+    expect((len(field152), link_count) == (int(end[1]), int(end[2])),
+           "the inspector's trailer does not match its lines")
+    return {"field152": field152, "links": links}
+
+
+class Inspector:
+    def __init__(self, path, scratch_root):
+        self.path = Path(path).resolve()
+        self.scratch_root = Path(scratch_root)
+        expect(self.path.is_file() and os.access(self.path, os.X_OK),
+               "the inspector does not exist or is not executable")
+        self.runs = 0
+
+    def inspect(self, state_root, running):
+        expect(not running, "an inspection was requested while a server runs on the copy")
+        self.runs += 1
+        scratch = self.scratch_root / f"inspect-{self.runs:02d}"
+        scratch.mkdir(mode=0o700)
+        try:
+            result = subprocess.run([str(self.path), "--db", str(Path(state_root) / "data"),
+                                     "--scratch", str(scratch)], capture_output=True,
+                                    text=True, timeout=300, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise GateError(f"the inspector failed: {type(error).__name__}") from None
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+        expect(result.returncode == 0,
+               f"the inspector exited {result.returncode}: {result.stderr.strip()[:200]}")
+        return parse_inspection(result.stdout), result.stdout
+
+
+# Evidence.
+
+class Evidence:
+    """Sanitized records of every registry and mail call, kept as JSON lines."""
+
+    def __init__(self, redactor):
+        self.redactor = redactor
+        self.lines = []
+
+    def record(self, step, kind, method, arguments, reply):
+        self.lines.append(json.dumps({"step": step, "kind": kind, "method": method,
+                                      "arguments": arguments, "reply": list(reply),
+                                      "load": list(os.getloadavg()),
+                                      "at": rfc3339(utcnow())}, sort_keys=True))
+
+    def note(self, step, **fields):
+        self.lines.append(json.dumps({"step": step, "kind": "note", **fields,
+                                      "load": list(os.getloadavg()),
+                                      "at": rfc3339(utcnow())}, sort_keys=True))
+
+    def text(self):
+        return self.redactor.sanitize("\n".join(self.lines) + "\n")
+
+
+# Mail calls as an account or the administrator.
+
+class Mail:
+    def __init__(self, server, users, record, evidence):
+        self.server = server
+        self.users = users
+        self.record = record
+        self.evidence = evidence
+        self.step = "seed"
+
+    def auth(self, who):
+        return self.server.admin if who == "admin" else self.users[who]
+
+    def calls(self, who, calls, using=JMAP_MAIL):
+        body = {"using": list(using),
+                "methodCalls": [[method, arguments, str(index)]
+                                for index, (method, arguments) in enumerate(calls)]}
+        status, raw = http(self.server.url + "/jmap/", "POST", json.dumps(body),
+                           {"Content-Type": "application/json"}, self.auth(who), timeout=120)
+        expect(status == 200, f"JMAP {calls[0][0]} for {who} answered HTTP {status}")
+        try:
+            replies = json.loads(raw).get("methodResponses")
+        except (ValueError, AttributeError):
+            raise GateError(f"JMAP {calls[0][0]} for {who} returned invalid JSON") from None
+        expect(isinstance(replies, list) and len(replies) == len(calls)
+               and all(isinstance(reply, list) and len(reply) == 3
+                       and isinstance(reply[1], dict) for reply in replies),
+               f"JMAP {calls[0][0]} for {who} returned an invalid response")
+        for (method, arguments), reply in zip(calls, replies):
+            self.evidence.record(self.step, f"mail as {who}", method, arguments,
+                                 (reply[0], reply[1]))
+        return [(reply[0], reply[1]) for reply in replies]
+
+    def account_of(self, target):
+        return self.record["accounts"][target]["mail"]
+
+    def query(self, who, target, condition):
+        """Email/query's ids and queryState, or None while keyed search is unavailable."""
+        ((name, result),) = self.calls(who, [("Email/query", {
+            "accountId": self.account_of(target), "filter": condition})])
+        if name == "error" and is_unavailable(result):
+            return None
+        expect(name == "Email/query", f"Email/query of {target} answered {name} "
+               f"{result.get('type')}")
+        ids = result.get("ids")
+        expect(isinstance(ids, list) and all(isinstance(i, str) for i in ids),
+               f"Email/query of {target} returned no ids")
+        return ids, result.get("queryState")
+
+    def served(self, who, target, condition, bound, label):
+        """Repeat a keyed content query until served; never a wrong result on the way."""
+        deadline = time.monotonic() + bound
+        unavailable = 0
+        while True:
+            answer = self.query(who, target, condition)
+            if answer is not None:
+                return answer, unavailable
+            unavailable += 1
+            expect(time.monotonic() < deadline,
+                   f"{label}: keyed search stayed unavailable for {bound} seconds")
+            time.sleep(1)
+
+    def email_state(self, who, target):
+        ((name, result),) = self.calls(who, [("Email/get", {
+            "accountId": self.account_of(target), "ids": [], "properties": ["id"]})])
+        expect(name == "Email/get", f"Email/get of {target} answered {name} "
+               f"{result.get('type')}")
+        return runner.response_string(result, "state", "Email/get")
+
+    def changes(self, who, target, since):
+        ((name, result),) = self.calls(who, [("Email/changes", {
+            "accountId": self.account_of(target), "sinceState": since})])
+        return name, result
+
+
+def is_unavailable(result):
+    return (result.get("type") == "unsupportedFilter"
+            and str(result.get("description", "")).endswith(UNAVAILABLE))
+
+
+# The run.
+
+def message(sender_header, recipients, subject, message_id, body):
+    lines = [f"From: {sender_header}", f"To: {', '.join(recipients)}", f"Subject: {subject}",
+             f"Message-ID: {message_id}", "Date: Tue, 10 Nov 2026 09:00:00 +0000",
+             "MIME-Version: 1.0", "Content-Type: text/plain; charset=utf-8", "", body, ""]
+    return "\r\n".join(lines).encode()
+
+
+class Run:
+    """One harness run: binaries, seed, lanes, inspection and the sanitized evidence."""
+
+    def __init__(self, args):
+        self.args = args
+        self.lines = []
+        self.redactor = runner.Redactor()
+        self.evidence = Evidence(self.redactor)
+        self.record = {}
+        self.users = {}
+        self.server = None
+        self.servers = []
+        self.work = None
+        self.owned_work = False
+        self.seed_root = None
+        self.sealed = None
+        self.passed = []
+        self.lane_roles = None
+
+    def log(self, line):
+        line = self.redactor.sanitize(line)
+        self.lines.append(f"{rfc3339(utcnow())} {line}")
+        print(PREFIX + line, flush=True)
+
+    def step(self, name, function, *args):
+        self.log("step: " + name)
+        started = time.monotonic()
+        try:
+            result = function(*args)
+        except GateError:
+            raise
+        except RuntimeError as error:
+            raise GateError(f"{name}: {error}") from None
+        self.evidence.note(name, seconds=round(time.monotonic() - started, 1))
+        return result
+
+    def expired(self, signum, frame):
+        raise fresh_store.GateTimeout(f"timed out after {self.args.timeout} seconds")
+
+    def run(self):
+        logs = runner.log_directory(self.args.log_dir)
+        failed = True
+        previous = signal.signal(signal.SIGALRM, self.expired)
+        signal.setitimer(signal.ITIMER_REAL, self.args.timeout)
+        try:
+            self.prepare()
+            self.step("seed the store with the writer", self.seed)
+            self.step("seal and inspect the seed", self.seal_seed)
+            for lane in self.args.lanes:
+                self.step(f"lane {lane}", self.lane, lane)
+                self.check_seed(f"after lane {lane}")
+            failed = False
+            self.log(f"PASSED: seed and lanes {', '.join(self.args.lanes)} "
+                     f"({self.record.get('evidence')} evidence)")
+        except HarnessError as error:
+            self.log("HARNESS ERROR: " + str(error))
+        except (GateError, fresh_store.GateTimeout) as error:
+            self.log("FAILED: " + str(error))
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
+            self.log(f"FAILED: {type(error).__name__} in the harness")
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+            for server in self.servers:
+                try:
+                    server.close()
+                except (RuntimeError, OSError, subprocess.SubprocessError):
+                    failed = True
+                    self.log("FAILED: a server could not be stopped")
+            self.retain(logs)
+            os.close(logs)
+            self.cleanup()
+        return 1 if failed else 0
+
+    # Preparation.
+    def prepare(self):
+        args = self.args
+        writer = binary_identity(args.old_binary, WRITER, "writer", args.old_sha256)
+        candidate = binary_identity(args.candidate_binary, CANDIDATE, "candidate",
+                                    args.candidate_sha256, args.candidate_source)
+        expect(writer["sha256"] != candidate["sha256"], "the writer and the candidate are the "
+               "same executable")
+        passkey = Path(args.passkey_client)
+        expect(passkey.is_file() and os.access(passkey, os.X_OK),
+               "the passkey client does not exist or is not executable")
+        pinned = bool(args.old_sha256 and args.candidate_sha256 and args.candidate_source)
+        self.record.update(writer=writer, candidate=candidate,
+                           evidence="pinned-digest" if pinned else "development",
+                           lanes=list(args.lanes), hold=args.hold, page_size=args.page_size)
+        self.log(f"writer: fork {writer['fork']} on upstream {writer['upstream']}, source "
+                 f"{writer['source']}, sha256 {writer['sha256']}")
+        self.log(f"candidate: fork {candidate['fork']} on upstream {candidate['upstream']}, "
+                 f"source {candidate['source']}, sha256 {candidate['sha256']}")
+        self.log("evidence class: " + self.record["evidence"]
+                 + ("" if pinned else " (no expected digests or source were given)"))
+        if args.work_dir is None:
+            self.work = Path(tempfile.mkdtemp(prefix="stalwart-upgrade-store-")).resolve()
+            self.owned_work = True
+        else:
+            self.work = Path(args.work_dir).absolute()
+            expect(not os.path.lexists(self.work), "the work directory already exists")
+            self.work.mkdir(mode=0o700)
+            self.work = self.work.resolve()
+        os.chmod(self.work, 0o700)
+        for name in ("seed", "lanes", "server-logs", "scratch"):
+            (self.work / name).mkdir(mode=0o700)
+        self.seed_root = self.work / "seed" / "state"
+        self.seed_root.mkdir(mode=0o700)
+        log_dir = Path(args.log_dir).absolute()
+        roots = [self.seed_root] + [self.work / "lanes" / lane for lane in args.lanes]
+        check_distinct_roots(roots + [log_dir])
+        self.inspector = Inspector(args.inspector, self.work / "scratch")
+
+    # The seed.
+    def seed(self):
+        server = fresh_store.FreshServer(self.args.old_binary, self.seed_root)
+        self.redactor = server.redactor
+        self.evidence.redactor = server.redactor
+        self.server = server
+        self.servers.append(server)
+        self.seed_admin = server.admin
+        server.bootstrap()
+        self.record["ports"] = {"http": server.http_port, "imap": server.imap_port,
+                                "smtp": server.smtp_port}
+        self.mail = Mail(server, self.users, self.record, self.evidence)
+        for name, function in SEED_STEPS:
+            self.step("seed: " + name, function, self)
+        self.step("seed: quiesce the writer", self.quiesce, server)
+        server.stop_clean()
+        server.close()
+        self.servers.remove(server)
+        validate_fixture(self.record)
+        # The record of expected ids and per-copy inputs lives beside the seed, never in it.
+        record = self.work / "seed" / "record.json"
+        record.write_text(json.dumps(public_record(self.record), indent=1, sort_keys=True))
+        os.chmod(record, 0o400)
+        # The writer's output is a log, not state: it leaves the seed before sealing.
+        shutil.move(str(self.seed_root / "server.log"),
+                    str(self.work / "server-logs" / "writer-seed.log"))
+
+    def quiesce(self, server, bound=300):
+        deadline = time.monotonic() + bound
+        while True:
+            queued = server.jmap("x:QueuedMessage/query", {}).get("ids")
+            indexes = server.objects("IndexQueueStatus")
+            tasks = server.objects("Task")
+            if quiesced(queued, indexes, tasks, rfc3339(utcnow())):
+                later = sorted(task.get("@type", "?") for task in tasks)
+                self.log("writer quiesced: no queued message, no index work, no task due"
+                         + (f"; scheduled later: {', '.join(later)}" if later else ""))
+                return
+            expect(time.monotonic() < deadline, f"work did not drain within {bound} seconds")
+            time.sleep(0.5)
+
+    def seal_seed(self):
+        before = tree_digest(self.seed_root)
+        seal(self.seed_root)
+        check_sealed(self.seed_root)
+        self.sealed = before
+        self.record["seed_digest"] = before
+        self.log(f"seed sealed: tree sha256 {before}")
+        inspection, raw = self.inspector.inspect(self.seed_root, running=False)
+        self.evidence.note("seed inspection", report=raw)
+        offline = {}
+        for target in KEY_ACCOUNTS:
+            account = self.record["accounts"][target]["number"]
+            first = inspection["field152"].get(account)
+            links = sorted(inspection["links"].get(account, set()))
+            expect(first == 1, f"{target}: the seed's field 152 is not a version 1 manifest")
+            expect(links, f"{target}: the seed holds no Principal/document-0 blob link")
+            offline[target] = {"first": first, "links": links}
+        self.record["offline"] = offline
+        self.log("seed inspection: K1-K3 hold version 1 manifests with "
+                 + ", ".join(str(len(offline[t]["links"])) for t in KEY_ACCOUNTS)
+                 + " linked blobs")
+        self.check_seed("after the seed inspection")
+
+    def check_seed(self, when):
+        expect(tree_digest(self.seed_root) == self.sealed, f"the seed changed ({when})")
+        check_sealed(self.seed_root)
+        self.log(f"seed unchanged {when}")
+
+    # Lanes.
+    def lane(self, name):
+        lane_root = self.work / "lanes" / name
+        copy_lane(self.seed_root, self.seed_root, lane_root, self.sealed)
+        log_dir = self.work / "server-logs"
+        server = LaneServer(self.args.candidate_binary, lane_root, self.record,
+                            self.admin, self.redactor, log_dir, name)
+        self.servers.append(server)
+        self.mail = Mail(server, self.users, self.record, self.evidence)
+        self.mail.step = name
+        self.lane_roles = None
+        context = LaneContext(self, server, name)
+        try:
+            LANES[name](context)
+            if server.child is not None:
+                server.stop_clean()
+        finally:
+            server.close()
+            self.servers.remove(server)
+            shutil.rmtree(lane_root, ignore_errors=True)
+
+    @property
+    def admin(self):
+        return self.seed_admin
+
+    def cleanup(self):
+        if self.work is None:
+            return
+        if self.seed_root is not None and self.seed_root.exists():
+            unseal(self.seed_root)
+        if self.owned_work:
+            shutil.rmtree(self.work, ignore_errors=True)
+        else:
+            # Keep only nothing that is a store: remove seed and lanes, keep nothing else.
+            for name in ("seed", "lanes", "scratch"):
+                shutil.rmtree(self.work / name, ignore_errors=True)
+
+    def retain(self, logs):
+        server_logs = self.work / "server-logs" if self.work else None
+        texts = {}
+        if server_logs is not None and server_logs.is_dir():
+            for path in sorted(server_logs.iterdir()):
+                texts["server-" + path.name] = path.read_text(errors="replace")
+        texts["upgrade-store.log"] = "\n".join(self.lines) + "\n"
+        texts["evidence.jsonl"] = self.evidence.text()
+        texts["record.json"] = json.dumps(public_record(self.record), indent=1,
+                                          sort_keys=True) + "\n"
+        for name, content in texts.items():
+            try:
+                runner.retain_log(logs, name, self.redactor.sanitize(content))
+            except OSError:
+                print(PREFIX + "could not retain " + name, file=sys.stderr)
+
+
+def public_record(record):
+    """The run's record without anything but ids, states, digests and counts."""
+    return {key: value for key, value in record.items() if key != "secrets"}
+
+
+class LaneContext:
+    """What a lane function uses: its server, the mail and registry calls, the checks."""
+
+    def __init__(self, run, server, name):
+        self.run = run
+        self.server = server
+        self.name = name
+        self.mail = run.mail
+        self.record = run.record
+        self.args = run.args
+        self.log = run.log
+
+    def registry(self, step):
+        return Registry(self.server, self.run.evidence, f"{self.name}: {step}")
+
+    def start(self, **flags):
+        """Start the candidate with this start's flags only; check that each flag acted and
+        that an absent flag did not."""
+        start = self.run.step(f"{self.name}: start the candidate", self.server.start, False,
+                              flags)
+        self.log(f"{self.name}: start {start['number']} (pid {start['pid']}), flags "
+                 f"{sorted(start['flags']) or 'none'}")
+        output = self.server.start_output(start)
+        mode = flags.get("STALWART_CONVERT_LEGACY_VACATION")
+        start["vacation"] = vacation_outcome(output, mode)
+        if mode is not None:
+            summary = start["vacation"]
+            self.log(f"{self.name}: vacation {mode}: {summary}")
+            expect(summary["conflicts"] == 0 and summary["converted"] == summary["candidates"],
+                   f"{self.name}: the vacation {mode} start reported {summary}")
+        roles = default_roles(self.server)
+        if "STALWART_UPDATE_ROLE_PERMISSIONS" in flags:
+            gained = check_role_update(self.record["roles"], roles, updated=True)
+            self.run.lane_roles = roles
+            self.log(f"{self.name}: default roles kept every old permission and gained "
+                     f"{len(gained)}")
+        else:
+            expect(roles == (self.run.lane_roles or self.record["roles"]),
+                   f"{self.name}: the roles changed on a start without the role flag")
+        return start
+
+    def stop(self):
+        self.run.step(f"{self.name}: stop the candidate", self.server.stop_clean)
+
+    def restart(self):
+        self.stop()
+        return self.start()
+
+    def inspect(self):
+        inspection, raw = self.run.inspector.inspect(self.server.directory,
+                                                     running=self.server.child is not None)
+        self.run.evidence.note(f"{self.name}: inspection", report=raw)
+        return inspection
+
+    def number(self, target):
+        return self.record["accounts"][target]["number"]
+
+
+# Seed steps (part A). Later parts append their own to SEED_STEPS.
+
+def seed_shared_base(run):
+    """fresh_store's ordinary account, key owner and key grantee, with pins, mail, calendars
+    and a view share; B and C extend this base."""
+    base = fresh_store.Gate(run.server, run.log)
+    base.create()
+    run.base = base
+    run.users.update({f"base-{name}": auth for name, auth in base.users.items()})
+    run.record["base"] = {"domain": fresh_store.DOMAIN,
+                          "accounts": sorted(base.users),
+                          "mail_accounts": dict(base.mail_ids)}
+
+
+def seed_search_fixture(run):
+    """Task 6's O1, K1, K2 and K3, the needle and the decoy, keyed queries until served."""
+    server = run.server
+    domain = server.domain(DOMAIN)
+    accounts = {}
+    for name in (O1, *KEY_ACCOUNTS):
+        username, password = server.account(domain, DOMAIN, name, key=name != O1)
+        run.users[name] = (username, password)
+        accounts[name] = {"address": username, "key": name != O1}
+    registry = {obj.get("name"): obj for obj in server.objects("Account")
+                if obj.get("domainId") == domain}
+    for name, account in accounts.items():
+        expect(name in registry, f"{name}: the registry does not list the account")
+        account["registry"] = registry[name]["id"]
+        status, body = http(server.url + "/jmap/session", auth=run.users[name])
+        expect(status == 200, f"JMAP session for {name} answered HTTP {status}")
+        primary = json.loads(body).get("primaryAccounts", {})
+        account["mail"] = runner.response_string(primary, "urn:ietf:params:jmap:mail",
+                                                 "JMAP session")
+        account["number"] = decode_id(account["registry"])
+        expect(decode_id(account["mail"]) == account["number"],
+               f"{name}: the mail account id and the registry id differ")
+    run.record["accounts"] = accounts
+    run.record["domain"] = DOMAIN
+    marker = uuid.uuid4().hex
+    recipients = [accounts[name]["address"] for name in accounts]
+    sender = run.base.user(fresh_store.ORDINARY)
+    needle = message(NEEDLE_FROM, recipients, f"Upgrade store needle {marker}",
+                     NEEDLE_MESSAGE_ID,
+                     f"Synthetic upgrade fixture; private marker za-upgrade-private-{marker}.")
+    decoy = message(DECOY_FROM, recipients, f"Upgrade store decoy {marker}",
+                    f"<decoy-{marker}@decoy-relay.example>",
+                    f"Synthetic upgrade decoy; private marker za-upgrade-decoy-{marker}.")
+    for raw in (needle, decoy):
+        try:
+            with smtplib.SMTP_SSL("127.0.0.1", server.smtp_port, context=tls_context(),
+                                  timeout=30) as smtp:
+                smtp.login(*sender)
+                refused = smtp.sendmail(sender[0], recipients, raw)
+        except (smtplib.SMTPException, OSError) as error:
+            raise GateError(f"SMTP submission failed: {type(error).__name__}") from None
+        expect(not refused, "SMTP submission refused a fixture recipient")
+    run.log("submitted the needle and the decoy to O1, K1, K2 and K3")
+    run.quiesce(server)
+    mail = run.mail
+    o1 = {}
+    probe = mail.query("admin", O1, PROBE)
+    full = mail.query("admin", O1, FULL)
+    decoys = mail.query("admin", O1, DECOY)
+    expect(probe is not None and full is not None and decoys is not None,
+           "O1's ordinary query was unavailable")
+    expect(probe[0] == [], "the writer's index already matches the domain label; the probe "
+           "does not discriminate and the gate must pick another label")
+    expect(len(full[0]) == 1 and len(decoys[0]) == 1,
+           "the writer's full-address or decoy query did not find exactly one message")
+    o1.update(needle=full[0][0], decoy=decoys[0][0], probe_old=probe[0])
+    o1["needle_uid"], o1["decoy_uid"], o1["imap_probe_old"] = imap_uids(run, O1)
+    run.record["o1"] = o1
+    run.log(f"O1 under the writer: probe empty, full address finds {o1['needle']}, "
+            f"IMAP UID {o1['needle_uid']}")
+    keyed = {}
+    for target in KEY_ACCOUNTS:
+        (ids, query_state), unavailable = mail.served(target, target, FULL, 300,
+                                                      f"{target} under the writer")
+        expect(len(ids) == 1, f"{target}: the writer's keyed query found {len(ids)} messages")
+        (decoy_ids, _), _ = mail.served(target, target, DECOY, 300, target)
+        expect(len(decoy_ids) == 1 and decoy_ids != ids, f"{target}: the decoy is not distinct")
+        state = mail.email_state(target, target)
+        name, result = mail.changes(target, target, state)
+        expect(name == "Email/changes" and not (result.get("created") or result.get("updated")
+                                                 or result.get("destroyed")),
+               f"{target}: the writer's Email/changes from its own state reported changes")
+        keyed[target] = {"needle": ids[0], "decoy": decoy_ids[0], "query_state": query_state,
+                         "email_state": state, "changes_new_state": result.get("newState"),
+                         "unavailable_before_served": unavailable}
+        run.log(f"{target} under the writer: served after {unavailable} unavailable answers, "
+                f"needle {ids[0]}")
+    run.record["keys"] = keyed
+    run.record["roles"] = default_roles(server)
+
+
+def imap_uids(run, who):
+    connection = imaplib.IMAP4_SSL("127.0.0.1", run.server.imap_port,
+                                   ssl_context=tls_context(), timeout=30)
+    try:
+        try:
+            connection.login(*run.users[who])
+        except imaplib.IMAP4.error:
+            raise GateError(f"IMAP login refused for {who}") from None
+        status, _ = connection.select("INBOX", readonly=True)
+        expect(status == "OK", f"{who}: IMAP SELECT answered {status}")
+        found = []
+        for criteria in (f'FROM "{NEEDLE_FROM}"', f'FROM "{DECOY_FROM}"', "FROM migrationneedle"):
+            status, data = connection.uid("SEARCH", criteria)
+            expect(status == "OK", f"{who}: IMAP UID SEARCH answered {status}")
+            found.append([int(uid) for uid in (data[0] or b"").split()])
+    finally:
+        try:
+            connection.logout()
+        except (imaplib.IMAP4.error, OSError):
+            pass
+    needle, decoy, probe = found
+    expect(len(needle) == 1 and len(decoy) == 1,
+           f"{who}: IMAP did not find exactly one needle and one decoy")
+    return needle[0], decoy[0], probe
+
+
+def default_roles(server):
+    """The enabled permissions of the default roles, by role id."""
+    roles = {}
+    for role in server.objects("Role"):
+        enabled = role.get("enabledPermissions") or {}
+        names = sorted(enabled if isinstance(enabled, dict) else enabled)
+        roles[role["id"]] = names
+    return roles
+
+
+SEED_STEPS = [("the shared base: ordinary, key owner, key grantee and a share",
+               seed_shared_base),
+              ("Task 6's search fixture", seed_search_fixture)]
+
+
+# Lane helpers (Task 6's specification).
+
+def baseline_probe(lane):
+    probe = lane.mail.query("admin", O1, PROBE)
+    expect(probe is not None, "O1's baseline query was unavailable")
+    if probe[0]:
+        raise HarnessError("baseline invalid: the candidate matched the domain label before "
+                           "any reindex; the gate stops")
+    lane.log(f"{lane.name}: baseline: O1's probe matches nothing before the reindex")
+
+
+def reindex(lane, targets):
+    call = lane.registry("reindex")
+    accounts = {target: lane.record["accounts"][target]["registry"] for target in targets}
+    tasks, due = create_reindex_tasks(call, accounts, lane.args.hold)
+    lane.log(f"{lane.name}: reindex tasks due {due}: "
+             + ", ".join(f"{target} {task}" for target, task in tasks.items()))
+    check_seen(call, tasks, accounts, due=due)
+    lane.log(f"{lane.name}: every reindex task seen pending before its due time")
+    polls = wait_retired(call, tasks, lane.args.task_bound)
+    lane.log(f"{lane.name}: every reindex task retired after {polls} polls")
+    drained = drain_index_queue(call, lane.args.page_size, lane.args.drain_rounds,
+                                lane.args.drain_bound)
+    lane.run.evidence.note(f"{lane.name}: queue drain", page_size=lane.args.page_size,
+                           rounds=drained["rounds"], transcript=drained["transcript"])
+    lane.log(f"{lane.name}: Email index queue drained in {drained['rounds']} rounds "
+             f"(P = {lane.args.page_size})")
+    final_total_check(call)
+    lane.log(f"{lane.name}: final calculateTotal query answered total 0")
+    return tasks
+
+
+def new_term_match(lane):
+    o1 = lane.record["o1"]
+    probe = lane.mail.query("admin", O1, PROBE)
+    full = lane.mail.query("admin", O1, FULL)
+    expect(probe is not None and full is not None, "O1's query was unavailable")
+    expect(probe[0] == [o1["needle"]], f"{lane.name}: O1's probe after the reindex returned "
+           f"{probe[0]} instead of the recorded message")
+    expect(o1["needle"] in full[0] and o1["decoy"] not in full[0],
+           f"{lane.name}: O1's full-address query lost the message or found the decoy")
+    connection = imaplib.IMAP4_SSL("127.0.0.1", lane.server.imap_port,
+                                   ssl_context=tls_context(), timeout=30)
+    try:
+        try:
+            connection.login(*lane.run.users[O1])
+        except imaplib.IMAP4.error:
+            raise GateError("IMAP login refused for O1") from None
+        status, _ = connection.select("INBOX", readonly=True)
+        expect(status == "OK", f"O1: IMAP SELECT answered {status}")
+        status, data = connection.uid("SEARCH", "FROM migrationneedle")
+        expect(status == "OK", f"O1: IMAP UID SEARCH answered {status}")
+        uids = [int(uid) for uid in (data[0] or b"").split()]
+    finally:
+        try:
+            connection.logout()
+        except (imaplib.IMAP4.error, OSError):
+            pass
+    expect(uids == [o1["needle_uid"]], f"{lane.name}: IMAP UID SEARCH FROM migrationneedle "
+           f"returned {uids} instead of the recorded UID")
+    lane.log(f"{lane.name}: new-term match: JMAP {o1['needle']} and IMAP UID "
+             f"{o1['needle_uid']}; the decoy never matched")
+
+
+def keyed_rebuild(lane, target):
+    """Unavailable until served, the right result, one cannotCalculateChanges; the state of
+    the first served response is returned for the restart check."""
+    keys = lane.record["keys"][target]
+    (full, _), unavailable = lane.mail.served(target, target, FULL, lane.args.rebuild_bound,
+                                              f"{lane.name}: {target}")
+    expect(full == [keys["needle"]], f"{lane.name}: {target}'s first served query returned "
+           f"{full} instead of the recorded message")
+    (ids, _), _ = lane.mail.served(target, target, PROBE, lane.args.rebuild_bound, target)
+    expect(ids == [keys["needle"]], f"{lane.name}: {target}'s domain-label query returned "
+           f"{ids} instead of the recorded message")
+    state = lane.mail.email_state(target, target)
+    name, result = lane.mail.changes(target, target, keys["email_state"])
+    expect(name == "error" and result.get("type") == "cannotCalculateChanges",
+           f"{lane.name}: {target}'s Email/changes from the writer's state answered {name} "
+           f"{result.get('type')}")
+    lane.log(f"{lane.name}: {target}: served after {unavailable} unavailable answers; the "
+             "writer's state answers cannotCalculateChanges")
+    return state
+
+
+def continuity(lane, target, state):
+    """After a restart the first served state still answers Email/changes without changes."""
+    name, result = lane.mail.changes(target, target, state)
+    expect(name == "Email/changes", f"{lane.name}: {target}'s Email/changes from the first "
+           f"served state answered {name} {result.get('type')} after the restart")
+    expect(not (result.get("created") or result.get("updated") or result.get("destroyed")),
+           f"{lane.name}: {target}'s Email/changes reported changes after the restart")
+    answer = lane.mail.query(target, target, PROBE)
+    expect(answer is not None and answer[0] == [lane.record["keys"][target]["needle"]],
+           f"{lane.name}: {target}'s query after the restart was not served correctly")
+    lane.log(f"{lane.name}: {target}: no second boundary across the restart")
+
+
+def expect_rebuilt(lane, inspection, target):
+    number = lane.number(target)
+    old = set(lane.record["offline"][target]["links"])
+    expect(inspection["field152"].get(number) == 2,
+           f"{lane.name}: {target}'s field 152 is not a version 2 manifest")
+    left = old & inspection["links"].get(number, set())
+    expect(not left, f"{lane.name}: {len(left)} of {target}'s version 1 links remain")
+
+
+def expect_reset(lane, inspection, target):
+    number = lane.number(target)
+    old = set(lane.record["offline"][target]["links"])
+    expect(number not in inspection["field152"],
+           f"{lane.name}: {target}'s field 152 is still present")
+    left = old & inspection["links"].get(number, set())
+    expect(not left, f"{lane.name}: {len(left)} of {target}'s version 1 links remain")
+
+
+def destroy_account(lane, target, bound=600):
+    call = lane.registry(f"destroy {target}")
+    registry_id = lane.record["accounts"][target]["registry"]
+    name, result = call("x:Account/set", {"destroy": [registry_id]})
+    expect(name == "x:Account/set" and registry_id in (result.get("destroyed") or []),
+           f"{lane.name}: {target} was not destroyed")
+    deadline = time.monotonic() + bound
+    while True:
+        name, accounts = call("x:Account/get", {"ids": [registry_id],
+                                                "properties": ["id"]})
+        gone = name == "x:Account/get" and registry_id in (accounts.get("notFound") or [])
+        name, tasks = call("x:Task/get", {})
+        pending = [task for task in tasks.get("list") or []
+                   if task.get("@type") == "DestroyAccount"
+                   and task.get("accountId") == registry_id]
+        if gone and not pending:
+            break
+        expect(time.monotonic() < deadline,
+               f"{lane.name}: {target}'s destruction did not finish within {bound} seconds")
+        time.sleep(1)
+    lane.log(f"{lane.name}: {target} destroyed; no destroy task remains")
+
+
+# Lanes (part A). Later parts add their own to LANES.
+
+def lane_gate(lane):
+    lane.start()
+    baseline_probe(lane)
+    reindex(lane, (O1, K2))
+    new_term_match(lane)
+    lane.stop()
+    expect_reset(lane, lane.inspect(), K2)
+    lane.log(f"{lane.name}: offline: K2's field 152 and version 1 links are gone")
+    lane.start()
+    keyed_rebuild(lane, K2)
+    destroy_account(lane, K3)
+    state = keyed_rebuild(lane, K1)
+    lane.stop()
+    inspection = lane.inspect()
+    expect(lane.number(K3) not in inspection["field152"],
+           f"{lane.name}: K3's field 152 survived its destruction")
+    left = set(lane.record["offline"][K3]["links"]) & inspection["links"].get(
+        lane.number(K3), set())
+    expect(not left, f"{lane.name}: {len(left)} of K3's links survived its destruction")
+    expect_rebuilt(lane, inspection, K1)
+    expect_rebuilt(lane, inspection, K2)
+    lane.log(f"{lane.name}: offline: K3 gone; K1 and K2 hold version 2 manifests without "
+             "their version 1 links")
+    lane.start()
+    continuity(lane, K1, state)
+    lane.stop()
+
+
+def lane_untouched(lane):
+    lane.start()
+    states = {target: keyed_rebuild(lane, target) for target in KEY_ACCOUNTS}
+    lane.restart()
+    for target, state in states.items():
+        continuity(lane, target, state)
+    lane.stop()
+    inspection = lane.inspect()
+    for target in KEY_ACCOUNTS:
+        expect_rebuilt(lane, inspection, target)
+    lane.log(f"{lane.name}: offline: K1, K2 and K3 hold version 2 manifests without their "
+             "version 1 links")
+
+
+def lane_cutover(lane):
+    # Production order: the conversion and the role update on the first start, with mail
+    # traffic held; then the operator's reindex before any keyed login.
+    lane.start(STALWART_CONVERT_LEGACY_VACATION="apply",
+               STALWART_UPDATE_ROLE_PERMISSIONS="true")
+    reindex(lane, (O1, K1, K2))
+    new_term_match(lane)
+    lane.stop()
+    inspection = lane.inspect()
+    expect_reset(lane, inspection, K1)
+    expect_reset(lane, inspection, K2)
+    lane.log(f"{lane.name}: offline: K1's and K2's field 152 and version 1 links are gone")
+    lane.start()
+    states = {target: keyed_rebuild(lane, target) for target in (K1, K2)}
+    lane.restart()
+    for target, state in states.items():
+        continuity(lane, target, state)
+    lane.stop()
+
+
+LANES = {"gate": lane_gate, "untouched-v1": lane_untouched, "cutover": lane_cutover}
+
+
+def lane_list(text):
+    lanes = [lane.strip() for lane in text.split(",") if lane.strip()]
+    if not lanes or len(set(lanes)) != len(lanes) or any(lane not in LANES for lane in lanes):
+        raise argparse.ArgumentTypeError(f"lanes are a comma list of {', '.join(LANES)}")
+    return lanes
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--old-binary", required=True, type=Path)
+    parser.add_argument("--candidate-binary", required=True, type=Path)
+    parser.add_argument("--passkey-client", required=True, type=Path)
+    parser.add_argument("--inspector", required=True, type=Path,
+                        help="The upgrade-store-inspector executable (tests/store-inspector)")
+    parser.add_argument("--log-dir", required=True, type=Path,
+                        help="New private directory for the sanitized logs and evidence")
+    parser.add_argument("--work-dir", type=Path,
+                        help="New directory for the seed and the lanes (default: a temporary "
+                             "one); store images are removed at the end either way")
+    parser.add_argument("--lanes", type=lane_list, default=list(LANES))
+    parser.add_argument("--hold", type=int, default=60,
+                        help="Hold window D: seconds between a reindex task's creation and due")
+    parser.add_argument("--page-size", type=int, default=2,
+                        help="P: the index queue query's page size")
+    parser.add_argument("--task-bound", type=int, default=1800)
+    parser.add_argument("--drain-bound", type=int, default=1800)
+    parser.add_argument("--drain-rounds", type=int, default=600)
+    parser.add_argument("--rebuild-bound", type=int, default=300)
+    parser.add_argument("--old-sha256")
+    parser.add_argument("--candidate-sha256")
+    parser.add_argument("--candidate-source")
+    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
+    args = parser.parse_args(argv)
+    for name in ("hold", "page_size", "task_bound", "drain_bound", "drain_rounds",
+                 "rebuild_bound", "timeout"):
+        if getattr(args, name) <= 0:
+            parser.error(f"--{name.replace('_', '-')} must be positive")
+    try:
+        return Run(args).run()
+    except (OSError, ValueError) as error:
+        print(f"{PREFIX}FAILED: {type(error).__name__}: the log directory", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
