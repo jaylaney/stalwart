@@ -702,6 +702,9 @@ def proppatch_mixed(namespace):
 # The masked-address permissions a `0.4.0-beta.1` store's roles never held (enterprise-only
 # before upstream 1.1.1) and the role update does not add; the operator adds them to the
 # default user role after the role-update start (CHANGELOG-fork.md, Default roles).
+# Key-only deliveries the MDN step makes, at most, to find a source id the ordinary account
+# does not hold.
+MDN_SOURCE_TRIES = 4
 MASKED_PERMISSIONS = ("sysMaskedEmailGet", "sysMaskedEmailCreate", "sysMaskedEmailUpdate",
                       "sysMaskedEmailDestroy", "sysMaskedEmailQuery")
 
@@ -1586,7 +1589,12 @@ class Matrix:
         gate.wait_for_drain()
         gate.check_managed_rule()
         gate.check_mdn()
-        self.mdn_inaccessible_source(plain_id, plain, key_id, key, subject)
+
+        def deliver_key_only(key_subject):
+            gate.submit(fresh_store.ORDINARY, [key[0]], fresh_store.nested_message(
+                plain[0], key[0], key_subject, fresh_store.binary_attachment("matrix")))
+            gate.wait_for_drain()
+        self.mdn_inaccessible_source(deliver_key_only, plain_id, plain, key_id, key)
         for method, arguments in (
                 ("MDN/parse", {"blobIds": ["matrix-unknown-blob"]}),
                 ("MDN/send", {"identityId": pending_id, "send": {"k1": {
@@ -1602,9 +1610,9 @@ class Matrix:
         gate.check_queue_matrix()
         self.row("MDN", "the ordinary account's parse served (its key co-recipient's blob in "
                         "notFound) and offered in its session; the administrator's parse of "
-                        "ordinary mail served; the ordinary account's send for its key "
-                        "co-recipient's message (not found in its own account) answered "
-                        "notSent notFound \"Email not found.\"",
+                        "ordinary mail served; the ordinary account's send for a message "
+                        "only its key co-recipient holds (its id not found in the ordinary "
+                        "account) answered notSent notFound \"Email not found.\"",
                  "MDN/parse and MDN/send forbidden for the administrator on the pending "
                  "account",
                  "MDN/parse and MDN/send forbidden for the owner and the administrator; MDN "
@@ -1626,23 +1634,36 @@ class Matrix:
                                        "mail",
                  "n/a", "the key account's filing rule files delivered mail", "n/a")
 
-    def mdn_inaccessible_source(self, plain_id, plain, key_id, key, subject):
-        """An ordinary caller's MDN/send whose source is its key co-recipient's message: the
-        design's `notSent[creationId]` `notFound` "Email not found.", and no follow-up
-        keyword change, no receipt queued."""
-        name, listed = self.jmap_call("Email/get", key_id, key, (CORE, MAIL), ids=None,
-                                      properties=["subject", "keywords"])
-        expect(name == "Email/get", "the key co-recipient's Email/get was refused")
-        found = [email for email in listed.get("list") or []
-                 if email.get("subject") == subject]
-        expect(len(found) == 1, f"the key co-recipient holds {len(found)} matrix messages")
-        source, keywords = found[0]["id"], found[0].get("keywords") or {}
-        name, view = self.jmap_call("Email/get", plain_id, plain, (CORE, MAIL), ids=[source],
-                                    properties=["id"])
-        expect(name == "Email/get" and not view.get("list")
-               and view.get("notFound") == [source],
-               "precondition: the key co-recipient's message id is found in the ordinary "
-               "account")
+    def mdn_inaccessible_source(self, deliver, plain_id, plain, key_id, key):
+        """An ordinary caller's MDN/send whose source is a message only its key co-recipient
+        holds: the design's `notSent[creationId]` `notFound` "Email not found.", and no
+        follow-up keyword change, no receipt queued. An Email id is the thread and document
+        id within its account (`Id::from_parts`), so a fresh ordinary account can hold the
+        same id as its key co-recipient; `deliver(subject)` adds a message to the key account
+        alone, until one's id is one the ordinary account does not hold."""
+        token, source, collided = uuid.uuid4().hex[:12], None, 0
+        for number in range(MDN_SOURCE_TRIES):
+            deliver(f"Matrix key-only {token} {number}")
+            name, listed = self.jmap_call("Email/get", key_id, key, (CORE, MAIL), ids=None,
+                                          properties=["subject", "keywords"])
+            expect(name == "Email/get", "the key co-recipient's Email/get was refused")
+            found = [email for email in listed.get("list") or []
+                     if str(email.get("subject")).startswith(f"Matrix key-only {token} ")]
+            expect(len(found) == number + 1, f"the key co-recipient holds {len(found)} of "
+                   f"{number + 1} key-only messages")
+            ids = [email["id"] for email in found]
+            name, view = self.jmap_call("Email/get", plain_id, plain, (CORE, MAIL), ids=ids,
+                                        properties=["id"])
+            expect(name == "Email/get", "the ordinary account's Email/get was refused")
+            absent = [number for number in ids if number in (view.get("notFound") or [])]
+            collided = len(ids) - len(absent)
+            if absent:
+                source = absent[0]
+                keywords = next(email.get("keywords") or {} for email in found
+                                if email["id"] == source)
+                break
+        expect(source is not None, f"precondition: each of {MDN_SOURCE_TRIES} key-only "
+               "message ids names a message of the ordinary account")
         state = view.get("state")
         name, identities = self.jmap_call("Identity/get", plain_id, plain,
                                           (CORE, MAIL, SUBMISSION), ids=None)
@@ -1683,8 +1704,10 @@ class Matrix:
                "the ordinary account's Email state changed after the refused send")
         expect(sorted(self.server.jmap("x:QueuedMessage/query", {}).get("ids") or []) == queued,
                "the queue changed after the refused send")
-        self.log("matrix: MDN/send for an inaccessible source: notSent notFound \"Email not "
-                 "found.\"; no follow-up update, keywords, Email state and queue unchanged")
+        self.log(f"matrix: MDN/send for an inaccessible source (a key-only message; "
+                 f"{collided} key-only id(s) also named an ordinary message first): notSent "
+                 "notFound \"Email not found.\"; no follow-up update, keywords, Email state "
+                 "and queue unchanged")
 
     # Mixed-object requests.
 

@@ -1782,25 +1782,35 @@ class FakeMatrixServer:
 
 
 class MdnSourceMatrix(upgrade_matrix.Matrix):
-    """The MDN step with scripted answers (review A11)."""
+    """The MDN step with scripted answers (review A11). Each delivery adds a key-only message
+    `e<n>`; the ordinary account holds the ids in `collide` (an Email id is the thread and
+    document id within its account, so two fresh accounts can share one)."""
 
-    def __init__(self, send, followups=(), keywords_after=None, state_after="s1", queue_after=()):
+    def __init__(self, send, followups=(), keywords_after=None, state_after="s1", queue_after=(),
+                 collide=()):
         self.server = FakeMatrixServer([])
         self.log = lambda line: None
         self.send, self.followups = send, list(followups)
         self.keywords_after, self.state_after = keywords_after, state_after
         self.queue_after = list(queue_after)
-        self.gets = 0
+        self.collide, self.delivered, self.sent_for = set(collide), [], None
+
+    def deliver(self, subject):
+        self.delivered.append((f"e{len(self.delivered) + 1}", subject))
 
     def jmap_call(self, method, target, auth, using, **args):
         if method == "Email/get" and target == "key":
-            self.gets += 1
-            if self.gets == 1:
-                return method, {"list": [{"id": "e1", "subject": "S", "keywords": {}}]}
-            return method, {"list": [{"id": "e1", "keywords": self.keywords_after or {}}]}
+            if args["ids"] is None:
+                return method, {"list": [{"id": number, "subject": subject, "keywords": {}}
+                                         for number, subject in self.delivered]}
+            return method, {"list": [{"id": number, "keywords": self.keywords_after or {}}
+                                     for number in args["ids"]]}
         if method == "Email/get":
             if args["ids"]:
-                return method, {"list": [], "notFound": ["e1"], "state": "s1"}
+                found = [number for number in args["ids"] if number in self.collide]
+                return method, {"list": [{"id": number} for number in found], "state": "s1",
+                                "notFound": [number for number in args["ids"]
+                                             if number not in self.collide]}
             return method, {"list": [], "state": self.state_after}
         if method == "Identity/get":
             return method, {"list": [{"id": "i1", "email": "plain@x"}]}
@@ -1808,6 +1818,7 @@ class MdnSourceMatrix(upgrade_matrix.Matrix):
 
     def jmap_calls(self, auth, using, calls):
         self.server.queue = self.queue_after
+        self.sent_for = calls[0][1]["send"]["k1"]["forEmailId"]
         return [("MDN/send", self.send, "mdn-send"), *self.followups]
 
 
@@ -1816,12 +1827,24 @@ class MatrixReviewTests(unittest.TestCase):
 
     def run_step(self, matrix):
         with mock_attr(upgrade_matrix.time, "sleep", lambda seconds: None):
-            matrix.mdn_inaccessible_source("plain", ("plain@x", "p"), "key", ("k@x", "k"), "S")
+            matrix.mdn_inaccessible_source(matrix.deliver, "plain", ("plain@x", "p"), "key",
+                                           ("k@x", "k"))
 
     def test_the_design_answer_passes(self):
         self.run_step(MdnSourceMatrix(self.NOT_FOUND))
         self.run_step(MdnSourceMatrix(self.NOT_FOUND, [("Email/set", {"notUpdated": {}},
                                                         "mdn-send")]))
+
+    def test_a_key_id_the_ordinary_account_also_holds_is_not_the_source(self):
+        # The record run at the review's fix wave: the shared message had the same id in both
+        # fresh accounts, so the ordinary caller held it. The step delivers again and sends
+        # for the first key-only id the ordinary account does not hold.
+        matrix = MdnSourceMatrix(self.NOT_FOUND, collide={"e1", "e2"})
+        self.run_step(matrix)
+        self.assertEqual(matrix.sent_for, "e3")
+        with self.assertRaises(GateError):
+            self.run_step(MdnSourceMatrix(
+                self.NOT_FOUND, collide={f"e{n}" for n in range(1, 20)}))
 
     def test_any_other_answer_or_side_effect_fails(self):
         for matrix in (
