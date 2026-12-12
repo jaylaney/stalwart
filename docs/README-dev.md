@@ -295,8 +295,9 @@ module before adding one. Allocated so far:
 - `upgrade-auth-*`: `tests/src/za/upgrade_http_auth_cache.rs`,
   `upgrade_open_session_renewal.rs` and `upgrade_stream_renewal.rs` (`-key`, `-plain` and
   `-target` roles per case).
-- `wh-*` (working hours, Task 4, before the naming rule was applied): `tests/src/za/upgrade_working_hours.rs`
-  and its `upgrade_working_hours/` modules.
+- `wh-*` (working hours, Task 4, before the naming rule was applied; kept by the project owner's
+  decision of 2026-12-12): `tests/src/za/upgrade_working_hours.rs` and its `upgrade_working_hours/`
+  modules.
 - `mdn-*`: key-mode `jmap_tests`' `za_variants::protected_mdn` (`mdn-pending`,
   `mdn-pending-caller`, `mdn-plain`).
 - The ordinary resources `imip-room` and `imip-equipment` and the passwordless
