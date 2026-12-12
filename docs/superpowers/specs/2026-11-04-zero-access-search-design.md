@@ -7,9 +7,16 @@ Current execution evidence and limits live in the
 
 Date: 2026-11-04. Status: revision 39 (2026-12-10), the Stalwart 1.2.3 upgrade.
 Revision 39 writes manifest version 2 (`SEARCH_MANIFEST_V2`), the same layout as
-version 1, so that an index built under the 1.0.3 term and threading rules is
-never served or extended under 1.2.3's (address labels, Message-ID
-matching with or without angle brackets, the rejection of impossible dates). An authenticated version 1 index
+version 1, so that an index built under the 1.0.3 threading rules is never
+served or extended under 1.2.3's: 1.2.3's thread scan drops an impossible sent
+date (`is_valid_date` on `sent_at`, `crates/email/src/message/thread.rs`), and
+the sealed threading fields carry it. Correction (2026-12-12, the 1.2.3
+upgrade's Task 11 part A): this paragraph first also named address labels and
+Message-ID matching. Neither changes a term on the internal search store: the
+tokenizer already split an address into its labels, so 1.2.3's extra address
+parts repeat terms the 1.0.3 index holds (1.2's partial-address matching is for
+PostgreSQL and Elasticsearch), and Message-ID matching with or without angle
+brackets is decided when the query is planned. An authenticated version 1 index
 is the loss class `manifest_stale_version` and takes the full rebuild of 5.4;
 a version 1 destroying marker stays a marker; keyless reset and destruction read
 either version's inventory (5.4, 5.7). Blob headers stay at version 1.

@@ -155,23 +155,30 @@ every start does before the scan: it inserts any missing registry defaults and, 
 one, writes the schema marker. Run `check` only on a disposable restored copy, never on the
 production store.
 
-Search after the upgrade to Stalwart 1.2.3. 1.2.3 indexes mail differently: an address's local
-part, its domain labels and parent domains are searchable; a Message-ID header search matches the
-identifier with or without angle brackets; and an impossible Date header (such as 31 February)
-leaves the sent date unset, so sent-date searches fall back to the arrival time. On the internal
-search store a Message-ID search matches the identifier's words rather than the whole string, so
-a part of an identifier also finds the message; key accounts always match this way. External
-search backends (ElasticSearch, MeiliSearch, a SQL full-text store) compare an ordinary account's
-whole identifier.
+Search after the upgrade to Stalwart 1.2.3. On the internal search store, which the product uses,
+address terms do not change: the released fork already split an address into its labels, so a
+search for a part of an address (such as `from: example` for `alerts@mx.example.net`) finds the
+message before and after the upgrade. 1.2's partial-address matching is a change for the
+PostgreSQL and Elasticsearch search stores. A Message-ID header search matches the identifier
+with or without angle brackets; this is decided when the query runs, so it also applies to mail
+indexed before the upgrade. On the internal search store a Message-ID search matches the
+identifier's words rather than the whole string, so a part of an identifier also finds the
+message; key accounts always match this way. External search backends (ElasticSearch,
+MeiliSearch, a SQL full-text store) compare an ordinary account's whole identifier. An impossible
+Date header (such as 31 February) leaves the sent date unset, so sent-date searches fall back to
+the arrival time (below for mail delivered before the upgrade).
 - **Key accounts** need no operator step. Their sealed search index now carries manifest version 2.
   The first mail request that holds the account's keys finds the 0.4.0-beta.1 index (version 1),
-  rebuilds it under the new rules and removes the old index blobs; until the rebuild's passes
-  finish, content searches answer "unavailable", and clients resync once
-  (`cannotCalculateChanges`). Deleting the account, or running its reindex task, before that
-  request cleans up the old index without the keys.
-- **Ordinary accounts** keep the terms their mail was indexed with until it is reindexed. To make
-  existing mail searchable under the new rules, keep inbound mail and client traffic held, then
-  (Cutover, step 5):
+  rebuilds it under 1.2.3's rules and removes the old index blobs. The rebuild is needed because
+  1.2.3's thread scan drops an impossible sent date, and the sealed index carries each message's
+  sent date in its threading fields. Until the rebuild's passes finish, content searches answer
+  "unavailable", and clients resync once (`cannotCalculateChanges`). Deleting the account, or
+  running its reindex task, before that request cleans up the old index without the keys.
+- **Ordinary accounts** are reindexed as a required step of the cutover. The reindex rebuilds each
+  account's index under 1.2.3's indexer, and its drained index queue is the evidence the cutover
+  checks. On the internal search store it changes no address, Message-ID or date term; the
+  indexer's code that changed is the PDF attachment text extractor (upstream's limits for crafted
+  PDFs). Keep inbound mail and client traffic held, then (Cutover, step 5):
   1. Submit the per-account reindex task (`x:Task/set` creating an `AccountMaintenance` task with
      `maintenanceType` `reindex`) for each account, and record each returned task id.
   2. Wait until every submitted task has finished. A finished maintenance task disappears from
@@ -183,7 +190,7 @@ whole identifier.
   4. Finish when a fresh query with `calculateTotal: true` answers `total` 0. Mail delivered or
      changed while you check queues new index work, which is why traffic stays held until then.
 
-  Mail delivered after the upgrade is indexed under the new rules either way. On mail delivered
+  Mail delivered after the upgrade is indexed under 1.2.3's rules either way. On mail delivered
   before the upgrade the sent-date rule differs by account type. An ordinary account's sent date
   is stored at delivery, so its old mail keeps the date the old release stored, even after
   reindexing.
