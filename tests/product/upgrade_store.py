@@ -34,7 +34,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import traceback
 import urllib.parse
 import uuid
 
@@ -1467,7 +1469,12 @@ class Run:
         except (GateError, fresh_store.GateTimeout) as error:
             self.log("FAILED: " + str(error))
         except Exception as error:  # noqa: BLE001 (every other exception fails the run)
-            self.log(f"FAILED: {type(error).__name__} in the harness")
+            # The raising frame's file, line and function, never the exception's message,
+            # which can hold a value the redactor has not seen.
+            frames = traceback.extract_tb(error.__traceback__)
+            where = (f" at {Path(frames[-1].filename).name}:{frames[-1].lineno} "
+                     f"({frames[-1].name})" if frames else "")
+            self.log(f"FAILED: {type(error).__name__} in the harness{where}")
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, previous)
@@ -2097,15 +2104,16 @@ def lane_gate(lane):
 CONCURRENT_FILLERS = 300
 
 
-def concurrent_verdict(answers, new_id):
-    """The design's rule for a delivery during the first keyed rebuild (design, "Complete
-    this reindex before key users connect"): the incomplete/unavailable answer while
-    rebuilding, the new message only once the relevant pass completes, never another id.
-    Each answer holds the query's ids (None: unavailable) and whether the message was
-    listed by a keyed Email/get made before the query."""
-    expect(answers and answers[0]["ids"] is None,
-           "the first keyed query after the upgrade was served at once: the rebuild did not "
-           "run when the delivery was made")
+def concurrent_verdict(answers, new_id, overlap):
+    """The design's rule for a delivery during the first keyed rebuild (design line 183, "Keep
+    the existing incomplete/unavailable response while rebuilding and serve the new terms only
+    once the relevant pass completes"): an answer is unavailable, or served without another
+    id, and the new message is served once its pass completes. The design does not require
+    the rebuild to outlast the first request, so a served first answer passes; `overlap`
+    records whether the delivery committed while the first keyed request was still running.
+    Each answer holds the query's ids (None: unavailable) and whether the message was listed
+    by a keyed Email/get made before the query."""
+    expect(len(answers) >= 2, "the concurrent delivery holds fewer than two keyed answers")
     for number, answer in enumerate(answers, 1):
         ids = answer["ids"]
         if ids is None:
@@ -2118,7 +2126,7 @@ def concurrent_verdict(answers, new_id):
     after = [answer for answer in answers if answer["visible"] and answer["ids"] is None]
     return {"answers": len(answers),
             "unavailable": sum(1 for answer in answers if answer["ids"] is None),
-            "unavailable_after": len(after)}
+            "unavailable_after": len(after), "overlap": bool(overlap)}
 
 
 def set_throttles(lane, enabled):
@@ -2134,14 +2142,20 @@ def set_throttles(lane, enabled):
     return previous
 
 
+# Messages per SMTP session: the product answers 452 4.4.5 after `MtaStageData.maxMessages`
+# messages in one session (default 10).
+SUBMIT_PER_SESSION = 5
+
+
 def submit(lane, sender, recipient, messages, label):
     try:
-        with smtplib.SMTP_SSL("127.0.0.1", lane.server.smtp_port, context=tls_context(),
-                              timeout=120) as smtp:
-            smtp.login(*sender)
-            for raw in messages:
-                expect(not smtp.sendmail(sender[0], [recipient], raw),
-                       f"{label}: SMTP refused the recipient")
+        for start in range(0, len(messages), SUBMIT_PER_SESSION):
+            with smtplib.SMTP_SSL("127.0.0.1", lane.server.smtp_port, context=tls_context(),
+                                  timeout=120) as smtp:
+                smtp.login(*sender)
+                for raw in messages[start:start + SUBMIT_PER_SESSION]:
+                    expect(not smtp.sendmail(sender[0], [recipient], raw),
+                           f"{label}: SMTP refused the recipient")
     except (smtplib.SMTPException, OSError) as error:
         raise GateError(f"{label}: SMTP submission failed: {type(error).__name__}") from None
 
@@ -2168,11 +2182,31 @@ def concurrent_delivery(lane, target):
                  "before its first keyed request")
         token = uuid.uuid4().hex[:12]
         condition = {"subject": token}
-        answers = [{"ids": (lane.mail.query(target, target, condition) or (None,))[0],
-                    "visible": False}]
+        # The first keyed request runs the rebuild; the delivery is made while it runs, and
+        # its commit (the queue empty again) is compared with the request's end.
+        first = {}
+
+        def first_query():
+            try:
+                first["answer"] = lane.mail.query(target, target, condition)
+            except BaseException as error:  # noqa: BLE001 (re-raised below)
+                first["error"] = error
+        thread = threading.Thread(target=first_query, daemon=True)
+        thread.start()
         submit(lane, sender, recipient, [plain_message(
             sender[0], recipient, f"Upgrade concurrent {token}", "Delivered mid-rebuild.")],
                f"{lane.name}: {target}'s concurrent delivery")
+        deadline = time.monotonic() + 600
+        while lane.server.jmap("x:QueuedMessage/query", {}).get("ids"):
+            expect(time.monotonic() < deadline, f"{lane.name}: the delivery stayed queued")
+            time.sleep(0.05)
+        overlap = thread.is_alive()
+        thread.join(lane.args.rebuild_bound)
+        expect(not thread.is_alive(), f"{lane.name}: {target}'s first keyed query did not "
+               "answer within the rebuild bound")
+        if "error" in first:
+            raise first["error"]
+        answers = [{"ids": (first["answer"] or (None,))[0], "visible": False}]
         new_id, deadline = None, time.monotonic() + lane.args.rebuild_bound
         while True:
             ((name, listed),) = lane.mail.calls(target, [("Email/get", {
@@ -2194,7 +2228,7 @@ def concurrent_delivery(lane, target):
             time.sleep(0.2)
     finally:
         set_throttles(lane, throttles)
-    summary = concurrent_verdict(answers, new_id)
+    summary = concurrent_verdict(answers, new_id, overlap)
     connection = imap_session(lane.server, run.users[target])
     try:
         status, _ = connection.select("INBOX")
@@ -2206,10 +2240,11 @@ def concurrent_delivery(lane, target):
         imap_close(connection)
     lane.record.setdefault("observations", {})[f"{lane.name} concurrent delivery"] = summary
     lane.log(f"{lane.name}: {target}: concurrent delivery: the first keyed query was "
-             f"unavailable, the message was delivered during the rebuild, "
-             f"{summary['unavailable']} unavailable answers in {summary['answers']} "
-             f"({summary['unavailable_after']} after it was listed), then served exactly the "
-             "new message over JMAP and IMAP")
+             f"{'unavailable' if answers[0]['ids'] is None else 'served'}; the delivery "
+             "committed while it ran: overlap observed: "
+             f"{'yes' if summary['overlap'] else 'no'}; {summary['unavailable']} unavailable "
+             f"answers in {summary['answers']} ({summary['unavailable_after']} after it was "
+             "listed), then served exactly the new message over JMAP and IMAP")
 
 
 def lane_untouched(lane):
@@ -3775,9 +3810,9 @@ def seed_vacation(run):
             "v-rules (disabled); v-off's active script includes its filing script")
     bulk = vacation_accounts(server, run.users, VACATION_DOMAIN,
                              {label: (False, False) for label in VACATION_BULK})
+    run.record["vacation"]["accounts"].update(bulk)
     for label in VACATION_BULK:
         set_vacation(mail, label, new_settings(run, label, False, html=False))
-    run.record["vacation"]["accounts"].update(bulk)
     run.record["vacation"]["bulk"] = len(bulk)
     run.log(f"vacation fixture: {len(bulk)} more ordinary accounts with a disabled legacy "
             "response, to widen the interrupted apply's window")

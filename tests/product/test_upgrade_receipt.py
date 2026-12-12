@@ -69,7 +69,7 @@ def record():
             "vacation interrupted apply": [{"probe": 1, "outcome": "complete", "remaining": 0,
                                             "delay_us": 1}],
             "untouched-v1 concurrent delivery": {"answers": 4, "unavailable": 2,
-                                                 "unavailable_after": 1},
+                                                 "unavailable_after": 1, "overlap": True},
         },
     }
 
@@ -288,8 +288,19 @@ class ReceiptTests(unittest.TestCase):
         del data["observations"]["untouched-v1 concurrent delivery"]
         self.assertFails(self.receipt(data=data), "concurrent delivery")
         data = record()
-        data["observations"]["untouched-v1 concurrent delivery"]["unavailable"] = 0
+        del data["observations"]["untouched-v1 concurrent delivery"]["overlap"]
         self.assertFails(self.receipt(data=data), "concurrent delivery")
+        data = record()
+        data["observations"]["untouched-v1 concurrent delivery"]["answers"] = 1
+        self.assertFails(self.receipt(data=data), "concurrent delivery")
+        # A rebuild finished within the first request (no unavailable answer, no overlap) is
+        # what the design allows; the receipt records it.
+        data = record()
+        data["observations"]["untouched-v1 concurrent delivery"].update(
+            unavailable=0, unavailable_after=0, overlap=False)
+        receipt = self.receipt(data=data)
+        self.assertEqual(receipt["problems"], [])
+        self.assertIs(receipt["concurrent_delivery"]["overlap"], False)
         for lane, change in (("production", {"control_kinds": {"control-mail": ["blob"]}}),
                              ("matrix", {"log_controls": {}}),
                              ("matrix", {"terms": {"keys": 4, "ordinary": {},

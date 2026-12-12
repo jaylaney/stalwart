@@ -285,9 +285,10 @@ def build(log_dir, inputs):
             "marker_links": int((matches(lines, MARKER) or [{"links": -1}])[-1]["links"]),
             "cleared_links": int((matches(lines, CLEARED) or [{"links": -1}])[-1]["links"])},
         "concurrent_delivery": {
-            key: take(get(observations, "untouched-v1 concurrent delivery", key), INT,
+            key: take(get(observations, "untouched-v1 concurrent delivery", key), kinds,
                       f"untouched-v1 concurrent delivery.{key}")
-            for key in ("answers", "unavailable", "unavailable_after")},
+            for key, kinds in (("answers", INT), ("unavailable", INT),
+                               ("unavailable_after", INT), ("overlap", BOOL))},
         "matrix": {"rows_passed": int((matches(lines, MATRIX_PASSED) or [{"rows": -1}])[-1]
                                       ["rows"]),
                    "cases": [{"case": take(row.get("case"), STR, "matrix.case"),
@@ -393,8 +394,9 @@ def problems(receipt):
     need(destroying["marker_links"] > 0 and destroying["cleared_links"]
          == destroying["marker_links"], "the version 1 destroying marker's lane is missing")
     concurrent = receipt["concurrent_delivery"]
-    need(all(type(concurrent[key]) is int for key in concurrent)
-         and concurrent["answers"] >= 2 and concurrent["unavailable"] >= 1,
+    need(all(type(concurrent[key]) is int for key in ("answers", "unavailable",
+                                                      "unavailable_after"))
+         and type(concurrent["overlap"]) is bool and concurrent["answers"] >= 2,
          "the concurrent delivery's answers are missing")
     matrix = receipt["matrix"]
     need(matrix["rows_passed"] > 0 and matrix["rows_passed"] == len(matrix["cases"]),

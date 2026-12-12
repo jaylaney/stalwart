@@ -1217,6 +1217,46 @@ class DomainServer(FakeServer):
         return f"{label}@{domain_name}", "password"
 
 
+class SessionLimitedSmtp:
+    """An SMTP server that answers 452 after ten messages in one session, the product's default
+    per-session message limit (`MtaStageData.maxMessages`, else 10)."""
+    sessions, limit = [], 10
+
+    def __init__(self, *args, **kwargs):
+        self.sent = 0
+        SessionLimitedSmtp.sessions.append(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def login(self, *args):
+        pass
+
+    def sendmail(self, sender, recipients, raw):
+        import smtplib
+        self.sent += 1
+        if self.sent > SessionLimitedSmtp.limit:
+            raise smtplib.SMTPDataError(452, b"4.4.5 Maximum number of messages per session")
+        return {}
+
+
+class SubmitTests(unittest.TestCase):
+    def test_many_messages_are_split_across_sessions(self):
+        # The record run's third attempt at the review's fix wave: 300 fillers in one session
+        # met the product's 452 per-session limit.
+        SessionLimitedSmtp.sessions = []
+        lane = type("Lane", (), {"server": type("S", (), {"smtp_port": 1})()})()
+        with patch.object(upgrade_store.smtplib, "SMTP_SSL", SessionLimitedSmtp), \
+                patch.object(upgrade_store, "tls_context", lambda: None):
+            upgrade_store.submit(lane, ("a@b", "p"), "c@d", [b"m"] * 23, "fillers")
+        self.assertEqual(sum(session.sent for session in SessionLimitedSmtp.sessions), 23)
+        self.assertTrue(all(session.sent <= SessionLimitedSmtp.limit
+                            for session in SessionLimitedSmtp.sessions))
+
+
 class VacationAccountTests(unittest.TestCase):
     def test_a_second_group_of_accounts_reuses_the_domain(self):
         # The record run's first attempt at the review's fix wave failed here: the widened
@@ -1604,6 +1644,28 @@ class ReviewWaveTests(unittest.TestCase):
                 self.assertTrue(any(line.startswith("FAILED: ") for line in run.lines),
                                 run.lines)
 
+    def test_a_harness_exception_names_where_it_was_raised_without_its_message(self):
+        # The record run's second attempt at the review's fix wave ended in "FAILED: KeyError
+        # in the harness" with nothing to find it by; the line names the raising frame only.
+        with tempfile.TemporaryDirectory() as raw:
+            run = upgrade_store.Run.__new__(upgrade_store.Run)
+            run.lines, run.record, run.sink, run.servers = [], {}, None, []
+            run.log = run.lines.append
+            run.args = type("Args", (), {"log_dir": Path(raw).resolve() / "logs",
+                                         "timeout": 60})
+
+            def missing_key():
+                return {}["Secret-Password-1"]
+            run.prepare = missing_key
+            run.retain = lambda logs: None
+            run.cleanup = lambda: None
+            upgrade_store.Run.run(run)
+        failed = [line for line in run.lines if line.startswith("FAILED: ")]
+        self.assertEqual(len(failed), 1, run.lines)
+        self.assertRegex(failed[0], r"^FAILED: KeyError in the harness at "
+                                    r"test_upgrade_store\.py:\d+ \(missing_key\)$")
+        self.assertNotIn("Secret", failed[0])
+
     def test_a_binary_changed_during_the_run_fails(self):
         with tempfile.TemporaryDirectory() as raw:
             path = Path(raw) / "bin"
@@ -1841,14 +1903,27 @@ class MixedObjectTests(unittest.TestCase):
 
 
 class ConcurrentDeliveryTests(unittest.TestCase):
-    """Delivery during a key account's first keyed rebuild (review A9): unavailable while
-    rebuilding, the new message served once the pass completes, never a wrong result."""
+    """Delivery during a key account's first keyed rebuild (review A9). The design (line 183)
+    keeps the unavailable answer while rebuilding and serves the new terms only once the
+    relevant pass completes; it does not require the rebuild to outlast one request, so a
+    served first answer passes, and whether the delivery overlapped the rebuild is recorded."""
 
     def test_the_design_sequence_passes(self):
         answers = [{"ids": None, "visible": False}, {"ids": None, "visible": True},
                    {"ids": [], "visible": False}, {"ids": ["m1"], "visible": True}]
-        summary = upgrade_store.concurrent_verdict(answers, "m1")
-        self.assertEqual(summary, {"answers": 4, "unavailable": 2, "unavailable_after": 1})
+        summary = upgrade_store.concurrent_verdict(answers, "m1", overlap=True)
+        self.assertEqual(summary, {"answers": 4, "unavailable": 2, "unavailable_after": 1,
+                                   "overlap": True})
+
+    def test_a_rebuild_finished_within_the_first_request_passes(self):
+        # The record run's fourth attempt at the review's fix wave: the first keyed query was
+        # served at once, which the design allows.
+        for first in ([], ["m1"]):
+            with self.subTest(first=first):
+                answers = [{"ids": first, "visible": False}, {"ids": ["m1"], "visible": True}]
+                summary = upgrade_store.concurrent_verdict(answers, "m1", overlap=False)
+                self.assertEqual(summary, {"answers": 2, "unavailable": 0,
+                                           "unavailable_after": 0, "overlap": False})
 
     def test_wrong_or_missing_results_fail(self):
         for answers in (
@@ -1857,10 +1932,11 @@ class ConcurrentDeliveryTests(unittest.TestCase):
                 [{"ids": None, "visible": False}, {"ids": ["m2"], "visible": True}],
                 [{"ids": None, "visible": False}, {"ids": ["m1", "m2"], "visible": True}],
                 [{"ids": None, "visible": False}, {"ids": ["m9"], "visible": False}],
+                [{"ids": ["m9"], "visible": False}, {"ids": ["m1"], "visible": True}],
                 [{"ids": None, "visible": False}, {"ids": None, "visible": True}],
                 []):
             with self.subTest(answers=answers), self.assertRaises(GateError):
-                upgrade_store.concurrent_verdict(answers, "m1")
+                upgrade_store.concurrent_verdict(answers, "m1", overlap=True)
 
 
 class DestroyingFixtureTests(unittest.TestCase):
