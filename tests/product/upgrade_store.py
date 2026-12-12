@@ -3536,8 +3536,10 @@ def prepend_match(server, kind, field, condition, value):
 
 
 def vacation_accounts(server, users, domain_name, accounts):
-    """Create the accounts (a key account through the vault setup flow) and read their ids."""
-    domain = server.domain(domain_name)
+    """Create the accounts (a key account through the vault setup flow) and read their ids. The
+    domain is created on the first call and reused on later ones."""
+    domains = [obj.get("id") for obj in server.objects("Domain") if obj.get("name") == domain_name]
+    domain = domains[0] if domains else server.domain(domain_name)
     created = {}
     for label, (key, _) in accounts.items():
         username, password = server.account(domain, domain_name, label, key=key)

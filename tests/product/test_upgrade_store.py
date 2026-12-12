@@ -24,6 +24,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+from unittest.mock import patch
 
 import upgrade_matrix
 import upgrade_store
@@ -1191,6 +1192,46 @@ class PasskeyHelperControlTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as raw:
             with self.assertRaises(GateError):
                 upgrade_matrix.helper_controls(FakeServer(), Path(raw), failing=succeeding)
+
+
+class DomainServer(FakeServer):
+    """A registry whose domains can be created once, as the server's `x:Domain/set` answers
+    `notCreated` for a second create of the same name."""
+
+    def __init__(self):
+        self.domains, self.accounts = {}, []
+
+    def domain(self, name):
+        upgrade_store.expect(name not in self.domains, "JMAP x:Domain/set: notCreated")
+        self.domains[name] = f"d{len(self.domains)}"
+        return self.domains[name]
+
+    def objects(self, kind):
+        if kind == "Domain":
+            return [{"id": id_, "name": name} for name, id_ in self.domains.items()]
+        return [{"id": f"a{index}", "name": label, "domainId": domain}
+                for index, (label, domain) in enumerate(self.accounts)]
+
+    def account(self, domain, domain_name, label, key=False):
+        self.accounts.append((label, domain))
+        return f"{label}@{domain_name}", "password"
+
+
+class VacationAccountTests(unittest.TestCase):
+    def test_a_second_group_of_accounts_reuses_the_domain(self):
+        # The record run's first attempt at the review's fix wave failed here: the widened
+        # vacation seed's second group created the vacation domain a second time.
+        server = DomainServer()
+        session = json.dumps({"primaryAccounts": {"urn:ietf:params:jmap:mail": "m"}}).encode()
+        with patch.object(upgrade_store, "http", lambda *args, **kwargs: (200, session)), \
+                patch.object(upgrade_store, "decode_id", lambda value: 1):
+            users = {}
+            first = upgrade_store.vacation_accounts(server, users, "v.test", {"v-on": (False, True)})
+            second = upgrade_store.vacation_accounts(server, users, "v.test",
+                                                     {"v-bulk-01": (False, False)})
+        self.assertEqual(set(first), {"v-on"})
+        self.assertEqual(set(second), {"v-bulk-01"})
+        self.assertEqual(list(server.domains), ["v.test"])
 
 
 class RoleServer(FakeServer):
