@@ -77,9 +77,6 @@ QUEUE_BUDGET = 10000
 INSPECTOR_FORMAT = "upgrade-store-inspector 1"
 TERMINAL_TASK = ("Retry", "Failed", "Stalled")
 DEFAULT_TIMEOUT = 4 * 60 * 60
-# A diagnostic run (--diagnostic-probe) completes every check except the probe's
-# discrimination, so it never passes: it ends with its own status.
-DIAGNOSTIC_EXIT = 3
 STOP_TIMEOUT = 60
 
 
@@ -759,8 +756,11 @@ def validate_fixture(record):
         values = need(record, section, "")
         for key in keys:
             need(values, key, f"{section}.")
-    expect(record["o1"]["probe_old"] == [] or record.get("diagnostic_probe") is True,
-           "the writer's probe matched; it does not discriminate old terms from new ones")
+    # The writer's probe is an observation, never a condition: the internal search store
+    # already split an address into its labels (Task 11 part A's premise correction).
+    probe_old = record["o1"]["probe_old"]
+    expect(isinstance(probe_old, list) and all(isinstance(item, str) for item in probe_old),
+           "the seed's record holds a malformed writer probe")
     keys = need(record, "keys", "")
     for target in KEY_ACCOUNTS:
         entry = need(keys, target, "keys.")
@@ -771,11 +771,9 @@ def validate_fixture(record):
 
 
 def verdict(record, failed):
-    """The run's exit status and outcome word: a diagnostic run is never a pass."""
+    """The run's exit status and outcome word."""
     if failed:
         return 1, "FAILED"
-    if record.get("diagnostic_probe") is True:
-        return DIAGNOSTIC_EXIT, "DIAGNOSTIC"
     return 0, "PASSED"
 
 
@@ -1027,9 +1025,7 @@ class Run:
             failed = False
             word = verdict(self.record, failed=False)[1]
             self.log(f"{word}: seed and lanes {', '.join(self.args.lanes)} "
-                     f"({self.record.get('evidence')} evidence)"
-                     + (": the domain-label probe was recorded, not required to discriminate; "
-                        "this is not a gate result" if word == "DIAGNOSTIC" else ""))
+                     f"({self.record.get('evidence')} evidence)")
         except HarnessError as error:
             self.log("HARNESS ERROR: " + str(error))
         except (GateError, fresh_store.GateTimeout) as error:
@@ -1064,7 +1060,6 @@ class Run:
         pinned = bool(args.old_sha256 and args.candidate_sha256 and args.candidate_source)
         self.record.update(writer=writer, candidate=candidate,
                            evidence="pinned-digest" if pinned else "development",
-                           diagnostic_probe=bool(args.diagnostic_probe),
                            lanes=list(args.lanes), hold=args.hold, page_size=args.page_size)
         self.log(f"writer: fork {writer['fork']} on upstream {writer['upstream']}, source "
                  f"{writer['source']}, sha256 {writer['sha256']}")
@@ -1343,18 +1338,14 @@ def seed_search_fixture(run):
     decoys = mail.query("admin", O1, DECOY)
     expect(probe is not None and full is not None and decoys is not None,
            "O1's ordinary query was unavailable")
-    if probe[0] and run.args.diagnostic_probe:
-        run.log("DIAGNOSTIC: the writer's index already matches the domain label; recorded")
-    else:
-        expect(probe[0] == [], "the writer's index already matches the domain label; the "
-               "probe does not discriminate and the gate must pick another label")
     expect(len(full[0]) == 1 and len(decoys[0]) == 1,
            "the writer's full-address or decoy query did not find exactly one message")
     o1.update(needle=full[0][0], decoy=decoys[0][0], probe_old=probe[0])
     o1["needle_uid"], o1["decoy_uid"], o1["imap_probe_old"] = imap_uids(run, O1)
     run.record["o1"] = o1
-    run.log(f"O1 under the writer: probe {o1['probe_old'] or 'empty'}, full address finds "
-            f"{o1['needle']}, IMAP UID {o1['needle_uid']} (IMAP probe {o1['imap_probe_old']})")
+    run.log(f"O1 under the writer: full address finds {o1['needle']}, IMAP UID "
+            f"{o1['needle_uid']}; observed, not required: probe {o1['probe_old']}, IMAP probe "
+            f"{o1['imap_probe_old']}")
     keyed = {}
     for target in KEY_ACCOUNTS:
         (ids, query_state), unavailable = mail.served(target, target, FULL, 300,
@@ -1420,17 +1411,12 @@ SEED_STEPS = [("the shared base: ordinary, key owner, key grantee and a share",
 # Lane helpers (Task 6's specification).
 
 def baseline_probe(lane):
+    """Record O1's probe before the reindex: an observation, never a condition."""
     probe = lane.mail.query("admin", O1, PROBE)
     expect(probe is not None, "O1's baseline query was unavailable")
-    if probe[0] and lane.args.diagnostic_probe:
-        lane.record.setdefault("diagnostic", {})[f"{lane.name} baseline probe"] = probe[0]
-        lane.log(f"{lane.name}: DIAGNOSTIC: the candidate's baseline probe returned {probe[0]} "
-                 "before any reindex; recorded")
-        return
-    if probe[0]:
-        raise HarnessError("baseline invalid: the candidate matched the domain label before "
-                           "any reindex; the gate stops")
-    lane.log(f"{lane.name}: baseline: O1's probe matches nothing before the reindex")
+    lane.record.setdefault("observations", {})[f"{lane.name} baseline probe"] = probe[0]
+    lane.log(f"{lane.name}: baseline before the reindex (observed, not required): O1's probe "
+             f"returned {probe[0]}")
 
 
 def reindex(lane, targets):
@@ -1454,7 +1440,8 @@ def reindex(lane, targets):
     return tasks
 
 
-def new_term_match(lane):
+def positive_control(lane):
+    """After the reindex O1's probe finds exactly the recorded message over JMAP and IMAP."""
     o1 = lane.record["o1"]
     probe = lane.mail.query("admin", O1, PROBE)
     full = lane.mail.query("admin", O1, FULL)
@@ -1482,8 +1469,8 @@ def new_term_match(lane):
             pass
     expect(uids == [o1["needle_uid"]], f"{lane.name}: IMAP UID SEARCH FROM migrationneedle "
            f"returned {uids} instead of the recorded UID")
-    lane.log(f"{lane.name}: new-term match: JMAP {o1['needle']} and IMAP UID "
-             f"{o1['needle_uid']}; the decoy never matched")
+    lane.log(f"{lane.name}: positive control after the reindex: JMAP {o1['needle']} and IMAP "
+             f"UID {o1['needle_uid']}; the decoy never matched")
 
 
 def keyed_rebuild(lane, target):
@@ -1495,7 +1482,7 @@ def keyed_rebuild(lane, target):
     expect(full == [keys["needle"]], f"{lane.name}: {target}'s first served query returned "
            f"{full} instead of the recorded message")
     (ids, _), _ = lane.mail.served(target, target, PROBE, lane.args.rebuild_bound, target)
-    expect(ids == [keys["needle"]], f"{lane.name}: {target}'s domain-label query returned "
+    expect(ids == [keys["needle"]], f"{lane.name}: {target}'s probe query returned "
            f"{ids} instead of the recorded message")
     state = lane.mail.email_state(target, target)
     name, result = lane.mail.changes(target, target, keys["email_state"])
@@ -1567,7 +1554,7 @@ def lane_gate(lane):
     lane.start()
     baseline_probe(lane)
     reindex(lane, (O1, K2))
-    new_term_match(lane)
+    positive_control(lane)
     lane.stop()
     expect_reset(lane, lane.inspect(), K2)
     lane.log(f"{lane.name}: offline: K2's field 152 and version 1 links are gone")
@@ -1611,7 +1598,7 @@ def lane_cutover(lane):
     lane.start(STALWART_CONVERT_LEGACY_VACATION="apply",
                STALWART_UPDATE_ROLE_PERMISSIONS="true")
     reindex(lane, (O1, K1, K2))
-    new_term_match(lane)
+    positive_control(lane)
     lane.stop()
     inspection = lane.inspect()
     expect_reset(lane, inspection, K1)
@@ -1660,10 +1647,6 @@ def main(argv=None):
     parser.add_argument("--candidate-sha256")
     parser.add_argument("--candidate-source")
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
-    parser.add_argument("--diagnostic-probe", action="store_true",
-                        help="Record the domain-label probe instead of requiring it to be "
-                             "empty before the reindex; the run then ends DIAGNOSTIC (status "
-                             f"{DIAGNOSTIC_EXIT}), never PASSED")
     args = parser.parse_args(argv)
     for name in ("hold", "page_size", "task_bound", "drain_bound", "drain_rounds",
                  "rebuild_bound", "timeout"):

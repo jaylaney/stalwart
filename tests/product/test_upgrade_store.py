@@ -529,21 +529,57 @@ class FixtureTests(unittest.TestCase):
             with self.subTest(path=path), self.assertRaises(GateError):
                 upgrade_store.validate_fixture(record)
 
-    def test_an_old_probe_that_matched_fails(self):
+    def test_an_old_probe_that_matched_is_an_observation(self):
         record = fixture_record()
         record["o1"]["probe_old"] = ["m1"]
-        with self.assertRaises(GateError):
-            upgrade_store.validate_fixture(record)
-
-    def test_a_diagnostic_run_records_a_matching_probe(self):
-        record = fixture_record()
-        record["o1"]["probe_old"] = ["m1"]
-        record["diagnostic_probe"] = True
         upgrade_store.validate_fixture(record)
-        self.assertEqual(upgrade_store.verdict(record, failed=False),
-                         (upgrade_store.DIAGNOSTIC_EXIT, "DIAGNOSTIC"))
-        self.assertEqual(upgrade_store.verdict(fixture_record(), failed=False), (0, "PASSED"))
+
+    def test_a_malformed_old_probe_fails(self):
+        for value in ("m1", {"m1": 1}, [1]):
+            record = fixture_record()
+            record["o1"]["probe_old"] = value
+            with self.subTest(value=value), self.assertRaises(GateError):
+                upgrade_store.validate_fixture(record)
+
+    def test_a_run_ends_passed_or_failed(self):
+        record = fixture_record()
+        record["o1"]["probe_old"] = ["m1"]
+        self.assertEqual(upgrade_store.verdict(record, failed=False), (0, "PASSED"))
         self.assertEqual(upgrade_store.verdict(record, failed=True), (1, "FAILED"))
+        self.assertFalse(hasattr(upgrade_store, "DIAGNOSTIC_EXIT"))
+
+    def test_the_gate_baseline_probe_is_recorded_not_required(self):
+        for found in ([], ["m1"]):
+            lane = BaselineLane(found)
+            with self.subTest(found=found):
+                upgrade_store.baseline_probe(lane)
+                self.assertEqual(lane.record["observations"]["gate baseline probe"], found)
+
+    def test_an_unavailable_baseline_probe_fails(self):
+        with self.assertRaises(GateError):
+            upgrade_store.baseline_probe(BaselineLane(None))
+
+
+class BaselineMail:
+    def __init__(self, found):
+        self.found = found
+
+    def query(self, actor, target, condition):
+        return None if self.found is None else (self.found, "state")
+
+
+class BaselineLane:
+    """A lane whose O1 probe answers a fixed result."""
+
+    name = "gate"
+
+    def __init__(self, found):
+        self.record = {}
+        self.lines = []
+        self.mail = BaselineMail(found)
+
+    def log(self, line):
+        self.lines.append(line)
 
 
 class QuiesceTests(unittest.TestCase):
