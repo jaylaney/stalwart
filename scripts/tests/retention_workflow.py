@@ -31,8 +31,19 @@ REPORTS = "$GATES/reports"
 REPORT_INPUTS_OK = "(steps.collect.outputs.code == '0' || steps.collect.outputs.code == '1')"
 READ_ONLY = {"contents": "read"}
 READ_ACTIONS = {**READ_ONLY, "actions": "read"}
+# The manual dispatch's optional candidate inputs (the 1.2.3 upgrade's Task 11 part D), exactly:
+# ci_candidate.py's `inputs` reads them, and retention runs ignore them.
+DISPATCH_INPUTS = {
+    "candidate-sha": "Expected candidate commit, the full SHA this run checks out",
+    "release-run-id": "product-build.yml run id of the release artifact",
+    "release-artifact-id": "Artifact id of the release artifact in that run",
+    "release-sha256": "Expected raw SHA-256 of the artifact's stalwart binary",
+}
 RETENTION_TRIGGERS = {
-    "workflow_dispatch": None,
+    "workflow_dispatch": {"inputs": {
+        name: {"description": description, "required": "false", "type": "string"}
+        for name, description in DISPATCH_INPUTS.items()
+    }},
     "schedule": [{"cron": "0 7 * * 1"}],
 }
 
