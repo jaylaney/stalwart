@@ -55,7 +55,7 @@ COVERAGE_SHARDS = {
 }
 # Kept separate from the historical capture/net environment; no arbitrary extras are allowed.
 JOB_DIAGNOSTIC_ENV = {"zero-access": {"RUST_BACKTRACE": "1"}}
-SPAM_URL = ("https://github.com/stalwartlabs/spam-filter/releases/download/v3.0.4/"
+SPAM_URL = ("https://github.com/stalwartlabs/spam-filter/releases/download/v3.0.5/"
             "spam-filter-rules.json.gz")
 # The workspace unit step's features: test.yml's workflow-level variable, which the gates job's
 # listing capture reads from its environment too.

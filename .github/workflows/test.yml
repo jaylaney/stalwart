@@ -38,11 +38,13 @@ env:
   # test_mode and enterprise features of tests/Cargo.toml's dev-dependencies,
   # its rocks and sqlite stores, and dns-update's test_provider (common's test
   # build needs it); smtp/test_mode also turns on mail-auth's test feature.
-  # Re-derived for 1.0 (the upgrade outcome note, "UNIT_TEST_FEATURES for
-  # 1.0"): no 1.0 crate has coordinator, dav-proto, directory, http_proto,
-  # imap, managesieve or pop3 test_mode. http's features cannot be listed
-  # here (1.0's telemetry crate depends on the crates.io http crate, which
-  # has no such features), so http's unit tests run in their own step. After
+  # Re-derived for 1.2.3 (the 1.2.3 upgrade outcome note, Task 10): the list
+  # is every workspace-member feature that a tests/Cargo.toml dev-dependency
+  # or default feature turns on, less http's (calcard/rkyv is always on
+  # through common), plus dns-update/test_provider. No crate has coordinator, dav-proto, directory,
+  # http_proto, imap, managesieve or pop3 test_mode. http's features cannot
+  # be listed here (the crates.io http crate in the graph has no such
+  # features), so http's unit tests run in their own step. After
   # a change to tests/Cargo.toml, compare the step's `-- --list` with
   # `cargo test --workspace --lib --bins -- --list` (less the tests, scim and
   # scim-proto binaries) and update the list.
@@ -131,7 +133,7 @@ jobs:
         # upstream's developer machine (file:///Users/me/code/spam-filter/...),
         # the UpdateRules task fails three times and stays in the queue as
         # Failed, and the test waits for it forever. The URL pins a rules
-        # release (v3.0.4); raise it deliberately. Five SMTP tests are timing-flaky
+        # release (v3.0.5); raise it deliberately. Five SMTP tests are timing-flaky
         # when the whole filter runs in parallel (dkim2_dsn_is_signed, lmtp_delivery,
         # manage_reports, and at 1.0 antispam and dkim2_all_disclosed) and
         # pass when rerun by name. The step reruns the
@@ -161,7 +163,7 @@ jobs:
           # shellcheck disable=SC2086
           cargo test -p tests -- --exact --nocapture $failed
         env:
-          SPAM_RULES_URL: https://github.com/stalwartlabs/spam-filter/releases/download/v3.0.4/spam-filter-rules.json.gz
+          SPAM_RULES_URL: https://github.com/stalwartlabs/spam-filter/releases/download/v3.0.5/spam-filter-rules.json.gz
 
       - name: IMAP Tests
         if: ${{ !cancelled() }}

@@ -779,9 +779,9 @@ class WorkflowTests(unittest.TestCase):
                                "          BLOB_STORE: FileSystem\n          ZA_ONLY: setup\n")
         self.assertReports(problems, "filesystem blob store", "ZA_ONLY")
         problems = self.edited("SPAM_RULES_URL: https://github.com/stalwartlabs/spam-filter/"
-                               "releases/download/v3.0.4/",
+                               "releases/download/v3.0.5/",
                                "SPAM_RULES_URL: https://github.com/stalwartlabs/spam-filter/"
-                               "releases/download/v3.0.3/")
+                               "releases/download/v3.0.4/")
         self.assertReports(problems, "'SMTP Tests'", "SPAM_RULES_URL")
         problems = self.edited("    timeout-minutes: 240\n\n    env:\n      STORE: RocksDb\n",
                                "    timeout-minutes: 240\n\n    env:\n      STORE: Sqlite\n")
