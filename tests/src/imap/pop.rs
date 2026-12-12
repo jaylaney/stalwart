@@ -69,11 +69,12 @@ pub async fn test(test: &TestServer) {
     let mut pop3 = Pop3Connection::connect().await;
     pop3.authenticate(account.name(), account.secret()).await;
 
-    // STAT
+    // STAT. v1.2.x's DATA stage adds a Return-Path header to these LMTP
+    // deliveries (33 bytes each: 203 + 33 = 236 per message).
     pop3.send("STAT").await;
     pop3.assert_read(ResponseType::Ok)
         .await
-        .assert_contains("+OK 3 609");
+        .assert_contains("+OK 3 708");
 
     // UTF8
     pop3.send("UTF8").await;
@@ -84,13 +85,13 @@ pub async fn test(test: &TestServer) {
     pop3.assert_read(ResponseType::Multiline)
         .await
         .assert_contains("+OK 3 messages")
-        .assert_contains("1 203")
-        .assert_contains("2 203")
-        .assert_contains("3 203");
+        .assert_contains("1 236")
+        .assert_contains("2 236")
+        .assert_contains("3 236");
     pop3.send("LIST 2").await;
     pop3.assert_read(ResponseType::Ok)
         .await
-        .assert_contains("+OK 2 203");
+        .assert_contains("+OK 2 236");
 
     // UIDL
     pop3.send("UIDL").await;
@@ -109,13 +110,13 @@ pub async fn test(test: &TestServer) {
     pop3.send("RETR 1").await;
     pop3.assert_read(ResponseType::Multiline)
         .await
-        .assert_contains("+OK 203 octets")
+        .assert_contains("+OK 236 octets")
         .assert_contains("I'm going to need those TPS 0 reports ASAP.")
         .assert_contains("So, if you could do that, that'd be great.");
     pop3.send("RETR 3").await;
     pop3.assert_read(ResponseType::Multiline)
         .await
-        .assert_contains("+OK 203 octets")
+        .assert_contains("+OK 236 octets")
         .assert_contains("I'm going to need those TPS 2 reports ASAP.")
         .assert_contains("So, if you could do that, that'd be great.");
     pop3.send("RETR 4").await;
@@ -142,7 +143,7 @@ pub async fn test(test: &TestServer) {
     pop3.send("TOP 3 100").await;
     pop3.assert_read(ResponseType::Multiline)
         .await
-        .assert_contains("+OK 203 octets")
+        .assert_contains("+OK 236 octets")
         .assert_contains("Subject: TPS Report 2")
         .assert_contains("I'm going to need those TPS 2 reports ASAP.")
         .assert_contains("So, if you could do that, that'd be great.");
@@ -162,7 +163,7 @@ pub async fn test(test: &TestServer) {
     pop3.send("STAT").await;
     pop3.assert_read(ResponseType::Ok)
         .await
-        .assert_contains("+OK 3 609");
+        .assert_contains("+OK 3 708");
 
     // DELE + QUIT (should delete messages)
     pop3.send("DELE 2").await;
@@ -174,7 +175,7 @@ pub async fn test(test: &TestServer) {
     pop3.send("STAT").await;
     pop3.assert_read(ResponseType::Ok)
         .await
-        .assert_contains("+OK 2 406");
+        .assert_contains("+OK 2 472");
     pop3.send("TOP 1 4").await;
     pop3.assert_read(ResponseType::Multiline)
         .await

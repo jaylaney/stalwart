@@ -6,7 +6,399 @@ The inherited [CHANGELOG.md](CHANGELOG.md) records upstream Stalwart history.
 
 ## Unreleased
 
-## 0.4.0-beta.1 — 2026-11-21
+Nothing beyond the `0.5.0-beta.1` candidate below.
+
+## 0.5.0-beta.1 — candidate, not yet published
+
+Tag on publication: `fork-v0.5.0-beta.1`. A prerelease candidate that moves the fork from upstream
+Stalwart `v1.0.3` to `v1.2.3` and supports a direct in-place upgrade of a store written by
+`0.4.0-beta.1`. Its date, source commit and verification results are added at publication. Until
+the two-binary upgrade test and the candidate's final qualification have run, the upgrade below is
+specified but **its compatibility is pending**, and no claim of general client or production
+readiness is made.
+
+### Provenance
+
+- Fork source: the commit the tag `fork-v0.5.0-beta.1` will name. The published release notes and
+  the shipped `stalwart.provenance.json` record the full commit.
+- Fully integrated upstream base: Stalwart `v1.2.3`, commit
+  `a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e`, merged through the `v1.1.1` checkpoint
+  (`3adead91f3c87e7415b58c9ed8e6ec05a5dda521`) and including `v1.1.0` to `v1.2.2`; see the
+  [upstream changelog](CHANGELOG.md). Pinned in `fork-release.toml` and in the verifier's
+  `PINNED_UPSTREAM_TAGS`. Internal crates and numeric compatibility checks follow `1.2.3`; the
+  fork-owned `vault` crate keeps `0.16.25`.
+- No additional upstream backports.
+- `--version` prints
+  `Stalwart Server fork v0.5.0-beta.1 (upstream v1.2.3 a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e; source <commit>; clean)`.
+- The upgrade's [outcome note](docs/superpowers/plans/2026-12-07-stalwart-1.2.3-upgrade-outcome.md)
+  records the merge, the decisions, the reviews and the test evidence.
+
+### Supported upgrade source
+
+The one supported source is a store written by `0.4.0-beta.1` (upstream `v1.0.3`), OSS edition,
+on a single RocksDB node. The store schema version is unchanged (base 7 with the OSS flag), and
+the fork's stored fields (150 to 153) and log classes do not collide with upstream's new ones, so
+the candidate opens such a store without a conversion step beyond the two below (vacation
+responses and search indexes). Earlier releases, the enterprise edition, other store backends and
+clusters are not supported sources for this release; each would need its own evidence. Fresh
+stores are supported.
+
+**Compatibility is pending.** The direct upgrade is to be proven by a two-binary test (the
+`0.4.0-beta.1` artifact writes a seeded store, this candidate opens it) and by the candidate's
+final qualification. Until both report, treat the upgrade as untested.
+
+### Before the upgrade
+
+- **Back up first.** Stop the server and take a complete snapshot of the database, the blob store
+  and the configuration; wait until the snapshot has completed before any start of the new
+  binary, recovery mode included, since a start can write registry defaults. Keep the matching
+  `0.4.0-beta.1` binary and configuration with it.
+- **Hold traffic.** Keep inbound mail and client traffic held from the stop until the vacation
+  conversion and the ordinary-account reindex below have finished.
+
+### Cutover
+
+Follow these steps in order. The sections below give the detail of each.
+
+1. While `0.4.0-beta.1` still serves production, run the vacation `check` with the candidate on a
+   restored copy of a production snapshot, resolve each conflict on production, and repeat on a
+   fresh copy until `check` exits zero (vacation steps 1 and 2).
+2. Hold inbound mail and client traffic, stop every node, take the complete snapshot and wait
+   until it has completed (Before the upgrade). Keep the `0.4.0-beta.1` binary and configuration
+   with it.
+3. If your deployment provisions through recovery mode, do it now, with the hold in place.
+   Recovery mode ignores `STALWART_CONVERT_LEGACY_VACATION` and does not apply
+   `STALWART_UPDATE_ROLE_PERMISSIONS`, so neither belongs on that start.
+4. Make the first normal start one node with both `STALWART_CONVERT_LEGACY_VACATION=apply` and
+   `STALWART_UPDATE_ROLE_PERMISSIONS=true` (vacation step 3, Default roles). If `apply` refuses
+   to start, restore the snapshot as vacation step 3 says. Start any other node after it, without
+   either variable. Then add the masked-address permissions, which the role update does not add,
+   to the default user, group and administrator roles (Default roles).
+5. Reindex ordinary accounts' mail and wait until the index queue reports `total` 0 (Search after
+   the upgrade). Key accounts need no step.
+6. Remove both variables from the service's environment.
+7. Complete the other actions below that apply and run your local checks through your test path.
+   If verification fails, restore the completed snapshot with `0.4.0-beta.1` and its
+   configuration (Rollback).
+8. Record an explicit decision to reopen traffic, then reopen it. From then on prefer a forward
+   fix to a restore (Rollback).
+
+### Operator actions
+
+Vacation responses after the upgrade to Stalwart 1.2.3. 0.4.0-beta.1 kept each account's
+vacation response as a Sieve script named `vacation`; 1.2.3 keeps it in the account's managed
+Sieve script. Until it is converted, a vacation response set under 0.4.0-beta.1 keeps answering
+mail while `VacationResponse/get` and clients show the default settings, and a client's change
+creates a second responder. The conversion runs at startup, once, under the environment variable
+`STALWART_CONVERT_LEGACY_VACATION`. It accepts the scripts 0.4.0-beta.1's writer produced. A
+text-only response last saved under 0.2.0-beta.1 or 0.3.0-beta.1 converts too, but one with an
+HTML body last saved under those releases reports `source_mismatch` (their mail builder wrote one
+more line break); its remedy is in the table below.
+1. On a restored copy of the production store, start the 1.2.3 server once with
+   `STALWART_CONVERT_LEGACY_VACATION=check`. It scans every account without writing, prints one
+   line per conflict (`legacy vacation conflict: account <id> script <id> kind <kind>`) and a
+   summary, and exits: zero when every account converts, nonzero on a conflict or a failure.
+2. Resolve each conflict through JMAP (the table below) on production while 0.4.0-beta.1 still
+   serves it, before any 1.2.3 start on the production store (after one, see step 3): a fix made
+   on the restored copy does not reach production, and a 1.2.3 start without the variable serves
+   mail before the conversion (see the last paragraph). Then restore a new copy and check again,
+   until `check` exits zero (a run that ends in `SIGABRT` instead: see Known limits).
+3. Stop every node, hold inbound mail and client traffic, and wait for the completed snapshot
+   (Cutover, step 2). Start one 1.2.3 node with `STALWART_CONVERT_LEGACY_VACATION=apply` (and
+   `STALWART_UPDATE_ROLE_PERMISSIONS=true`, Cutover step 4). It repeats the scan over every
+   account, then converts every account, each in one transaction, and continues starting. An
+   enabled response stays enabled, a disabled one stays disabled, and the five settings read back
+   unchanged. Start the other nodes after it, without the variable: the conversion does not
+   notify other nodes. On any conflict it refuses to start (nonzero exit) and writes no
+   conversion, but the start has already made the writes every start makes: missing registry
+   defaults, and the role update when `STALWART_UPDATE_ROLE_PERMISSIONS` is set. Do not run
+   `0.4.0-beta.1` on that store. Restore the completed snapshot with `0.4.0-beta.1` and its
+   configuration, resolve the conflict there, run `check` again with the candidate on a fresh
+   restored copy, and repeat the cutover.
+4. Remove the variable from the service's environment, so later starts skip the scan (Cutover,
+   step 6).
+
+If `apply` fails after a clean scan (`legacy vacation apply: conversion failure on account <id>`,
+nonzero exit), the accounts before that one are converted and its summary line gives their count.
+Starting again with `apply` is safe: converted accounts scan clean, and the rest convert.
+`read failure` means the scan failed and nothing was written.
+
+| Kind | Meaning | Remedy |
+| --- | --- | --- |
+| `multiple_legacy` | Several scripts carry vacation settings; the receipt names a second one | Destroy the extra script, or re-create it under another name if it is the user's |
+| `repurposed` | The marked script was renamed, or a lower-numbered script took the name `vacation` | Destroy the marked script, or rename the other script |
+| `missing_source` | The script's source is missing from the blob store | Destroy the script |
+| `source_mismatch` | The script is not what 0.4.0-beta.1 wrote for its settings: edited since, an HTML response saved under an earlier release, or the user's own script named `vacation` adopted when the response was only switched on or off | The user's own script: keep its content and re-create it under another name. Otherwise destroy it |
+| `unrepresentable` | The managed script cannot hold the settings unchanged (for example, a subject with a line break) | Destroy the script |
+| `unreadable_destination` | The managed script exists and cannot be read | Destroy the managed script (its rules are lost), or destroy the `vacation` script |
+| `existing_managed_vacation` | A 1.2.3 client already set a vacation response in the managed script | Destroy the `vacation` script |
+| `dormant_rules` | The response is on, and switching to the managed script would start its inactive rules or sender lists | Clear those rules and lists, or switch the response off (it then converts off) |
+| `included_legacy` | A script the active one reaches includes the `vacation` script | Remove the include, or destroy the `vacation` script |
+| `included_managed` | A script the active one reaches includes `managed`, which the conversion would create | Remove the include |
+| `unsafe_include` | An include the active script reaches has a computed name, names a script that is gone, or cannot be decoded | Replace it with a literal name, or remove it |
+| `uncompilable_script` | The active script, or one it reaches, no longer compiles | Fix or destroy that script, or deactivate it |
+
+Destroy scripts with `SieveScript/set` destroy: an update keeps the vacation settings archived
+with the script, so editing or renaming it does not clear a conflict. Where a remedy destroys the
+`vacation` script, the user sets the response again after the upgrade.
+
+The output names counts, account and script ids and fixed conflict kinds only, never a response's
+text, subject, addresses or dates. A sender already answered before the conversion may be
+answered once more (at most once) because the responder is rewritten; repeats after that, and
+mail from new senders after their first reply, are suppressed as before. Make the `apply` start the first 1.2.3
+start that serves mail (Cutover, step 4): a responder that answers mail on 1.2.3 before it is converted is
+recompiled on first use only if its stored program no longer loads (a change of the Sieve program
+format), and that recompile would allow each sender it already answered one more reply before
+the conversion's own. Bootstrap and recovery mode ignore the variable. Accounts with zero-access keys
+convert the same way, as vacation responses are stored unencrypted.
+
+Check mode and startup writes: `check` itself writes nothing, but the start that runs it does what
+every start does before the scan: it inserts any missing registry defaults and, on a store without
+one, writes the schema marker. Run `check` only on a disposable restored copy, never on the
+production store.
+
+Search after the upgrade to Stalwart 1.2.3. On the internal search store, which the product uses,
+address terms do not change: the released fork already split an address into its labels, so a
+search for a part of an address (such as `from: example` for `alerts@mx.example.net`) finds the
+message before and after the upgrade. 1.2's partial-address matching is a change for the
+PostgreSQL and Elasticsearch search stores. A Message-ID header search matches the identifier
+with or without angle brackets; this is decided when the query runs, so it also applies to mail
+indexed before the upgrade. On the internal search store a Message-ID search matches the
+identifier's words rather than the whole string, so a part of an identifier also finds the
+message; key accounts always match this way. External search backends (ElasticSearch,
+MeiliSearch, a SQL full-text store) compare an ordinary account's whole identifier. An impossible
+Date header (such as 31 February) leaves the sent date unset, so sent-date searches fall back to
+the arrival time (below for mail delivered before the upgrade).
+- **Key accounts** need no operator step. Their sealed search index now carries manifest version 2.
+  The first mail request that holds the account's keys finds the 0.4.0-beta.1 index (version 1),
+  rebuilds it under 1.2.3's rules and removes the old index blobs. The rebuild is needed because
+  1.2.3's thread scan drops an impossible sent date, and the sealed index carries each message's
+  sent date in its threading fields. Until the rebuild's passes finish, content searches answer
+  "unavailable", and clients resync once (`cannotCalculateChanges`). Deleting the account, or
+  running its reindex task, before that request cleans up the old index without the keys.
+- **Ordinary accounts** are reindexed as a required step of the cutover. The reindex rebuilds each
+  account's index under 1.2.3's indexer, and its drained index queue is the evidence the cutover
+  checks. On the internal search store it changes no address, Message-ID or date term; the
+  indexer's code that changed is the PDF attachment text extractor (upstream's limits for crafted
+  PDFs). Keep inbound mail and client traffic held, then (Cutover, step 5):
+  1. Submit the per-account reindex task (`x:Task/set` creating an `AccountMaintenance` task with
+     `maintenanceType` `reindex`) for each account, and record each returned task id.
+  2. Wait until every submitted task has finished. A finished maintenance task disappears from
+     the task registry (`x:Task/get` answers `notFound` for its id); there is no "completed"
+     status. A task that is still pending, running, retrying or failed has not finished.
+  3. Page through `x:IndexQueueStatus/query` with `index` `email`. A partition reported
+     `failed` retries with backoff and never finishes on its own: find the cause, fix it, then
+     reset the partition with `x:IndexQueueStatus/set` (status `Running`) and keep waiting.
+  4. Finish when a fresh query with `calculateTotal: true` answers `total` 0. Mail delivered or
+     changed while you check queues new index work, which is why traffic stays held until then.
+
+  Mail delivered after the upgrade is indexed under 1.2.3's rules either way. On mail delivered
+  before the upgrade the sent-date rule differs by account type. An ordinary account's sent date
+  is stored at delivery, so its old mail keeps the date the old release stored, even after
+  reindexing.
+  A key account's sent date is derived when its index is rebuilt, so once the rebuild has run,
+  its old mail whose Date header is impossible (such as 31 February) takes the arrival-time
+  fallback; old mail with a valid Date keeps its sent date.
+- **Rollback.** Once the candidate has started, rollback means restoring the completed
+  pre-upgrade snapshot together with the matching 0.4.0-beta.1 binary and configuration. Running
+  a 0.4.0-beta.1 binary on a store that 1.2.3 has written is not a rollback:
+  - A key account whose index 1.2.3 rebuilt (version 2) cannot read its mail under the old
+    binary. The old binary reads version 2 as a newer format and never rebuilds it, so every
+    request that needs the validated index is refused: JMAP `Email/get`, `Email/query`,
+    `Email/changes`, `Thread/get`, `Mailbox/get`, `SearchSnippet/get`, `Blob/get` and the
+    `EmailSubmission` methods, and IMAP `FETCH` and `SEARCH` (`NO [UNAVAILABLE]`).
+  - The emergency remedy is the per-account reindex task run under the old binary for each such
+    account. It resets the index without the keys, and the next request that holds the keys
+    rebuilds it as version 1.
+  - A cluster that mixes 0.4.0-beta.1 and 1.2.3 nodes is unsupported.
+
+Other actions:
+
+- **Default roles.** Upstream 1.1 and 1.2 add permissions that default roles created earlier lack
+  (passkeys `sysPasskey*`; mail rules `sysMailRule*`; junk e-mail lists `sysBlockedSender*` and
+  `sysSafeSender*`; calendar settings `sysCalendarSettings*`). Set
+  `STALWART_UPDATE_ROLE_PERMISSIONS=true` on the `apply` start (Cutover, step 4; a recovery-mode
+  start does not apply it), or add them with the recovery administrator, and remove the variable
+  afterwards. Review custom roles separately, in particular `SysQueuedMessageGet` and
+  `FetchAnyBlob`, which reads any blob and is equivalent to operator access to message content.
+  The role update does not add `sysMaskedEmailGet`, `sysMaskedEmailCreate`,
+  `sysMaskedEmailUpdate`, `sysMaskedEmailDestroy` and `sysMaskedEmailQuery` to the roles a
+  `0.4.0-beta.1` store already holds: they were enterprise-only before upstream 1.1.1, so those
+  roles never held them, and the update adds only permissions introduced after 1.0.0. A fresh
+  1.2.3 store gives the five to its default user, group and administrator roles, so add them to
+  the same roles after the role-update start (Cutover, step 4) for the upgraded store to match;
+  leave them out only if no ordinary account should use masked addresses. As an administrator:
+  read `defaultUserRoleIds`, `defaultGroupRoleIds` and `defaultAdminRoleIds` with
+  `x:Authentication/get` (id `singleton`); read each of those roles with `x:Role/get`; add the five
+  names with the value `true` to its `enabledPermissions` and write the whole map back with
+  `x:Role/set` (`update`); then read the roles again and check that each holds the five. Add them
+  to any custom role that should have them the same way. Key accounts are refused masked
+  addresses either way.
+- **WebUI.** Upgrade the WebUI to a version compatible with upstream 1.2 (upstream 1.2.0 names
+  2.1.1) and check sign-in.
+- **Spam-filter rules.** Run a `SpamFilterMaintenance` task with `maintenanceType` `updateRules`
+  to install rules 3.0.5 or later, which score the new QR-code tags (upstream 1.2.2).
+- **SMTP relay credentials.** Upstream 1.2.2 does not carry over relay routes' `authUsername` and
+  `authSecret`. Enter them again in the route's new `auth` setting (`auth.@type` `Basic`,
+  `auth.username`, `auth.secret`).
+- **Renamed setting.** Upstream 1.2.3 renames `archiveDeletedItemsFor` to `archiveDeletedEmailsFor`;
+  stored settings are kept, but deployment JSON that uses the old name must be updated.
+- **Online backups.** Upstream 1.2.2 adds scheduled online backups. Read back `backupTarget` after
+  the upgrade; it should be `Disabled`, the default, unless you mean to enable it.
+- **ACME contacts.** From upstream 1.2.0 each entry of a list setting is checked against the
+  setting's rules, so an ACME provider's `contact` takes plain addresses (`admin@example.org`);
+  the server adds `mailto:` itself. A provider saved under `0.4.0-beta.1` with `mailto:` entries
+  keeps renewing, but an edit that sets such an entry is refused ("Invalid email address"): write
+  the addresses without `mailto:`.
+- **Resource accounts.** Upstream 1.2 adds room and equipment accounts with booking and delegates.
+  They are ordinary accounts: setup refuses to enrol one as a key account (`setup-token` answers
+  409 `not a user account`), and an existing account cannot be converted to a resource
+  (`x:Account/set` answers `invalidProperties` on `@type`, "Cannot change the type of an existing
+  account.").
+- **Tell key-account users** that a calendar colour they set over CalDAV under `0.4.0-beta.1` is
+  not carried over; they set it again after the upgrade.
+- **Provider-specific notes.** Upstream's [changelog](CHANGELOG.md) also lists notes that apply
+  only to some providers; for example, from 1.1.1 an existing Netcup DNS provider entry needs its
+  CloudDNS API key in the new `apiKey` field.
+- **Outbound lookups.** Upstream's default ASN and GeoIP settings download location databases from
+  `github.com/sapics/ip-location-db` at every start and every 24 hours, which tells GitHub the
+  server's IP address and user agent. The fork keeps upstream's default. To avoid it, set the
+  `x:Asn` setting to `Disabled` or point its URLs at local `file://` copies.
+
+Operator note: if `setup-token` stops after writing its pending record (a crash, or its
+`setup-token cleanup incomplete, retry` answer), an account that also holds a password can keep a
+pending record without a marker. Until it is withdrawn, the account is treated as a zero-access
+account for passkey sign-in and registration, masked-address changes and invitations to its masked
+addresses. Run `setup-token` for the account again: it answers a 409 (usually `account already has
+credentials`, or an earlier data blocker) and withdraws the stale record.
+
+### Authentication and session changes
+
+- **A credential change ends open sessions.** A key account's open IMAP, POP3, ManageSieve, SMTP
+  AUTH, WebSocket and EventSource sessions end at their next command, request or push once the
+  credential they logged in with is no longer valid: a password change, a second-factor change or
+  a recovery ends the sessions opened with the password; revoking an app password ends that app
+  password's sessions, while the password's sessions and other app passwords' stay; a browser
+  token's sessions end at its expiry, at its grant's revocation and at any of the password
+  changes above. IMAP
+  answers `* BYE`, SMTP `421`, ManageSieve `NO` then closes, POP3 closes, and a WebSocket closes
+  with code 1008. Setting a key account up ends the sessions it had while it was ordinary,
+  master-user and impersonated sessions included. A session also ends when its account's key
+  record cannot be read. Ordinary accounts follow upstream: a revoked grant or an expired app
+  password or API key ends the session, and an account change that leaves the permissions
+  unchanged renews it once.
+- **Traces stay quiet across a credential change.** From the moment an account's cached
+  credentials are invalidated until an open session has renewed, the session's raw input is traced
+  as `[redacted]`, for every account.
+- **Passkeys.** Ordinary accounts can register passkeys and sign in with them (upstream 1.1). Key
+  accounts cannot: `x:Passkey/registrationOptions` answers `forbidden`, a passkey create answers
+  `forbidden`, and a key account's passkey sign-in fails without issuing a grant. Setup refuses an
+  account that holds a passkey (`account already has credentials`).
+- **Masked addresses** (open source from upstream 1.1.1) are refused for key accounts
+  (`x:MaskedEmail/set` answers `forbidden`), and setup refuses an account that holds one
+  (`account already holds masked addresses`).
+- **Working hours** (upstream 1.2) are refused for key accounts: `x:CalendarSettings/set`
+  answers `forbidden`, a CalDAV `calendar-availability` PROPPATCH answers 403, and setup refuses an
+  account that saved some (`account already holds working hours`). A key account's free/busy
+  answers 3.7 and contributes no periods (issue #110).
+- **MDN** (upstream 1.2): `MDN/send` and `MDN/parse` answer `forbidden` for a key account, or an
+  account being set up, as caller or as the request's account, and the session and
+  `Principal/get` do not offer the MDN capability to it.
+- **Device-code polling.** A malformed `device_code` now answers `invalid_grant` instead of
+  `expired_token`, for every account (upstream's check). A well-formed unknown device code still
+  answers `expired_token`, and a pending one `authorization_pending`.
+- **Self-registered OAuth clients** may request the full scope and use the device flow, as upstream
+  1.2 allows. The full scope carries the account's whole role, so key accounts should hold no
+  administrative or extra permissions. Device grants stay keyless for key accounts.
+
+Removing a passkey from an ordinary account triggers best-effort revocation of all the account's
+OAuth grants, including grants issued after signing in with a password or a different passkey.
+Apps using revoked grants will ask you to sign in again. If grant cleanup encounters a storage
+error, the server logs it and can still report that the passkey was removed. Any grants left in
+the store can remain usable.
+
+Ordinary accounts keep upstream's request-body tracing. With body tracing enabled, an ordinary
+account's password sent to `x:Passkey/registrationOptions` appears in `HttpEvent::RequestBody`,
+as `x:AccountPassword/set` already does. Key accounts' JMAP bodies stay untraced. (Project owner
+decision, 2026-12-07.)
+
+### Changes for every account
+
+The owner accepted these upstream changes for every account:
+
+- Free/busy is shared by default within a tenant (`shareFreeBusy`), over CalDAV scheduling and
+  JMAP `Principal/getAvailability`. Key accounts still answer 3.7 and contribute no periods.
+- Local delivery adds a `Return-Path` header (about 33 bytes), which counts toward quota.
+- A Sieve `reject` sends its notice only to a verified return path, so over LMTP it is silent by
+  default.
+- Cancelling an `EmailSubmission` already delivered to any recipient answers `cannotUnsend`.
+- An IMAP APPEND to INBOX no longer trains the spam classifier as ham; only Junk, `$Junk` and
+  `$NotJunk` train.
+- Vacation replies are base64-encoded.
+- `Email/import` and IMAP APPEND raise no `EmailDelivery` push; only delivery does.
+- IMAP: STARTTLS is refused after login; messages delivered while a mailbox is selected appear after
+  the next NOOP or command response; IDLE no longer follows `EXISTS` with `FETCH`.
+- JMAP: `/get` lists a repeated id once; `sentAt` is `null` for an impossible `Date` header or a
+  year outside 1900 to 3000; `shareWith` is `null` when nothing is shared; the session gains
+  `urn:ietf:params:jmap:mail:share` and `urn:ietf:params:jmap:mdn`; `SieveScript/set` errors use
+  RFC 9661's names; `ContactCard/parse` returns a list; a same-UID `CalendarEvent/set` competitor
+  of an ordinary account gets a method-level `serverUnavailable` (a key account's gets a
+  per-object `forbidden`).
+- CalDAV: OPTIONS advertises `calendar-availability` and `inbox-availability`; VAVAILABILITY and
+  AVAILABLE components are not storable in a calendar; `calendar-color` and `calendar-order` are
+  live per-user properties (on a key calendar the colour is sealed and the order is visible); a
+  delegate's REQUEST can be refused with `SenderIsNotOrganizer`; attendees with `RSVP=FALSE` are
+  invited, key organizers included.
+- The Sieve string limit defaults to 8192; the spam filter adds `HTML_IMAGE_ONLY`; a DSN's
+  delivery-status part is 7-bit.
+- POP3's NOOP, CAPA and QUIT skip the access check, so QUIT still commits deletions marked before a
+  credential change.
+
+### Upstream benefits
+
+Among upstream 1.1 to 1.2.3's changes (see the [upstream changelog](CHANGELOG.md)): open sessions
+end when their OAuth grant is revoked or their app password or API key expires; mailbox-sharing
+authorization fixes; concurrent thread merges no longer swap or drop messages; concurrent creates
+with the same calendar UID no longer store duplicates; pipelined IMAP FETCH no longer corrupts
+large literals; ordinary accounts gain passkeys, masked addresses, managed mail rules and sender
+lists, working hours and resource accounts; and JMAP blob downloads honour a single byte range.
+Microsoft Exchange protocols stay out of the product build.
+
+### Known limits
+
+- Key accounts do not support working hours, and a free/busy lookup of a key account by another
+  user returns no periods (issue #110).
+- A key account's open session is not woken by a credential change: an idle IMAP or POP3 session
+  keeps its keys in memory until its next command, wake or timeout, and serves nothing before it
+  renews (issue #111).
+- A key account's browser grant replayed without its secret is refused before rotation, so
+  upstream's replay revocation does not delete the grant; it stays until it expires or is revoked.
+- A key calendar colour set over CalDAV under `0.4.0-beta.1` is lost (above).
+- An early exit from startup (a refusal, a vacation `check`, a conflicting `apply`) can end in
+  `SIGABRT` instead of its exit status, about once in thirty runs: upstream's background
+  ASN/GeoIP download can still be running while the exit-time destructors run (aws-lc issue
+  #3818). A zero exit can be replaced by the abort, never the reverse: a clean `check` that ends
+  in `SIGABRT` printed its summary before it; run it again. A refused `apply` writes no
+  conversion, but the start has already made the writes every start makes (registry defaults,
+  and the role update when `STALWART_UPDATE_ROLE_PERMISSIONS` is set); the next step is a restore
+  (vacation step 3). A shutdown by SIGTERM is unaffected.
+
+### Rollback
+
+Once the candidate has started, rollback means restoring the completed pre-upgrade snapshot
+together with the matching `0.4.0-beta.1` binary and configuration, and loses every write since.
+The shared schema marker cannot tell an older binary that the store was written by a newer one,
+so running `0.4.0-beta.1` on a store this candidate wrote is not a rollback (the search entry
+above gives one effect). After real writes have been acknowledged, prefer a forward fix; a
+restore needs an explicit decision on the data it loses.
+
+### Verification and outstanding gates
+
+Recorded at publication. Pending now: the two-binary upgrade test on Linux, the candidate's final
+qualification and product build, native client verification, and the gates carried over from
+`0.4.0-beta.1`.
+
+## 0.4.0-beta.1 — 2026-11-22
 
 Immutable tag: `fork-v0.4.0-beta.1`; GitHub prerelease title `release-0.4.0-beta-1`. A limited
 prerelease that moves the fork to upstream Stalwart `v1.0.3` and adds release 7 (mail search and

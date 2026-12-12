@@ -707,6 +707,7 @@ impl ZaEventWriter<'_> {
                 next_alarms,
                 scheduled,
                 lease,
+                path_lease: None,
                 uid: uid.clone(),
                 contexts,
             },

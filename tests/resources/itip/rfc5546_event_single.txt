@@ -25,10 +25,10 @@ END:VCALENDAR
 
 > expect
 from: a@example.com
-to: b@example.com, c@example.com, d@example.com
+to: b@example.com, c@example.com, conf_big@example.com, d@example.com, e@example.com
 summary: invite
 summary.attendee: Participants([ItipParticipant { email: "a@example.com", name: None, is_organizer: true }, ItipParticipant { email: "b@example.com", name: Some("B"), is_organizer: false }, ItipParticipant { email: "c@example.com", name: Some("C"), is_organizer: false }, ItipParticipant { email: "conf_big@example.com", name: None, is_organizer: false }, ItipParticipant { email: "d@example.com", name: Some("Hal"), is_organizer: false }, ItipParticipant { email: "e@example.com", name: None, is_organizer: false }])
-summary.dtstart: Time(ItipTime { start: 867787200, tz_id: 32768, kind: DateTime })
+summary.dtstart: Time(ItipTime { start: 867787200, tz_id: 593, kind: DateTime })
 summary.summary: Text("Conference")
 BEGIN:VCALENDAR
 METHOD:REQUEST
@@ -115,7 +115,7 @@ from: b@example.com
 to: a@example.com
 summary: rsvp ACCEPTED
 summary.attendee: Participants([ItipParticipant { email: "a@example.com", name: None, is_organizer: true }, ItipParticipant { email: "b@example.com", name: Some("B"), is_organizer: false }, ItipParticipant { email: "c@example.com", name: Some("C"), is_organizer: false }, ItipParticipant { email: "conf_big@example.com", name: None, is_organizer: false }, ItipParticipant { email: "d@example.com", name: Some("Hal"), is_organizer: false }, ItipParticipant { email: "e@example.com", name: None, is_organizer: false }])
-summary.dtstart: Time(ItipTime { start: 867787200, tz_id: 32768, kind: DateTime })
+summary.dtstart: Time(ItipTime { start: 867787200, tz_id: 593, kind: DateTime })
 summary.summary: Text("Conference")
 BEGIN:VCALENDAR
 METHOD:REPLY
@@ -188,13 +188,13 @@ END:VCALENDAR
 
 > expect
 from: a@example.com
-to: b@example.com, c@example.com, d@example.com
+to: b@example.com, c@example.com, conf@example.com, d@example.com, e@example.com
 summary: update REQUEST
 summary.attendee: Participants([ItipParticipant { email: "a@example.com", name: None, is_organizer: true }, ItipParticipant { email: "b@example.com", name: None, is_organizer: false }, ItipParticipant { email: "c@example.com", name: None, is_organizer: false }, ItipParticipant { email: "conf@example.com", name: None, is_organizer: false }, ItipParticipant { email: "d@example.com", name: Some("Hal"), is_organizer: false }, ItipParticipant { email: "e@example.com", name: None, is_organizer: false }])
-summary.dtstart: Time(ItipTime { start: 867780000, tz_id: 32768, kind: DateTime })
+summary.dtstart: Time(ItipTime { start: 867780000, tz_id: 593, kind: DateTime })
 summary.summary: Text("Phone Conference")
 ~summary.attendee: Participants([ItipParticipant { email: "a@example.com", name: None, is_organizer: true }, ItipParticipant { email: "b@example.com", name: Some("B"), is_organizer: false }, ItipParticipant { email: "c@example.com", name: Some("C"), is_organizer: false }, ItipParticipant { email: "conf_big@example.com", name: None, is_organizer: false }, ItipParticipant { email: "d@example.com", name: Some("Hal"), is_organizer: false }, ItipParticipant { email: "e@example.com", name: None, is_organizer: false }])
-~summary.dtstart: Time(ItipTime { start: 867787200, tz_id: 32768, kind: DateTime })
+~summary.dtstart: Time(ItipTime { start: 867787200, tz_id: 593, kind: DateTime })
 ~summary.summary: Text("Conference")
 BEGIN:VCALENDAR
 METHOD:REQUEST
@@ -215,6 +215,28 @@ ATTENDEE;RSVP=TRUE;CUTYPE=INDIVIDUAL;PARTSTAT=NEEDS-ACTION:mailto:b@example
  .com
 ATTENDEE;RSVP=TRUE;CUTYPE=INDIVIDUAL;PARTSTAT=NEEDS-ACTION:mailto:c@example
  .com
+ORGANIZER:mailto:a@example.com
+UID:calsrv.example.com-873970198738777@example.com
+DTSTAMP:0
+SEQUENCE:1
+END:VEVENT
+END:VCALENDAR
+================================
+from: a@example.com
+to: conf_big@example.com
+summary: cancel
+summary.attendee: Participants([ItipParticipant { email: "a@example.com", name: None, is_organizer: true }, ItipParticipant { email: "b@example.com", name: None, is_organizer: false }, ItipParticipant { email: "c@example.com", name: None, is_organizer: false }, ItipParticipant { email: "conf@example.com", name: None, is_organizer: false }, ItipParticipant { email: "d@example.com", name: Some("Hal"), is_organizer: false }, ItipParticipant { email: "e@example.com", name: None, is_organizer: false }])
+summary.dtstart: Time(ItipTime { start: 867780000, tz_id: 593, kind: DateTime })
+summary.summary: Text("Phone Conference")
+BEGIN:VCALENDAR
+METHOD:CANCEL
+PRODID:-//Stalwart Labs LLC//Stalwart Server//EN
+VERSION:2.0
+BEGIN:VEVENT
+SUMMARY:Conference
+DTEND:19970701T2100000Z
+DTSTART:19970701T200000Z
+ATTENDEE;RSVP=FALSE;CUTYPE=ROOM:conf_big@example.com
 ORGANIZER:mailto:a@example.com
 UID:calsrv.example.com-873970198738777@example.com
 DTSTAMP:0
@@ -283,7 +305,7 @@ from: c@example.com
 to: a@example.com
 summary: rsvp DELEGATED
 summary.attendee: Participants([ItipParticipant { email: "a@example.com", name: None, is_organizer: true }, ItipParticipant { email: "b@example.com", name: None, is_organizer: false }, ItipParticipant { email: "c@example.com", name: None, is_organizer: false }, ItipParticipant { email: "conf@example.com", name: None, is_organizer: false }, ItipParticipant { email: "d@example.com", name: Some("Hal"), is_organizer: false }, ItipParticipant { email: "e@example.com", name: None, is_organizer: false }])
-summary.dtstart: Time(ItipTime { start: 867780000, tz_id: 32768, kind: DateTime })
+summary.dtstart: Time(ItipTime { start: 867780000, tz_id: 593, kind: DateTime })
 summary.summary: Text("Phone Conference")
 BEGIN:VCALENDAR
 METHOD:REPLY
@@ -309,7 +331,7 @@ from: c@example.com
 to: e@example.com
 summary: invite
 summary.attendee: Participants([ItipParticipant { email: "a@example.com", name: None, is_organizer: true }, ItipParticipant { email: "b@example.com", name: None, is_organizer: false }, ItipParticipant { email: "c@example.com", name: None, is_organizer: false }, ItipParticipant { email: "conf@example.com", name: None, is_organizer: false }, ItipParticipant { email: "d@example.com", name: Some("Hal"), is_organizer: false }, ItipParticipant { email: "e@example.com", name: None, is_organizer: false }])
-summary.dtstart: Time(ItipTime { start: 867780000, tz_id: 32768, kind: DateTime })
+summary.dtstart: Time(ItipTime { start: 867780000, tz_id: 593, kind: DateTime })
 summary.summary: Text("Phone Conference")
 BEGIN:VCALENDAR
 METHOD:REQUEST
@@ -338,9 +360,12 @@ SEQUENCE:1
 END:VEVENT
 END:VCALENDAR
 
+# v1.2.3 invites RSVP=FALSE attendees, so E already holds A's copy and
+# refuses C's delegated REQUEST (its sender is not the organizer)
 > send
+SenderIsNotOrganizer
 
-# Make sure E receives the request
+# E keeps the organizer's copy
 > get e@example.com calsrv.example.com-873970198738777@example.com
 BEGIN:VCALENDAR
 PRODID:-//Stalwart Labs LLC//Stalwart Server//EN
@@ -350,17 +375,16 @@ STATUS:CONFIRMED
 SUMMARY:Phone Conference
 DTEND:19970701T190000Z
 DTSTART:19970701T180000Z
-ATTENDEE;PARTSTAT=DELEGATED;DELEGATED-TO="mailto:e@example.com":mailto:c@ex
- ample.com
 ATTENDEE;ROLE=CHAIR;PARTSTAT=ACCEPTED:mailto:a@example.com
+ATTENDEE;ROLE=NON-PARTICIPANT;RSVP=FALSE:mailto:e@example.com
 ATTENDEE;ROLE=NON-PARTICIPANT;RSVP=FALSE;CUTYPE=ROOM:mailto:conf@example.co
  m
 ATTENDEE;RSVP=TRUE;CUTYPE=INDIVIDUAL;CN=Hal;PARTSTAT=NEEDS-ACTION:mailto:d@
  example.com
 ATTENDEE;RSVP=TRUE;CUTYPE=INDIVIDUAL;PARTSTAT=NEEDS-ACTION:mailto:b@example
  .com
-ATTENDEE;RSVP=TRUE;DELEGATED-FROM="mailto:c@example.com";PARTSTAT=NEEDS-ACT
- ION:mailto:e@example.com
+ATTENDEE;RSVP=TRUE;CUTYPE=INDIVIDUAL;PARTSTAT=NEEDS-ACTION:mailto:c@example
+ .com
 ORGANIZER:mailto:a@example.com
 UID:calsrv.example.com-873970198738777@example.com
 DTSTAMP:0
@@ -378,13 +402,13 @@ STATUS:CONFIRMED
 SUMMARY:Phone Conference
 DTEND:19970701T190000Z
 DTSTART:19970701T180000Z
-ATTENDEE;CUTYPE=INDIVIDUAL;PARTSTAT=DELEGATED;DELEGATED-TO="mailto:e@exampl
- e.com";SCHEDULE-STATUS=2.0:mailto:c@example.com
 ATTENDEE;ROLE=CHAIR;PARTSTAT=ACCEPTED:mailto:a@example.com
 ATTENDEE;ROLE=NON-PARTICIPANT;RSVP=FALSE;CUTYPE=ROOM:mailto:conf@example.co
  m
 ATTENDEE;RSVP=TRUE;CUTYPE=INDIVIDUAL:mailto:b@example.com
 ATTENDEE;RSVP=TRUE;CUTYPE=INDIVIDUAL;CN=Hal:mailto:d@example.com
+ATTENDEE;RSVP=TRUE;CUTYPE=INDIVIDUAL;PARTSTAT=DELEGATED;DELEGATED-TO="mailt
+ o:e@example.com";SCHEDULE-STATUS=2.0:mailto:c@example.com
 ATTENDEE;RSVP=TRUE;DELEGATED-FROM="mailto:c@example.com":mailto:e@example.c
  om
 ORGANIZER:mailto:a@example.com
@@ -426,7 +450,7 @@ from: e@example.com
 to: a@example.com, c@example.com
 summary: rsvp ACCEPTED
 summary.attendee: Participants([ItipParticipant { email: "a@example.com", name: None, is_organizer: true }, ItipParticipant { email: "b@example.com", name: None, is_organizer: false }, ItipParticipant { email: "c@example.com", name: None, is_organizer: false }, ItipParticipant { email: "conf@example.com", name: None, is_organizer: false }, ItipParticipant { email: "d@example.com", name: Some("Hal"), is_organizer: false }, ItipParticipant { email: "e@example.com", name: None, is_organizer: false }])
-summary.dtstart: Time(ItipTime { start: 867780000, tz_id: 32768, kind: DateTime })
+summary.dtstart: Time(ItipTime { start: 867780000, tz_id: 593, kind: DateTime })
 summary.summary: Text("Phone Conference")
 BEGIN:VCALENDAR
 METHOD:REPLY
@@ -460,13 +484,13 @@ STATUS:CONFIRMED
 SUMMARY:Phone Conference
 DTEND:19970701T190000Z
 DTSTART:19970701T180000Z
-ATTENDEE;CUTYPE=INDIVIDUAL;PARTSTAT=DELEGATED;DELEGATED-TO="mailto:e@exampl
- e.com";SCHEDULE-STATUS=2.0:mailto:c@example.com
 ATTENDEE;ROLE=CHAIR;PARTSTAT=ACCEPTED:mailto:a@example.com
 ATTENDEE;ROLE=NON-PARTICIPANT;RSVP=FALSE;CUTYPE=ROOM:mailto:conf@example.co
  m
 ATTENDEE;RSVP=TRUE;CUTYPE=INDIVIDUAL:mailto:b@example.com
 ATTENDEE;RSVP=TRUE;CUTYPE=INDIVIDUAL;CN=Hal:mailto:d@example.com
+ATTENDEE;RSVP=TRUE;CUTYPE=INDIVIDUAL;PARTSTAT=DELEGATED;DELEGATED-TO="mailt
+ o:e@example.com";SCHEDULE-STATUS=2.0:mailto:c@example.com
 ATTENDEE;RSVP=TRUE;DELEGATED-FROM="mailto:c@example.com";PARTSTAT=ACCEPTED;
  SCHEDULE-STATUS=2.0:mailto:e@example.com
 ORGANIZER:mailto:a@example.com
@@ -536,7 +560,7 @@ from: e@example.com
 to: a@example.com, c@example.com
 summary: rsvp DECLINED
 summary.attendee: Participants([ItipParticipant { email: "a@example.com", name: None, is_organizer: true }, ItipParticipant { email: "b@example.com", name: None, is_organizer: false }, ItipParticipant { email: "c@example.com", name: None, is_organizer: false }, ItipParticipant { email: "conf@example.com", name: None, is_organizer: false }, ItipParticipant { email: "d@example.com", name: Some("Hal"), is_organizer: false }, ItipParticipant { email: "e@example.com", name: None, is_organizer: false }])
-summary.dtstart: Time(ItipTime { start: 867780000, tz_id: 32768, kind: DateTime })
+summary.dtstart: Time(ItipTime { start: 867780000, tz_id: 593, kind: DateTime })
 summary.summary: Text("Phone Conference")
 BEGIN:VCALENDAR
 METHOD:REPLY
@@ -599,13 +623,13 @@ STATUS:CONFIRMED
 SUMMARY:Phone Conference
 DTEND:19970701T190000Z
 DTSTART:19970701T180000Z
-ATTENDEE;CUTYPE=INDIVIDUAL;PARTSTAT=DELEGATED;DELEGATED-TO="mailto:e@exampl
- e.com";SCHEDULE-STATUS=2.0:mailto:c@example.com
 ATTENDEE;ROLE=CHAIR;PARTSTAT=ACCEPTED:mailto:a@example.com
 ATTENDEE;ROLE=NON-PARTICIPANT;RSVP=FALSE;CUTYPE=ROOM:mailto:conf@example.co
  m
 ATTENDEE;RSVP=TRUE;CUTYPE=INDIVIDUAL:mailto:b@example.com
 ATTENDEE;RSVP=TRUE;CUTYPE=INDIVIDUAL;CN=Hal:mailto:d@example.com
+ATTENDEE;RSVP=TRUE;CUTYPE=INDIVIDUAL;PARTSTAT=DELEGATED;DELEGATED-TO="mailt
+ o:e@example.com";SCHEDULE-STATUS=2.0:mailto:c@example.com
 ATTENDEE;RSVP=TRUE;DELEGATED-FROM="mailto:c@example.com";PARTSTAT=DECLINED;
  SCHEDULE-STATUS=2.0:mailto:e@example.com
 ORGANIZER:mailto:a@example.com
@@ -642,10 +666,10 @@ END:VCALENDAR
 
 > expect
 from: a@example.com
-to: c@example.com, d@example.com
+to: c@example.com, conf@example.com, d@example.com
 summary: update REQUEST
 summary.attendee: Participants([ItipParticipant { email: "a@example.com", name: None, is_organizer: true }, ItipParticipant { email: "c@example.com", name: None, is_organizer: false }, ItipParticipant { email: "conf@example.com", name: None, is_organizer: false }, ItipParticipant { email: "d@example.com", name: Some("Hal"), is_organizer: false }, ItipParticipant { email: "e@example.com", name: None, is_organizer: false }])
-summary.dtstart: Time(ItipTime { start: 867780000, tz_id: 32768, kind: DateTime })
+summary.dtstart: Time(ItipTime { start: 867780000, tz_id: 593, kind: DateTime })
 summary.summary: Text("Phone Conference")
 ~summary.attendee: Participants([ItipParticipant { email: "a@example.com", name: None, is_organizer: true }, ItipParticipant { email: "b@example.com", name: None, is_organizer: false }, ItipParticipant { email: "c@example.com", name: None, is_organizer: false }, ItipParticipant { email: "conf@example.com", name: None, is_organizer: false }, ItipParticipant { email: "d@example.com", name: Some("Hal"), is_organizer: false }, ItipParticipant { email: "e@example.com", name: None, is_organizer: false }])
 BEGIN:VCALENDAR
@@ -677,7 +701,7 @@ from: a@example.com
 to: b@example.com
 summary: cancel
 summary.attendee: Participants([ItipParticipant { email: "a@example.com", name: None, is_organizer: true }, ItipParticipant { email: "c@example.com", name: None, is_organizer: false }, ItipParticipant { email: "conf@example.com", name: None, is_organizer: false }, ItipParticipant { email: "d@example.com", name: Some("Hal"), is_organizer: false }, ItipParticipant { email: "e@example.com", name: None, is_organizer: false }])
-summary.dtstart: Time(ItipTime { start: 867780000, tz_id: 32768, kind: DateTime })
+summary.dtstart: Time(ItipTime { start: 867780000, tz_id: 593, kind: DateTime })
 summary.summary: Text("Phone Conference")
 BEGIN:VCALENDAR
 METHOD:CANCEL
@@ -720,9 +744,9 @@ END:VCALENDAR
 
 > expect
 from: a@example.com
-to: c@example.com, d@example.com
+to: c@example.com, conf@example.com, d@example.com
 summary: cancel
-summary.dtstart: Time(ItipTime { start: 867780000, tz_id: 32768, kind: DateTime })
+summary.dtstart: Time(ItipTime { start: 867780000, tz_id: 593, kind: DateTime })
 summary.summary: Text("Phone Conference")
 BEGIN:VCALENDAR
 METHOD:CANCEL

@@ -502,6 +502,11 @@ async fn antispam() {
             let mut spam_ctx = server.spam_filter_init(spam_input);
             match test_name {
                 "html" => {
+                    // Upstream v1.2.2 (9944df808) added `HTML_IMAGE_ONLY` to
+                    // `spam_filter_analyze_html`: an unlinked image with
+                    // explicit dimensions summing to 400 or more beside
+                    // under 50 characters of text. html.test's image-ratio
+                    // case (three 200x200 images) expects it since then.
                     server.spam_filter_analyze_html(&mut spam_ctx).await;
                     server.spam_filter_analyze_rules(&mut spam_ctx).await;
                 }

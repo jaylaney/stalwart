@@ -17,19 +17,21 @@
 //! the event in one transaction. At 1.0 (ruling 24) it is a
 //! `ValueClass::Any` key in `Subspace::System` whose first byte is
 //! `store::ZA_UID_LEASE_PREFIX`. That subspace otherwise holds only the
-//! schema version (key `0x00`) and the cluster's node-id leases
-//! (`0x01 || node id`), and no upstream purge, account destruction,
+//! schema version (key `0x00`), the cluster's node-id leases
+//! (`0x01 || node id`) and the enterprise build's blob-mirror repair
+//! records (`0x02`), and no upstream purge, account destruction,
 //! change-log truncation or search-queue clear reaches it, so
 //! `sweep_expired_uid_leases` (spec 6.3 step 4), run by the maintenance
 //! task's purge step, is the only cleanup of lease keys; it clears each
-//! expired lease with an assertion on the value it read.
+//! expired lease with an assertion on the value it read. Protected DAV path
+//! leases share the key and value shape with a separate digest domain.
 
 use crate::auth::vault::RawValue;
 use sha2::{Digest, Sha256};
 use std::{sync::LazyLock, time::Duration};
 use store::{
     IterateParams, Store, Subspace, U64_LEN, ValueKey, ZA_UID_LEASE_PREFIX, rand,
-    write::{AnyClass, BatchBuilder, ValueClass, assert::AssertValue, now},
+    write::{AnyClass, BatchBuilder, ValueClass, assert::AssertValue, key::SystemKind, now},
 };
 use trc::AddContext;
 use xxhash_rust::xxh3::xxh3_64;
@@ -72,10 +74,23 @@ pub fn lease_secs() -> u64 {
 /// `ZA_UID_LEASE_PREFIX || account_id (u32 BE) || SHA-256(uid)`: fixed
 /// length whatever the UID.
 pub fn lease_key(account_id: u32, uid: &str) -> Vec<u8> {
+    digest_key(account_id, Sha256::digest(uid.as_bytes()).as_slice())
+}
+
+fn dav_path_key(account_id: u32, calendar_id: u32, name: &str) -> Vec<u8> {
+    let mut digest = Sha256::new();
+    // A UID is UTF-8 and cannot begin with this domain byte.
+    digest.update([0xff]);
+    digest.update(calendar_id.to_be_bytes());
+    digest.update(name.as_bytes());
+    digest_key(account_id, digest.finalize().as_slice())
+}
+
+fn digest_key(account_id: u32, digest: &[u8]) -> Vec<u8> {
     let mut key = Vec::with_capacity(LEASE_KEY_LEN);
     key.push(ZA_UID_LEASE_PREFIX);
     key.extend_from_slice(&account_id.to_be_bytes());
-    key.extend_from_slice(Sha256::digest(uid.as_bytes()).as_slice());
+    key.extend_from_slice(digest);
     key
 }
 
@@ -147,6 +162,39 @@ pub async fn sweep_expired_uid_leases(store: &Store) -> trc::Result<usize> {
 /// The subspace that holds every lease (ruling 24).
 pub const LEASE_SUBSPACE: Subspace = Subspace::System;
 
+/// The first byte of each of upstream's `SystemKind` keys, the other keys
+/// of `Subspace::System`. The in-memory store's `KV_*` prefixes are a
+/// separate key space and cannot collide with a lease. The match is
+/// exhaustive, with no wildcard (Task 3 review C5): a variant a merge adds
+/// stops the build here until it is classified, its byte listed in
+/// `SYSTEM_KEY_PREFIXES` and checked against `ZA_UID_LEASE_PREFIX`. As in
+/// `za_has_tasks`, the enterprise-only variant follows this crate's
+/// `enterprise` feature, which enables the store's.
+const fn system_kind_byte(kind: SystemKind) -> u8 {
+    match kind {
+        SystemKind::SchemaVersion => SystemKind::SchemaVersion as u8,
+        SystemKind::NodeId => SystemKind::NodeId as u8,
+        #[cfg(feature = "enterprise")]
+        SystemKind::BlobMirrorRepair => SystemKind::BlobMirrorRepair as u8,
+    }
+}
+
+/// Every `SystemKind` byte, from `system_kind_byte`.
+const SYSTEM_KEY_PREFIXES: &[u8] = &[
+    system_kind_byte(SystemKind::SchemaVersion),
+    system_kind_byte(SystemKind::NodeId),
+    #[cfg(feature = "enterprise")]
+    system_kind_byte(SystemKind::BlobMirrorRepair),
+];
+
+const _: () = {
+    let mut i = 0;
+    while i < SYSTEM_KEY_PREFIXES.len() {
+        assert!(SYSTEM_KEY_PREFIXES[i] != ZA_UID_LEASE_PREFIX);
+        i += 1;
+    }
+};
+
 fn lease_class(key: Vec<u8>) -> ValueClass {
     ValueClass::Any(AnyClass {
         subspace: LEASE_SUBSPACE,
@@ -178,37 +226,75 @@ impl ZaUidLease {
             if attempt > 0 {
                 tokio::time::sleep(LEASE_RETRY_WAIT).await;
             }
-            let current = store
-                .get_value::<RawValue>(ValueKey::from(lease_class(key.clone())))
-                .await
-                .caused_by(trc::location!())?;
-            let now = now();
-            if current
-                .as_ref()
-                .and_then(|raw| lease_value_expiry(&raw.0))
-                .is_some_and(|expiry| expiry > now)
-            {
-                continue;
-            }
-            let mut value = Vec::with_capacity(U64_LEN + FENCE_LEN);
-            value.extend_from_slice(&now.saturating_add(lease_secs()).to_be_bytes());
-            value.extend_from_slice(&rand::random::<[u8; FENCE_LEN]>());
-            let mut batch = BatchBuilder::new();
-            batch.assert_value(
-                lease_class(key.clone()),
-                match &current {
-                    Some(raw) => AssertValue::Hash(xxh3_64(&raw.0)),
-                    None => AssertValue::None,
-                },
-            );
-            batch.set(lease_class(key.clone()), value.clone());
-            match store.write_batch(&mut batch).await {
-                Ok(_) => return Ok(Some(ZaUidLease { key, value })),
-                Err(err) if err.is_assertion_failure() => continue,
-                Err(err) => return Err(err.caused_by(trc::location!())),
+            if let Some(lease) = Self::try_acquire(store, &key, lease_secs()).await? {
+                return Ok(Some(lease));
             }
         }
         Ok(None)
+    }
+
+    /// One attempt to reserve a canonical event name within its calendar.
+    /// The DAV caller controls the retry window and checks the resource
+    /// index while holding the reservation.
+    pub async fn try_acquire_dav_path(
+        store: &Store,
+        account_id: u32,
+        calendar_id: u32,
+        name: &str,
+        duration: u64,
+    ) -> trc::Result<Option<Self>> {
+        Self::try_acquire(
+            store,
+            &dav_path_key(account_id, calendar_id, name),
+            duration,
+        )
+        .await
+    }
+
+    async fn try_acquire(store: &Store, key: &[u8], duration: u64) -> trc::Result<Option<Self>> {
+        let class = lease_class(key.to_vec());
+        let current = store
+            .get_value::<RawValue>(ValueKey::from(class.clone()))
+            .await
+            .caused_by(trc::location!())?;
+        let now = now();
+        if current
+            .as_ref()
+            .and_then(|raw| lease_value_expiry(&raw.0))
+            .is_some_and(|expiry| expiry > now)
+        {
+            return Ok(None);
+        }
+        let mut value = Vec::with_capacity(U64_LEN + FENCE_LEN);
+        value.extend_from_slice(&now.saturating_add(duration).to_be_bytes());
+        value.extend_from_slice(&rand::random::<[u8; FENCE_LEN]>());
+        let mut batch = BatchBuilder::new();
+        batch.assert_value(
+            class.clone(),
+            match &current {
+                Some(raw) => AssertValue::Hash(xxh3_64(&raw.0)),
+                None => AssertValue::None,
+            },
+        );
+        batch.set(class, value.clone());
+        match store.write_batch(&mut batch).await {
+            Ok(_) => Ok(Some(Self {
+                key: key.to_vec(),
+                value,
+            })),
+            Err(err) if err.is_assertion_failure() => Ok(None),
+            Err(err) => Err(err.caused_by(trc::location!())),
+        }
+    }
+
+    /// Establish current ownership through the primary store. On FoundationDB
+    /// this also advances the snapshot used for the following resource lookup.
+    pub async fn is_current(&self, store: &Store) -> trc::Result<bool> {
+        store
+            .get_value_fresh::<RawValue>(ValueKey::from(lease_class(self.key.clone())))
+            .await
+            .caused_by(trc::location!())
+            .map(|current| current.is_some_and(|current| current.0 == self.value))
     }
 
     /// Spec 6.3 step 3: adds to `batch` the assertion that the key still
@@ -254,6 +340,33 @@ impl ZaUidLease {
                 .caused_by(trc::location!())
         );
         false
+    }
+}
+
+/// The ownership assertions carried through a fan-out batch. Other writers
+/// carry only their UID lease.
+#[derive(Clone, Copy)]
+pub struct ZaWriteFence<'a> {
+    uid: &'a ZaUidLease,
+    path: Option<&'a ZaUidLease>,
+}
+
+impl<'a> ZaWriteFence<'a> {
+    pub fn new(uid: &'a ZaUidLease, path: Option<&'a ZaUidLease>) -> Self {
+        Self { uid, path }
+    }
+
+    pub fn assert_in(self, batch: &mut BatchBuilder) {
+        self.uid.assert_in(batch);
+        if let Some(path) = self.path {
+            path.assert_in(batch);
+        }
+    }
+}
+
+impl<'a> From<&'a ZaUidLease> for ZaWriteFence<'a> {
+    fn from(uid: &'a ZaUidLease) -> Self {
+        Self::new(uid, None)
     }
 }
 

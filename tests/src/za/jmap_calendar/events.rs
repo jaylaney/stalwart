@@ -1374,6 +1374,17 @@ async fn create_holds_the_lease(events: &Events<'_>) {
         async move { account.jmap_create("CalendarEvent", [object], none()).await },
     )
     .await;
+    // The parked create holds the account's UID lease (spec 5.4).
+    assert!(
+        common::za::lease::ZaUidLease::acquire(events.test.server.store(), events.pair.key_id, UID)
+            .await
+            .unwrap()
+            .is_none(),
+        "the parked create does not hold the UID lease"
+    );
+    // A key account's `CalendarEvent/set` skips upstream's UID create lock,
+    // so a competing create of the same UID meets the lease and is refused
+    // on its object, not on the method.
     let reply = events.create(vec![events.event(UID)]).await;
     let first = parked.finish().await;
 

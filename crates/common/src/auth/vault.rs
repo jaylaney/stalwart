@@ -6,7 +6,7 @@
 
 use crate::{Server, cache::invalidate::CacheInvalidationBuilder, ipc::CacheInvalidation};
 use ::vault::{
-    Zeroizing,
+    ZA_MARKER, Zeroizing,
     keys::{
         AAD_PASSWORD, Argon2Params, KeyError, Secret, WrapMark, aad, app_aad, derive_app_kek,
         derive_kek, derive_public_key, derive_root, unwrap_key, unwrap_private_key,
@@ -14,13 +14,13 @@ use ::vault::{
     },
     pins::{ZaPinRecord, open_pin_record, seal_pin_record},
     record::{VAULT_RECORD_VERSION, VaultRecord, VaultState, WrapState, za_session_binding},
-    session::SessionKeys,
+    session::{SessionKeys, VerifiedCredential},
 };
 use directory::core::secret::verify_totp_code;
 use registry::{
     schema::{
-        prelude::{ObjectType, Property},
-        structs::Task,
+        prelude::{Object, ObjectType, Property},
+        structs::{Account, Task},
     },
     types::EnumImpl,
 };
@@ -66,6 +66,25 @@ fn vault_key(account_id: u32) -> ValueKey<ValueClass> {
     )
 }
 
+fn registry_account_key(account_id: u32) -> RegistryClass {
+    RegistryClass::Item {
+        object_id: ObjectType::Account.to_id(),
+        item_id: u64::from(account_id),
+    }
+}
+
+async fn read_account_redacted(store: &Store, account_id: u32) -> trc::Result<Option<Object>> {
+    store
+        .get_value_fresh(ValueKey::from(registry_account_key(account_id)))
+        .await
+        .map_err(|err| {
+            trc::Error::new(err.event_type())
+                .account_id(account_id)
+                .details("Failed to read the stored Account")
+                .caused_by(trc::location!())
+        })
+}
+
 /// The pin record (key pinning spec 4.1), keyed like the vault record.
 fn pins_key(account_id: u32) -> ValueKey<ValueClass> {
     ValueKey::property(
@@ -108,7 +127,7 @@ pub(crate) async fn vault_read_store(
     account_id: u32,
 ) -> trc::Result<Option<VaultRead>> {
     let Some(raw) = store
-        .get_value::<RawValue>(vault_key(account_id))
+        .get_value_fresh::<RawValue>(vault_key(account_id))
         .await
         .caused_by(trc::location!())?
     else {
@@ -166,19 +185,22 @@ pub(crate) async fn vault_write_store(
             .ctx(trc::Key::To, record.revision)
             .caused_by(trc::location!()));
     }
-    vault_batch_write(store, account_id, record, previous, None, None).await
+    vault_batch_write(store, account_id, record, previous, None, None, None).await
 }
 
 /// The recheck's abort (mail spec 6.1): one batch on Principal document 0
-/// asserting the bytes `previous` read, then clearing the record. A lost
-/// assertion is `Err(e)` with `e.is_assertion_failure()` and nothing
-/// removed.
+/// asserting the vault bytes and, on the same store, the Account revision
+/// read without a marker. A lost assertion leaves the record in place.
 pub(crate) async fn vault_delete_store(
     store: &Store,
     account_id: u32,
     previous: &VaultRead,
+    account_assertion: Option<AssertValue>,
 ) -> trc::Result<()> {
     let mut batch = BatchBuilder::new();
+    if let Some(assertion) = account_assertion {
+        batch.assert_value(registry_account_key(account_id), assertion);
+    }
     batch
         .with_account_id(account_id)
         .with_collection(Collection::Principal)
@@ -202,6 +224,7 @@ async fn vault_batch_write(
     previous: Option<&VaultRead>,
     pins: Option<ZaPinWrite<'_>>,
     extra: Option<ZaVaultExtra>,
+    account_revision: Option<u64>,
 ) -> trc::Result<()> {
     // Uncompressed: the record is mostly key wraps and hashes, and the vault
     // crate stays independent of the store's compression settings.
@@ -213,6 +236,12 @@ async fn vault_batch_write(
     value.extend_from_slice(&archive);
 
     let mut batch = BatchBuilder::new();
+    if let Some(revision) = account_revision {
+        batch.assert_value(
+            registry_account_key(account_id),
+            AssertValue::Hash(revision),
+        );
+    }
     batch
         .with_account_id(account_id)
         .with_collection(Collection::Principal)
@@ -382,8 +411,30 @@ pub(crate) async fn vault_commit_store(
     pins: Option<ZaPinWrite<'_>>,
     extra: Option<ZaVaultExtra>,
 ) -> trc::Result<()> {
+    vault_commit_store_with_account_revision(store, account_id, record, previous, pins, extra, None)
+        .await
+}
+
+async fn vault_commit_store_with_account_revision(
+    store: &Store,
+    account_id: u32,
+    record: &mut VaultRecord,
+    previous: Option<&VaultRead>,
+    pins: Option<ZaPinWrite<'_>>,
+    extra: Option<ZaVaultExtra>,
+    account_revision: Option<u64>,
+) -> trc::Result<()> {
     record.revision = previous.map_or(1, |previous| previous.record.revision + 1);
-    vault_batch_write(store, account_id, record, previous, pins, extra).await
+    vault_batch_write(
+        store,
+        account_id,
+        record,
+        previous,
+        pins,
+        extra,
+        account_revision,
+    )
+    .await
 }
 
 /// One vault read, the wrap opened pinned first, then legacy (spec 4.4). A
@@ -474,6 +525,43 @@ impl Server {
             .is_some_and(|account| account.is_key_account()))
     }
 
+    /// Authoritative admission for ordinary features that must also stop
+    /// during setup, before the pending vault has its account marker.
+    pub async fn za_is_protected_account(&self, account_id: u32) -> trc::Result<bool> {
+        if self.za_has_vault_record(account_id).await? {
+            return Ok(true);
+        }
+        Ok(self
+            .za_read_account(account_id)
+            .await?
+            .map(Account::from)
+            .and_then(Account::into_user)
+            .is_some_and(|user| {
+                user.password_credential()
+                    .is_some_and(|c| c.secret == ZA_MARKER)
+            }))
+    }
+
+    /// Whether `account_id` holds a vault record, pending or active: one
+    /// fresh point read of the record's key, its value not decoded. With the
+    /// cached key flag (the marker) it classifies an account as protected
+    /// where the flag alone misses one: a pending record whose marker is not
+    /// written yet (or was never written, an issuance that stopped between
+    /// the two), or a cache that has not seen the marker.
+    pub async fn za_has_vault_record(&self, account_id: u32) -> trc::Result<bool> {
+        Ok(self
+            .store()
+            .get_value_fresh::<RawValue>(vault_key(account_id))
+            .await?
+            .is_some())
+    }
+
+    /// Read the authoritative Account revision and redact any deserialization
+    /// payload before it can enter a policy or authentication error.
+    pub async fn za_read_account(&self, account_id: u32) -> trc::Result<Option<Object>> {
+        read_account_redacted(self.registry().store(), account_id).await
+    }
+
     /// Mail spec 6.3: a key account's mailboxes are left out of another
     /// account's listing, a grant made before it was provisioned included.
     /// The rule of ruling R34 enforces this at use time, so a failed lookup
@@ -501,6 +589,13 @@ impl Server {
     }
 
     pub async fn za_vault_record(&self, account_id: u32) -> trc::Result<Option<VaultRead>> {
+        #[cfg(feature = "test_mode")]
+        if crate::za::test_hooks::take_vault_read_fail(account_id) {
+            return Err(trc::StoreEvent::UnexpectedError
+                .into_err()
+                .details("zero-access test hook: vault record read failure")
+                .caused_by(trc::location!()));
+        }
         vault_read_store(self.store(), account_id).await
     }
 
@@ -522,8 +617,8 @@ impl Server {
         vault_write_store(self.store(), account_id, record, previous).await
     }
 
-    /// Every vault write of product code (key pinning spec 4.5): sets the
-    /// next revision, writes conditionally on `previous` (absence when
+    /// General vault commit (key pinning spec 4.5): sets the next
+    /// revision, writes conditionally on `previous` (absence when
     /// `None`), with `pins` in the same batch (spec 4.4: the vault assertion,
     /// the pin-record assertion, the vault set, the pin-record set), then
     /// invalidates cached classification and authentication. A lost
@@ -543,12 +638,60 @@ impl Server {
         Ok(())
     }
 
-    /// The recheck's abort (mail spec 6.1): removes a pending record this
-    /// process wrote, conditional on the bytes it wrote (`previous`), then
-    /// invalidates as `za_vault_commit` does. A lost assertion is `Err(e)`
-    /// with `e.is_assertion_failure()`, nothing removed.
+    /// Write the pending setup record against the Account revision used to
+    /// authorize this issuance when both values share a transaction store.
+    pub async fn za_vault_commit_issuance(
+        &self,
+        account_id: u32,
+        record: &mut VaultRecord,
+        previous: Option<&VaultRead>,
+        account_revision: u64,
+    ) -> trc::Result<()> {
+        let store = self.store();
+        vault_commit_store_with_account_revision(
+            store,
+            account_id,
+            record,
+            previous,
+            None,
+            None,
+            store
+                .is_same(self.registry().store())
+                .then_some(account_revision),
+        )
+        .await?;
+        self.za_invalidate_committed(account_id).await;
+        Ok(())
+    }
+
+    /// Remove the vault record only if its bytes are unchanged.
     pub async fn za_vault_delete(&self, account_id: u32, previous: &VaultRead) -> trc::Result<()> {
-        vault_delete_store(self.store(), account_id, previous).await?;
+        self.za_vault_delete_inner(account_id, previous, None).await
+    }
+
+    /// Withdraw an issuance after a fresh marker-absence check. If the
+    /// Account shares the vault store, both reads are asserted in the delete.
+    pub async fn za_vault_withdraw_issuance(
+        &self,
+        account_id: u32,
+        previous: &VaultRead,
+        account_revision: Option<u64>,
+    ) -> trc::Result<()> {
+        let account_assertion = self
+            .store()
+            .is_same(self.registry().store())
+            .then(|| account_revision.map_or(AssertValue::None, AssertValue::Hash));
+        self.za_vault_delete_inner(account_id, previous, account_assertion)
+            .await
+    }
+
+    async fn za_vault_delete_inner(
+        &self,
+        account_id: u32,
+        previous: &VaultRead,
+        account_assertion: Option<AssertValue>,
+    ) -> trc::Result<()> {
+        vault_delete_store(self.store(), account_id, previous, account_assertion).await?;
         self.za_invalidate_committed(account_id).await;
         Ok(())
     }
@@ -1074,7 +1217,9 @@ impl Server {
 pub const ZA_REASON_VAULT_MISSING: &str = "zero-access vault record missing";
 
 pub enum ZaVerification {
-    Valid(Arc<SessionKeys>),
+    /// The keys, and the credential as the verifying record stood (its D19
+    /// binding), which an open session renews from.
+    Valid(Arc<SessionKeys>, VerifiedCredential),
     Invalid,
     MissingMfaToken,
     NoRecord,
@@ -1374,21 +1519,22 @@ async fn za_check_password(
     let Ok(mk) = unwrap_key(&record.password_wrap, &kek, &aad(AAD_PASSWORD, account_id)) else {
         return Ok(unusable(account_id, "vault password wrap does not open"));
     };
-    Ok(ZaVerification::Valid(Arc::new(SessionKeys::new(
-        account_id,
-        record.revision,
-        mk,
-    ))))
+    let binding = za_session_binding(&record).max(1);
+    Ok(ZaVerification::Valid(
+        Arc::new(SessionKeys::new(account_id, record.revision, mk)),
+        VerifiedCredential::Primary { binding },
+    ))
 }
 
 /// Spec 4.3, app passwords: the wrap under this credential id must be
-/// Published. The generation is the record's revision.
+/// Published. The generation is the record's revision; the credential names
+/// this exact publication.
 fn za_open_app_record(
     account_id: u32,
     record: &VaultRecord,
     credential_id: u32,
     secret: &[u8],
-) -> trc::Result<Option<Arc<SessionKeys>>> {
+) -> trc::Result<Option<(Arc<SessionKeys>, VerifiedCredential)>> {
     let Some(wrap) = record
         .app_wrap(credential_id)
         .filter(|w| w.state == WrapState::Published)
@@ -1398,11 +1544,13 @@ fn za_open_app_record(
     let akek = derive_app_kek(secret, credential_id);
     let mk = unwrap_key(&wrap.wrap, &akek, &app_aad(account_id, credential_id))
         .map_err(|_| corrupt(account_id, "vault app-password wrap does not open"))?;
-    Ok(Some(Arc::new(SessionKeys::new(
-        account_id,
-        record.revision,
-        mk,
-    ))))
+    Ok(Some((
+        Arc::new(SessionKeys::new(account_id, record.revision, mk)),
+        VerifiedCredential::AppPassword {
+            credential_id,
+            publication_id: wrap.publication_id,
+        },
+    )))
 }
 
 impl Server {
@@ -1430,7 +1578,7 @@ impl Server {
         account_id: u32,
         credential_id: u32,
         secret: &[u8],
-    ) -> trc::Result<Option<Arc<SessionKeys>>> {
+    ) -> trc::Result<Option<(Arc<SessionKeys>, VerifiedCredential)>> {
         let Some(read) = vault_read_usable_store(self.store(), account_id).await? else {
             return Ok(None);
         };
@@ -1783,7 +1931,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            vault_delete_store(&store, 9, &read)
+            vault_delete_store(&store, 9, &read, None)
                 .await
                 .unwrap_err()
                 .is_assertion_failure(),
@@ -1791,8 +1939,65 @@ mod tests {
         );
         let read = vault_read_store(&store, 9).await.unwrap().unwrap();
         assert_eq!(read.record.revision, 2, "the lost delete removed nothing");
-        vault_delete_store(&store, 9, &read).await.unwrap();
+        vault_delete_store(&store, 9, &read, None).await.unwrap();
         assert!(vault_read_store(&store, 9).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn fresh_account_read_redacts_invalid_record() {
+        let store = EphemeralStore::open();
+        let account_id = 4;
+        let account_key = registry_account_key(account_id);
+        let mut batch = BatchBuilder::new();
+        batch.set(account_key.clone(), vec![255]);
+        store.write_batch(&mut batch).await.unwrap();
+
+        let mut unredacted = store
+            .get_value_fresh::<Object>(ValueKey::from(account_key))
+            .await
+            .unwrap_err();
+        assert!(unredacted.take_value(trc::Key::Value).is_some());
+        let mut err = read_account_redacted(&store, account_id).await.unwrap_err();
+        assert!(err.matches(trc::EventType::Registry(
+            trc::RegistryEvent::DeserializationError
+        )));
+        assert!(err.take_value(trc::Key::Value).is_none());
+    }
+
+    #[tokio::test]
+    async fn withdrawing_issuance_keeps_pending_when_account_revision_changed() {
+        let store = EphemeralStore::open();
+        let record = VaultRecord::pending(vec![1; 32], 0);
+        vault_write_store(&store, 4, &record, None).await.unwrap();
+        let read = vault_read_store(&store, 4).await.unwrap().unwrap();
+
+        let current_account = b"synthetic Account revision".to_vec();
+        let mut account_update = BatchBuilder::new();
+        account_update.set(registry_account_key(4), current_account.clone());
+        store.write_batch(&mut account_update).await.unwrap();
+
+        let result = vault_delete_store(
+            &store,
+            4,
+            &read,
+            Some(AssertValue::Hash(xxh3_64(b"previous Account revision"))),
+        )
+        .await;
+        assert!(result.unwrap_err().is_assertion_failure());
+        assert_eq!(
+            vault_read_store(&store, 4).await.unwrap().unwrap().cas,
+            read.cas
+        );
+
+        vault_delete_store(
+            &store,
+            4,
+            &read,
+            Some(AssertValue::Hash(xxh3_64(&current_account))),
+        )
+        .await
+        .unwrap();
+        assert!(vault_read_store(&store, 4).await.unwrap().is_none());
     }
 
     fn test_totp_url() -> String {
@@ -1860,7 +2065,7 @@ mod tests {
 
     fn expect_valid(result: ZaVerification) -> Arc<SessionKeys> {
         match result {
-            ZaVerification::Valid(keys) => keys,
+            ZaVerification::Valid(keys, _) => keys,
             _ => panic!("expected a valid verification"),
         }
     }
@@ -1878,6 +2083,19 @@ mod tests {
         assert_eq!(keys.account_id, 1);
         assert_eq!(keys.generation, 7, "generation is the read's revision");
         assert_eq!(keys.mk().as_bytes(), mk.as_bytes());
+        match za_check_password(1, record.clone(), "correct horse", None)
+            .await
+            .unwrap()
+        {
+            ZaVerification::Valid(_, credential) => assert_eq!(
+                credential,
+                VerifiedCredential::Primary {
+                    binding: za_session_binding(&record).max(1)
+                },
+                "the credential names the verifying record's binding"
+            ),
+            _ => panic!("expected a valid verification"),
+        }
 
         for wrong in ["wrong horse", "", ::vault::ZA_MARKER] {
             assert!(matches!(
@@ -2023,7 +2241,14 @@ mod tests {
             publication_id: 1,
         });
 
-        let keys = za_open_app_record(1, &record, 4, secret).unwrap().unwrap();
+        let (keys, credential) = za_open_app_record(1, &record, 4, secret).unwrap().unwrap();
+        assert_eq!(
+            credential,
+            VerifiedCredential::AppPassword {
+                credential_id: 4,
+                publication_id: 1
+            }
+        );
         assert_eq!(keys.account_id, 1);
         assert_eq!(keys.generation, 9);
         assert_eq!(keys.mk().as_bytes(), mk.as_bytes());

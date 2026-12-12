@@ -62,7 +62,7 @@ Upstream's `testCheckCompatibility` intentionally skips because the optional ser
 released feature matrix does not cover this pin (see upstream `pyproject.toml`).
 
 The release 4 key-account sharing flows now require client discovery and view/edit CRUD,
-principal-specific display names and shared colour, sequential stale/fresh/unconditional
+principal-specific display names and colours, sequential stale/fresh/unconditional
 calendar-property ETag behavior, revoke/regrant/rename/sync, delegated scheduling to Carol,
 and Bob's own-copy and shared-source replies. Public contact lookup/pin and grant/revoke APIs
 establish the fixtures; each actor's python-caldav client performs DAV operations. Recipient
@@ -97,12 +97,16 @@ On upstream 1.0.1 (the upgrade's Task 8, recorded in its
 - `testAlarm`, `testTodoDatesearch` and `testRecurringDateWithExceptionSearch` pass in both modes,
   so their strict xfails were removed and they are ordinary required passes.
 - The sharing flow's If-Match race uses live per-principal properties: the owner's `displayname`
-  and the grantee's `calendar-description`. At 1.0 a calendar's dead properties (`calendar-color`)
-  sit outside the archive whose hash is the collection's ETag, so a dead-only PROPPATCH leaves the
-  ETag unchanged. A separate case asserts that for owner and grantee: the ETag stays, a
-  stale-If-Match colour PROPPATCH answers 207, the last writer wins, and the colour stays shared.
+  and the grantee's `calendar-description`.
 - Two ordinary-account records (below): the delegation flow is a strict xfail, and
   `testSearchEvent` a non-strict one. Both stay required passes for key accounts.
+
+From the 1.2.3 upgrade (calendar colour per principal), `calendar-color` is a live per-principal
+property: on a key calendar each principal's colour is sealed in that principal's own personal
+bundle. The sharing flow asserts that the grantee's colour leaves the owner's unchanged, and races
+the colour for owner and grantee as it races the other live properties: a colour PROPPATCH changes
+that principal's ETag, a stale-If-Match colour PROPPATCH answers 412, a fresh one 207, and each
+principal then reads its own last colour, not the other's.
 
 ## Compatibility findings
 

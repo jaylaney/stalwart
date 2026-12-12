@@ -5,6 +5,30 @@ permissions:
 
 on:
   workflow_dispatch:
+    # A manual run may name the candidate it expects: the commit it checks
+    # out, and optionally a product-build.yml release artifact of that commit
+    # (its run id, artifact id and raw SHA-256, all three together). The
+    # style job's first step refuses a partial group, another commit, a
+    # malformed value or one with surrounding whitespace; every other job
+    # needs the style job, so a refused dispatch fails before any other job
+    # starts (scripts/release/ci_candidate.py).
+    inputs:
+      candidate-sha:
+        description: Expected candidate commit, the full SHA this run checks out
+        required: false
+        type: string
+      release-run-id:
+        description: product-build.yml run id of the release artifact
+        required: false
+        type: string
+      release-artifact-id:
+        description: Artifact id of the release artifact in that run
+        required: false
+        type: string
+      release-sha256:
+        description: Expected raw SHA-256 of the artifact's stalwart binary
+        required: false
+        type: string
   push:
     branches: [main]
     paths-ignore:
@@ -18,12 +42,10 @@ on:
   schedule:
     - cron: "0 7 * * 1"
 
-# What this workflow can claim. It runs the tests this public repository holds,
-# against the fork on upstream 1.0.3. Upstream's private test suites are not
-# public, so no job here runs them and no result here says they passed. The
-# external protocol suites (Dovecot imaptest, Fastmail's JMAP test suite,
-# Apple's CalDAVTester) are deferred to a follow-up plan by the 1.0 upgrade
-# design's scope exclusions; no job runs them either.
+# This workflow runs the public tests in this repository against the fork.
+# Upstream's private test suites are unavailable. The 1.0 upgrade deferred
+# the external protocol suites (Dovecot imaptest, Fastmail's JMAP test suite,
+# Apple's CalDAVTester).
 
 # A newer push to a pull request cancels that pull request's run in progress.
 # Every other trigger (push to main, schedule, manual dispatch) gets a group of
@@ -40,11 +62,14 @@ env:
   # test_mode and enterprise features of tests/Cargo.toml's dev-dependencies,
   # its rocks and sqlite stores, and dns-update's test_provider (common's test
   # build needs it); smtp/test_mode also turns on mail-auth's test feature.
-  # Re-derived for 1.0 (the upgrade outcome note, "UNIT_TEST_FEATURES for
-  # 1.0"): no 1.0 crate has coordinator, dav-proto, directory, http_proto,
-  # imap, managesieve or pop3 test_mode. http's features cannot be listed
-  # here (1.0's telemetry crate depends on the crates.io http crate, which
-  # has no such features), so http's unit tests run in their own step. After
+  # Re-derived for 1.2.3 (the 1.2.3 upgrade outcome note, Task 10): the list
+  # is every workspace-member feature that a tests/Cargo.toml dev-dependency
+  # or default feature turns on, less http's (calcard/rkyv is always on
+  # through common), plus dns-update/test_provider. No crate has
+  # coordinator, dav-proto, directory, http_proto, imap, managesieve or pop3
+  # test_mode. http's features cannot
+  # be listed here (the crates.io http crate in the graph has no such
+  # features), so http's unit tests run in their own step. After
   # a change to tests/Cargo.toml, compare the step's `-- --list` with
   # `cargo test --workspace --lib --bins -- --list` (less the tests, scim and
   # scim-proto binaries) and update the list.
@@ -56,6 +81,7 @@ env:
     dns-update/test_provider
     email/test_mode email/enterprise
     groupware/test_mode
+    imap/enterprise
     jmap/test_mode jmap/enterprise
     managesieve/enterprise
     services/test_mode services/enterprise
@@ -70,9 +96,25 @@ jobs:
   style:
     name: Check Style
     runs-on: ubuntu-latest
+    # The candidate mode of a manual dispatch, checked here first so that a
+    # refused dispatch fails before any other job starts; product-build reads
+    # it from these outputs.
+    outputs:
+      mode: ${{ steps.candidate.outputs.mode }}
+      run-id: ${{ steps.candidate.outputs.run-id }}
+      artifact-id: ${{ steps.candidate.outputs.artifact-id }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      - name: Check candidate inputs
+        id: candidate
+        env:
+          INPUT_CANDIDATE_SHA: ${{ inputs.candidate-sha }}
+          INPUT_RELEASE_RUN_ID: ${{ inputs.release-run-id }}
+          INPUT_RELEASE_ARTIFACT_ID: ${{ inputs.release-artifact-id }}
+          INPUT_RELEASE_SHA256: ${{ inputs.release-sha256 }}
+        run: python3 -I scripts/release/ci_candidate.py inputs
 
       - name: Check Style
         run: cargo fmt --all --check
@@ -132,7 +174,7 @@ jobs:
         # upstream's developer machine (file:///Users/me/code/spam-filter/...),
         # the UpdateRules task fails three times and stays in the queue as
         # Failed, and the test waits for it forever. The URL pins a rules
-        # release (v3.0.4); raise it deliberately. Five SMTP tests are timing-flaky
+        # release (v3.0.5); raise it deliberately. Five SMTP tests are timing-flaky
         # when the whole filter runs in parallel (dkim2_dsn_is_signed, lmtp_delivery,
         # manage_reports, and at 1.0 antispam and dkim2_all_disclosed) and
         # pass when rerun by name. The step reruns the
@@ -162,7 +204,7 @@ jobs:
           # shellcheck disable=SC2086
           cargo test -p tests -- --exact --nocapture $failed
         env:
-          SPAM_RULES_URL: https://github.com/stalwartlabs/spam-filter/releases/download/v3.0.4/spam-filter-rules.json.gz
+          SPAM_RULES_URL: https://github.com/stalwartlabs/spam-filter/releases/download/v3.0.5/spam-filter-rules.json.gz
 
       - name: IMAP Tests
         if: ${{ !cancelled() }}
@@ -233,7 +275,7 @@ jobs:
         # UNIT_TEST_FEATURES). `-p http` is ambiguous in this workspace. The
         # gates' configuration test.yml__unit-tests__http-unit-tests is this
         # step; its name and command are the selection move's.
-        run: cargo test -p http@1.0.3 --lib --bins --features test_mode,enterprise
+        run: cargo test -p http@1.2.3 --lib --bins --features test_mode,enterprise
 
   upstream-suites:
     name: Upstream Suites
@@ -347,6 +389,13 @@ jobs:
         # A plain unit test of the leak scanner (tests/src/za/leak.rs) that the
         # za_tests filter below does not select.
         run: cargo test -p tests za::leak::tests::try_archive_short_values_are_not_archives -- --exact --nocapture
+
+      - name: Passkey Verifier Interop Test
+        if: ${{ !cancelled() }}
+        # A plain test (tests/src/utils/passkey.rs) that the passkey test client's
+        # registration and assertion pass upstream's verifier. No suite filter
+        # selects it.
+        run: cargo test -p tests utils::passkey::fixture_matches_upstream_verifier -- --exact --nocapture
 
       - name: Zero-access Tests
         if: ${{ !cancelled() }}
@@ -466,6 +515,22 @@ jobs:
     needs: style
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # actions and attestations: read only for a selected release artifact
+    # (another run's artifact and its attestations); signing stays in
+    # product-build.yml.
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+    # The verified candidate's identity, which every consumer job checks
+    # against its checkout, the workflow's commit and the extracted
+    # executable's hash before running it.
+    # producing-run records the run that produced the binary: this run and
+    # attempt for a build, the product-build.yml run for a release artifact.
+    outputs:
+      source-commit: ${{ steps.identity.outputs.source-commit }}
+      binary-sha256: ${{ steps.identity.outputs.binary-sha256 }}
+      producing-run: ${{ steps.identity.outputs.producing-run }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -475,13 +540,54 @@ jobs:
           fetch-depth: 0
 
       - name: Rust Cache
+        if: needs.style.outputs.mode == 'build'
         uses: Swatinem/rust-cache@v2
 
       - name: Verify release tooling
         run: python3 -B -m unittest discover -s scripts/release -p 'test_*.py' -v
 
       - name: Build product (RocksDB, no enterprise or test mode)
-        run: cargo build --release --locked -p stalwart --no-default-features --features rocks
+        if: needs.style.outputs.mode == 'build'
+        run: |
+          cargo build --release --locked -p stalwart --no-default-features --features rocks
+          mkdir -p "$RUNNER_TEMP/candidate"
+          cp target/release/stalwart "$RUNNER_TEMP/candidate/stalwart"
+
+      # A selected release artifact, read only: its membership in a successful
+      # product-build.yml run whose head is the expected commit, then its two
+      # inner checksums, its raw digest against the input, its provenance and
+      # the attestations of the binary and of the provenance.
+      - name: Check release artifact membership
+        if: needs.style.outputs.mode == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ needs.style.outputs.run-id }}
+          ARTIFACT_ID: ${{ needs.style.outputs.artifact-id }}
+          EXPECTED_SHA: ${{ inputs.candidate-sha }}
+        run: |
+          python3 -I scripts/release/ci_candidate.py release-run \
+            --run-id "$RUN_ID" --artifact-id "$ARTIFACT_ID" --commit "$EXPECTED_SHA"
+
+      - name: Download release artifact
+        if: needs.style.outputs.mode == 'release'
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.style.outputs.artifact-id }}
+          run-id: ${{ needs.style.outputs.run-id }}
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/release-artifact
+
+      - name: Verify release artifact
+        if: needs.style.outputs.mode == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_SHA: ${{ inputs.candidate-sha }}
+          RELEASE_SHA256: ${{ inputs.release-sha256 }}
+        run: |
+          python3 -I scripts/release/ci_candidate.py release-files \
+            --directory "$RUNNER_TEMP/release-artifact" --commit "$EXPECTED_SHA" \
+            --sha256 "$RELEASE_SHA256" --output "$RUNNER_TEMP/candidate/stalwart"
 
       # The release verifier (product-build.yml's), run on every CI build so a
       # release-identity break shows on the pull request, not at tag time. The
@@ -490,13 +596,24 @@ jobs:
       - name: Verify shipping identity
         run: |
           python3 scripts/release/verify_product.py \
-            --binary target/release/stalwart \
+            --binary "$RUNNER_TEMP/candidate/stalwart" \
             --source-commit "$(git rev-parse HEAD)" --ref "$GITHUB_REF" \
             --inspect-elf --output "$RUNNER_TEMP/stalwart.provenance.json"
 
+      - name: Record product identity
+        id: identity
+        env:
+          RELEASE_SHA256: ${{ inputs.release-sha256 }}
+          RELEASE_RUN_ID: ${{ needs.style.outputs.run-id }}
+        run: |
+          python3 -I scripts/release/ci_candidate.py identity \
+            --binary "$RUNNER_TEMP/candidate/stalwart" \
+            --provenance "$RUNNER_TEMP/stalwart.provenance.json" \
+            --expected-sha256 "$RELEASE_SHA256"
+
       # An artifact upload drops the executable bit, so the binary travels in a tar archive.
       - name: Package product binary
-        run: tar -C target/release -cf "$RUNNER_TEMP/stalwart-product.tar" stalwart
+        run: tar -C "$RUNNER_TEMP/candidate" -cf "$RUNNER_TEMP/stalwart-product.tar" stalwart
 
       - name: Upload product binary
         uses: actions/upload-artifact@v7.0.1
@@ -528,6 +645,12 @@ jobs:
 
       - name: Extract product binary
         run: tar -xf "$RUNNER_TEMP/product/stalwart-product.tar" -C "$RUNNER_TEMP/product"
+
+      - name: Verify product binary
+        env:
+          PRODUCT_SOURCE: ${{ needs.product-build.outputs.source-commit }}
+          PRODUCT_SHA256: ${{ needs.product-build.outputs.binary-sha256 }}
+        run: python3 -I scripts/release/ci_candidate.py consumer --binary "$RUNNER_TEMP/product/stalwart"
 
       - name: Fetch pinned independent client suite
         run: |
@@ -595,6 +718,12 @@ jobs:
       - name: Extract product binary
         run: tar -xf "$RUNNER_TEMP/product/stalwart-product.tar" -C "$RUNNER_TEMP/product"
 
+      - name: Verify product binary
+        env:
+          PRODUCT_SOURCE: ${{ needs.product-build.outputs.source-commit }}
+          PRODUCT_SHA256: ${{ needs.product-build.outputs.binary-sha256 }}
+        run: python3 -I scripts/release/ci_candidate.py consumer --binary "$RUNNER_TEMP/product/stalwart"
+
       - name: Fresh store create, restart and readback
         run: |
           python -B tests/product/fresh_store.py \
@@ -613,6 +742,120 @@ jobs:
           path: |
             ${{ runner.temp }}/fresh-store-logs/server.log
             ${{ runner.temp }}/fresh-store-logs/fresh-store.log
+
+  upgrade-store:
+    name: Two-binary Store Upgrade
+    needs: product-build
+    # The 1.2.3 upgrade's Task 11: the published 0.4.0-beta.1 writer seeds a
+    # store, and the candidate from product-build upgrades sealed copies of it
+    # lane by lane (tests/product/upgrade_store.py; the lanes and what each
+    # claims are in the upgrade's outcome note). Both binaries are verified
+    # before either runs: the candidate against product-build's outputs, the
+    # writer against its published archive, checksums, raw digest, provenance
+    # and attestations. Only a whitelisted receipt is kept. The limit leaves
+    # the harness's own 70-minute bound (--timeout 4200) and its teardown,
+    # the receipt and its upload about 45 minutes for the steps before the
+    # harness; a cold build of the two helpers with the downloads and the
+    # writer's checks takes about 20, so the harness's bound fires first.
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Download product binary
+        uses: actions/download-artifact@v8
+        with:
+          name: stalwart-product
+          path: ${{ runner.temp }}/product
+
+      - name: Extract product binary
+        run: tar -xf "$RUNNER_TEMP/product/stalwart-product.tar" -C "$RUNNER_TEMP/product"
+
+      - name: Verify product binary
+        env:
+          PRODUCT_SOURCE: ${{ needs.product-build.outputs.source-commit }}
+          PRODUCT_SHA256: ${{ needs.product-build.outputs.binary-sha256 }}
+        run: python3 -I scripts/release/ci_candidate.py consumer --binary "$RUNNER_TEMP/product/stalwart"
+
+      - name: Download published writer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download fork-v0.4.0-beta.1 --repo jaylaney/stalwart \
+            --dir "$RUNNER_TEMP/writer-download" --pattern SHA256SUMS \
+            --pattern stalwart-0.4.0-beta.1-x86_64-unknown-linux-gnu.tar.gz \
+            --pattern stalwart.provenance.json
+
+      - name: Verify published writer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I scripts/release/ci_candidate.py writer \
+            --download "$RUNNER_TEMP/writer-download" --extract "$RUNNER_TEMP/writer-release" \
+            --output "$RUNNER_TEMP/writer/stalwart"
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      # Test tools, never packaged: the offline store inspector and the
+      # passkey client.
+      - name: Build inspector and passkey helper
+        run: cargo build --release --locked -p upgrade-store-inspector -p upgrade-passkey-client
+
+      - name: Check harness failure boundaries
+        run: python -B -m unittest discover -s tests/product -p 'test_upgrade_*.py' -v
+
+      - name: Seed with the writer and run every lane
+        id: harness
+        env:
+          CANDIDATE_SOURCE: ${{ needs.product-build.outputs.source-commit }}
+          CANDIDATE_SHA256: ${{ needs.product-build.outputs.binary-sha256 }}
+        run: |
+          python -B tests/product/upgrade_store.py \
+            --old-binary "$RUNNER_TEMP/writer/stalwart" \
+            --candidate-binary "$RUNNER_TEMP/product/stalwart" \
+            --inspector target/release/upgrade-store-inspector \
+            --passkey-client target/release/upgrade-passkey-client \
+            --old-sha256 f32b7c5c0c799ba77f78eba3583119743410f31ba502b1688b83ac913d3a3d10 \
+            --candidate-sha256 "$CANDIDATE_SHA256" --candidate-source "$CANDIDATE_SOURCE" \
+            --timeout 4200 --log-dir "$RUNNER_TEMP/upgrade-store-logs"
+
+      # The receipt fails when the harness step did not succeed, whatever its
+      # log says.
+      - name: Write upgrade receipt
+        if: ${{ !cancelled() }}
+        env:
+          CANDIDATE_SOURCE: ${{ needs.product-build.outputs.source-commit }}
+          CANDIDATE_SHA256: ${{ needs.product-build.outputs.binary-sha256 }}
+          CANDIDATE_RUN: ${{ needs.product-build.outputs.producing-run }}
+          HARNESS_OUTCOME: ${{ steps.harness.outcome }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/upgrade-receipt"
+          python -I tests/product/upgrade_receipt.py \
+            --log-dir "$RUNNER_TEMP/upgrade-store-logs" \
+            --output "$RUNNER_TEMP/upgrade-receipt/upgrade-receipt.json" \
+            --old-sha256 f32b7c5c0c799ba77f78eba3583119743410f31ba502b1688b83ac913d3a3d10 \
+            --writer-archive-sha256 ef9b4c81df9905f64c0ab5ae282b25cf1f52e179b276b0a0ae28f5825de5c7ef \
+            --candidate-sha256 "$CANDIDATE_SHA256" --candidate-source "$CANDIDATE_SOURCE" \
+            --candidate-run "$CANDIDATE_RUN" --harness-outcome "$HARNESS_OUTCOME"
+
+      - name: Upload upgrade receipt
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: upgrade-store-receipt
+          path: ${{ runner.temp }}/upgrade-receipt/upgrade-receipt.json
+          retention-days: 14
+          if-no-files-found: error
 
   # Retention runs weekly and on request. First resolve the run's Rust toolchain,
   # then build one instrumented target while capturing ordinary test listings.

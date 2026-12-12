@@ -11,7 +11,7 @@ use crate::task_manager::{
 use calcard::icalendar::{ICalendarParticipationStatus, ICalendarProperty};
 use common::{
     DEFAULT_LOGO_BASE64, Server,
-    auth::AccountInfo,
+    auth::{AccountCache, AccountInfo},
     config::groupware::CalendarTemplateVariable,
     i18n::Locale,
     network::{ServerInstance, stream::NullIo},
@@ -25,7 +25,7 @@ use groupware::{
 };
 use mail_builder::{
     MessageBuilder,
-    headers::{HeaderType, content_type::ContentType},
+    headers::{HeaderType, address::Address, content_type::ContentType},
     mime::{BodyPart, MimePart},
 };
 use mail_parser::decoders::html::html_to_text;
@@ -81,6 +81,13 @@ async fn send_imip(
     // Obtain iMIP payload
     let account_id = imip.account_id.document_id();
     let document_id = imip.document_id.document_id();
+    let Some(account) = server
+        .try_account(account_id)
+        .await
+        .caused_by(trc::location!())?
+    else {
+        return Ok(Outcome::Obsolete("Account no longer exists"));
+    };
 
     let sender_domain = imip
         .messages
@@ -93,7 +100,8 @@ async fn send_imip(
     // step and the per-recipient submission are the functions below, called
     // here with upstream's arguments; this body keeps the loop, the events
     // and the outcome.
-    let context = imip_context(server, account_id, document_id, sender_domain).await?;
+    let context =
+        imip_context_with(server, account, account_id, document_id, sender_domain).await?;
     let mut pending = List::default();
     let mut errors = String::new();
 
@@ -171,6 +179,7 @@ async fn send_imip(
         if !retry_to.is_empty() {
             pending.push(TaskCalendarItipContents {
                 from: itip_message.from.clone(),
+                from_name: itip_message.from_name.clone(),
                 to: Map::new(retry_to),
                 is_from_organizer: itip_message.is_from_organizer,
                 i_calendar_data: itip_message.i_calendar_data.clone(),
@@ -251,10 +260,26 @@ impl ImipRejection {
     }
 }
 
-/// `send_imip`'s setup: the logo with its error trace, its CID
-/// `logo.<now>@<domain>`, the event account's info and the formatter.
+/// `send_imip`'s setup for the event account by id (the release 5
+/// submitter's entry): the account read as `account_info` reads it.
 pub(crate) async fn imip_context(
     server: &Server,
+    account_id: u32,
+    document_id: u32,
+    sender_domain: &str,
+) -> trc::Result<ImipContext> {
+    let account = server
+        .account(account_id)
+        .await
+        .caused_by(trc::location!())?;
+    imip_context_with(server, account, account_id, document_id, sender_domain).await
+}
+
+/// `send_imip`'s setup: the logo with its error trace, its CID
+/// `logo.<now>@<domain>`, the event account's info and the formatter.
+pub(crate) async fn imip_context_with(
+    server: &Server,
+    account: Arc<AccountCache>,
     account_id: u32,
     document_id: u32,
     sender_domain: &str,
@@ -289,7 +314,7 @@ pub(crate) async fn imip_context(
     .cid(logo_cid.clone());
 
     let account_info = server
-        .account_info(account_id)
+        .build_account_info(account)
         .await
         .caused_by(trc::location!())?;
     let formatter = TextFormatter::new(account_info.locale().as_str())?;
@@ -412,11 +437,18 @@ impl ImipComposer<'_> {
         };
 
         // Build message
-        let message = compose_imip_message(
-            self.sender_info
-                .description()
-                .unwrap_or(self.sender_info.name()),
-            self.message.from.as_str(),
+        let from = self.message.from.as_str();
+        let sender_info = self.sender_info.as_ref();
+        let from_name = self.message.from_name.as_deref().or_else(|| {
+            sender_info
+                .addresses()
+                .first()
+                .filter(|primary| primary.eq_ignore_ascii_case(from))
+                .map(|_| sender_info.description().unwrap_or(sender_info.name()))
+        });
+        let message = compose_imip_message_from(
+            from_name,
+            from,
             recipient,
             server.core.network.message_id(),
             self.template.subject.as_str(),
@@ -496,8 +528,9 @@ impl ImipComposer<'_> {
     }
 }
 
-/// `send_imip`'s `MessageBuilder` expression (v1.0.1 `imip.rs:192-243`),
-/// with the Message-ID passed in.
+/// `send_imip`'s `MessageBuilder` expression with a display name, as
+/// v1.0.1 wrote it (`imip.rs:192-243`); the release 5 unit test pins it.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compose_imip_message(
     sender_name: &str,
@@ -510,8 +543,35 @@ pub(crate) fn compose_imip_message(
     i_calendar_data: &str,
     logo: MimePart<'static>,
 ) -> Vec<u8> {
+    compose_imip_message_from(
+        Some(sender_name),
+        from,
+        to,
+        message_id,
+        subject,
+        body,
+        method,
+        i_calendar_data,
+        logo,
+    )
+}
+
+/// `send_imip`'s `MessageBuilder` expression (v1.2.3 `imip.rs:207-268`),
+/// with the Message-ID passed in and the From display name optional.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compose_imip_message_from(
+    from_name: Option<&str>,
+    from: &str,
+    to: &str,
+    message_id: String,
+    subject: &str,
+    body: &RenderedBody,
+    method: &str,
+    i_calendar_data: &str,
+    logo: MimePart<'static>,
+) -> Vec<u8> {
     MessageBuilder::new()
-        .from((sender_name, from))
+        .from(Address::new_address(from_name, from))
         .to(to)
         .header("Auto-Submitted", HeaderType::Text("auto-generated".into()))
         .header("Reply-To", HeaderType::Text(from.into()))

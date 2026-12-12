@@ -32,7 +32,10 @@ use serde::Deserialize;
 use std::{borrow::Cow, net::IpAddr, sync::Arc};
 use store::write::now;
 use trc::AddContext;
-use vault::{ZA_MARKER, session::SessionKeys};
+use vault::{
+    ZA_MARKER,
+    session::{SessionKeys, VerifiedCredential},
+};
 
 pub struct Authenticated {
     pub access_token: AccessToken,
@@ -74,6 +77,7 @@ impl Server {
         &self,
         req: &AuthRequest,
     ) -> trc::Result<(Authenticated, Option<Arc<SessionKeys>>)> {
+        let epoch = self.inner.cache.grant_revocations.epoch();
         let result = match &req.credentials {
             Credentials::Basic {
                 username,
@@ -97,7 +101,7 @@ impl Server {
                 .access_token
                 .assert_has_permission(Permission::Authenticate)
                 .map(|access_token| Authenticated {
-                    access_token,
+                    access_token: access_token.with_revocation_epoch(epoch),
                     expires_in: authenticated.expires_in,
                 })
         }) {
@@ -118,6 +122,17 @@ impl Server {
         }
     }
 
+    pub(crate) async fn delay_failed_authentication(&self) {
+        // Random delay to mitigate user enumeration attacks
+        #[cfg(not(any(stalwart_tests, feature = "test_mode")))]
+        {
+            use store::rand::{self, RngExt};
+
+            let delay = rand::rng().random_range(50..500);
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
+    }
+
     /// Failure path of every credential check: a random delay against user
     /// enumeration, then `auth_failure`'s fail2ban accounting. The vault
     /// endpoints use it for their own credential checks.
@@ -127,15 +142,7 @@ impl Server {
         remote_ip: IpAddr,
         username: Option<&str>,
     ) -> trc::Error {
-        // Random delay to mitigate user enumeration attacks
-        #[cfg(not(any(stalwart_tests, feature = "test_mode")))]
-        {
-            use store::rand::{self, RngExt};
-
-            let delay = rand::rng().random_range(50..500);
-            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-        }
-
+        self.delay_failed_authentication().await;
         self.auth_failure(err, remote_ip, username).await
     }
 
@@ -291,12 +298,16 @@ impl Server {
                         },
                         &self.inner.data.password_verifier,
                     )
-                    .await?
+                    .await
             } else {
                 directory
                     .authenticate(&req.credentials, &self.inner.data.password_verifier)
-                    .await?
-            };
+                    .await
+            }
+            .map_err(|err| {
+                err.ctx_unique(trc::Key::AccountName, CompactString::from(auth_as_address))
+                    .ctx_unique(trc::Key::SpanId, req.session_id)
+            })?;
 
             // The directory may name another account; refused before
             // synchronization could overwrite its marker, and before a
@@ -333,8 +344,8 @@ impl Server {
                         .za_verify_password(account_id, secret, mfa_token)
                         .await?
                     {
-                        ZaVerification::Valid(keys) => {
-                            (SecretVerificationResult::Valid, Some(keys))
+                        ZaVerification::Valid(keys, credential) => {
+                            (SecretVerificationResult::Valid, Some((keys, credential)))
                         }
                         ZaVerification::Invalid => (SecretVerificationResult::Invalid, None),
                         ZaVerification::MissingMfaToken => {
@@ -363,6 +374,11 @@ impl Server {
                     )
                 };
 
+                #[cfg(feature = "test_mode")]
+                if session_keys.is_some() {
+                    crate::za::test_hooks::verified_read_pause_point(account_id).await;
+                }
+
                 match result {
                     SecretVerificationResult::Valid => {
                         is_alias_login = account.name != auth_as_local;
@@ -370,7 +386,9 @@ impl Server {
                             .await
                             .and_then(|token| AccessToken::new(token, req.remote_ip))
                             .map(|token| match session_keys {
-                                Some(keys) => token.with_session_keys(keys),
+                                Some((keys, credential)) => {
+                                    token.with_za_credential(credential).with_session_keys(keys)
+                                }
                                 None => token,
                             })
                     }
@@ -480,7 +498,7 @@ impl Server {
         }
 
         if token.starts_with(TOKEN_HEADER) {
-            return self.authenticate_oauth_token(token, req.remote_ip).await;
+            return self.authenticate_oauth_token(req, token).await;
         }
 
         // Obtain external directory, if any. When no username is supplied
@@ -506,13 +524,21 @@ impl Server {
                         }),
                     };
                     let expires_in = external.expires_at.map(|exp| exp.saturating_sub(now()));
-                    return self
+                    let account_name = CompactString::from(external.account.email.as_str());
+                    let access_token = self
                         .build_directory_token(external.account, req.remote_ip)
-                        .await
-                        .map(|access_token| Authenticated {
-                            access_token: access_token.with_token_scope(token_scope),
-                            expires_in,
-                        });
+                        .await?;
+                    trc::event!(
+                        Auth(trc::AuthEvent::Success),
+                        AccountName = account_name,
+                        AccountId = access_token.account_id(),
+                        SpanId = req.session_id,
+                        Details = "Authenticated with external OAuth token",
+                    );
+                    return Ok(Authenticated {
+                        access_token: access_token.with_token_scope(token_scope),
+                        expires_in,
+                    });
                 }
                 Err(err) => {
                     external_error = Some(err);
@@ -521,7 +547,7 @@ impl Server {
         }
 
         // Internal OAuth
-        match self.authenticate_oauth_token(token, req.remote_ip).await {
+        match self.authenticate_oauth_token(req, token).await {
             Ok(authenticated) => Ok(authenticated),
             Err(err) => {
                 if let Some(external_error) = external_error {
@@ -588,8 +614,8 @@ impl Server {
 
     async fn authenticate_oauth_token(
         &self,
+        req: &AuthRequest,
         token: &str,
-        remote_ip: IpAddr,
     ) -> trc::Result<Authenticated> {
         let token_info = self
             .decode_access_token(GrantType::AccessToken.into(), token)
@@ -613,15 +639,36 @@ impl Server {
             .oauth_grant_scope(grant.id, token_info.account_id)
             .await?;
 
-        AccessToken::renew(inner, None, Some(token_scope), remote_ip).map(|access_token| {
-            Authenticated {
-                access_token,
-                expires_in: Some(token_info.expires_in),
-            }
+        let mut access_token = AccessToken::renew(inner, None, Some(token_scope), req.remote_ip)?;
+        // Upgrade design: a key account's fork bearer renews from its grant,
+        // signed expiry and original version (keyed or not).
+        if token_info.credential_version != 0
+            && self
+                .account(token_info.account_id)
+                .await
+                .caused_by(trc::location!())?
+                .is_key_account()
+        {
+            access_token = access_token.with_za_credential(VerifiedCredential::Bearer {
+                grant_id: grant.id,
+                signed_expiry: token_info.expiry,
+                credential_version: token_info.credential_version,
+            });
+        }
+        trc::event!(
+            Auth(trc::AuthEvent::Success),
+            AccountId = token_info.account_id,
+            Id = grant.id,
+            SpanId = req.session_id,
+            Details = "Authenticated with OAuth token",
+        );
+        Ok(Authenticated {
+            access_token,
+            expires_in: Some(token_info.expires_in),
         })
     }
 
-    async fn impersonated_account_id(&self, username: &Username) -> trc::Result<Option<u32>> {
+    pub async fn impersonated_account_id(&self, username: &Username) -> trc::Result<Option<u32>> {
         let address = username.address();
 
         if let Some(account_id) = self.account_id_from_email(address, false).await? {
@@ -739,13 +786,19 @@ impl Server {
                 } else {
                     None
                 };
+                #[cfg(feature = "test_mode")]
+                if session_keys.is_some() {
+                    crate::za::test_hooks::verified_read_pause_point(account_id).await;
+                }
                 let token = self
                     .access_token_from_account(account_id, structs::Account::User(account))
                     .await?;
 
                 AccessToken::new_scoped(token, credential_id, remote_ip)
                     .map(|token| match session_keys {
-                        Some(keys) => token.with_session_keys(keys),
+                        Some((keys, credential)) => {
+                            token.with_za_credential(credential).with_session_keys(keys)
+                        }
                         None => token,
                     })
                     .add_context(|ctx| ctx.span_id(span_id))

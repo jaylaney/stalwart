@@ -120,18 +120,13 @@ pub async fn test(
         .await
         .assert_contains("MESSAGES 1")
         .assert_contains("UNSEEN 1");
+    // v1.2.x announces a new message in the selected mailbox with EXISTS
+    // only; it no longer follows it with an unsolicited FETCH of its flags
+    // (`View::sync` queues added rows as pending, not as changed UIDs).
     imap_check
         .assert_read(Type::Status, ResponseType::Ok)
         .await
         .assert_contains("* 1 EXISTS");
-    imap_check
-        .assert_read(Type::Status, ResponseType::Ok)
-        .await
-        .assert_contains(if key_mode {
-            "* 1 FETCH (FLAGS () UID 1)"
-        } else {
-            "* 1 FETCH (FLAGS ($hasnoattachment) UID 1)"
-        });
 
     // Delete message and expect an update
     imap.send("SELECT Parmeggiano").await;

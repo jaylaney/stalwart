@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
+use super::za::za_admit_socket;
 use crate::api::{
     ToRequestError, notifications_into_push_objects,
     request::{RequestHandler, za_jmap_untraced},
@@ -30,9 +31,9 @@ use jmap_proto::{
 use std::future::Future;
 use std::time::Instant;
 use tokio_tungstenite::WebSocketStream;
-use trc::JmapEvent;
+use trc::{JmapEvent, LimitEvent};
 use tungstenite::{
-    Message,
+    Error as WsError, Message,
     protocol::{CloseFrame, frame::coding::CloseCode},
 };
 use types::type_state::{DataType, StateChange};
@@ -52,7 +53,7 @@ impl WebSocketHandler for Server {
     async fn handle_websocket_stream(
         &self,
         mut stream: WebSocketStream<TokioIo<Upgraded>>,
-        mut access_token: AccessToken,
+        access_token: AccessToken,
         epoch: RevocationEpoch,
         session: HttpSessionData,
     ) {
@@ -71,6 +72,14 @@ impl WebSocketHandler for Server {
         let mut last_heartbeat = Instant::now() - heartbeat;
         let mut next_event = heartbeat;
 
+        #[cfg(feature = "test_mode")]
+        common::za::test_hooks::stream_subscribe_pause_point(access_token.account_id()).await;
+        // Task 5: checked again before subscribing (`za_stream_admit`).
+        let Some(admitted) = za_admit_socket(self, &mut stream, access_token, &session).await
+        else {
+            return;
+        };
+        let mut access_token = admitted;
         // Register with push manager
         let mut allowed_types = Bitmap::all();
         access_token.restrict_data_types(&mut allowed_types);
@@ -94,6 +103,8 @@ impl WebSocketHandler for Server {
                                         self.core.jmap.request_max_size,
                                     ) {
                                         Ok(WebSocketMessage::Request(mut request)) => {
+                                            #[cfg(feature = "test_mode")]
+                                            common::za::test_hooks::stream_dispatch_pause_point(access_token.account_id()).await;
                                             let server = self.inner.build_server();
                                             let renewal = match access_token
                                                 .grant_id()
@@ -115,7 +126,7 @@ impl WebSocketHandler for Server {
                                                     }
                                                     Ok(())
                                                 }
-                                                Err(err) if matches!(err.as_ref(), trc::EventType::Auth(_) | trc::EventType::Security(_)) => {
+                                                Err(err) if access_token.za_stream_refused(&err) => {
                                                     trc::event!(
                                                         Jmap(JmapEvent::WebsocketStop),
                                                         SpanId = session.session_id,
@@ -145,7 +156,8 @@ impl WebSocketHandler for Server {
                                                                 &mut reservation,
                                                             )
                                                             .await;
-                                                        match WebSocketResponse::from_response(response, request.id).to_json() {
+                                                        let response = WebSocketResponse::from_response(response, request.id);
+                                                        match response.to_json() {
                                                             Ok(response) => response,
                                                             Err(err) => {
                                                                 trc::event!(
@@ -154,7 +166,7 @@ impl WebSocketHandler for Server {
                                                                     SpanId = session.session_id,
                                                                     Reason = err.to_compact_string()
                                                                 );
-                                                                WebSocketRequestError::from(RequestError::internal_server_error()).to_json()
+                                                                WebSocketRequestError::from_error(RequestError::internal_server_error(), response.request_id).to_json()
                                                             }
                                                         }
                                                     }
@@ -185,18 +197,23 @@ impl WebSocketHandler for Server {
                                         }
                                         Err(err) => {
                                             // Spec section 10, "Traces": the parser's error can
-                                            // echo the message, which a key account's must not.
-                                            let err = if err.matches(trc::EventType::Jmap(JmapEvent::NotRequest))
-                                                && za_jmap_untraced(self, access_token.account_id()).await
+                                            // echo the message, which a key account's must not
+                                            // (v1.2.x adds `NotJson` and `UnknownCapability`).
+                                            let error = match [
+                                                JmapEvent::NotRequest,
+                                                JmapEvent::NotJson,
+                                                JmapEvent::UnknownCapability,
+                                            ]
+                                            .into_iter()
+                                            .find(|event| err.error.matches(trc::EventType::Jmap(*event)))
                                             {
-                                                JmapEvent::NotRequest
-                                                    .into_err()
-                                                    .reason("invalid JMAP request")
-                                            } else {
-                                                err
+                                                Some(event) if za_jmap_untraced(self, access_token.account_id()).await => {
+                                                    event.into_err().reason("invalid JMAP request")
+                                                }
+                                                _ => err.error,
                                             };
-                                            let response = WebSocketRequestError::from(err.to_request_error()).to_json();
-                                            trc::error!(err.details("Failed to parse WebSocket message").span_id(session.session_id));
+                                            let response = WebSocketRequestError::from_error(error.to_request_error(), err.request_id).to_json();
+                                            trc::error!(error.details("Rejected WebSocket message").span_id(session.session_id));
                                             response
                                         },
                                     };
@@ -217,8 +234,8 @@ impl WebSocketHandler for Server {
                                         );
                                     }
                                 }
-                                Message::Close(frame) => {
-                                    let _ = stream.close(frame).await;
+                                Message::Close(_) => {
+                                    let _ = stream.flush().await;
                                     break;
                                 }
                                 _ => (),
@@ -226,6 +243,18 @@ impl WebSocketHandler for Server {
 
                             last_request = Instant::now();
                             last_heartbeat = Instant::now();
+                        }
+                        Ok(Some(Err(WsError::Capacity(err)))) => {
+                            trc::event!(
+                                Limit(LimitEvent::SizeRequest),
+                                SpanId = session.session_id,
+                                Reason = err.to_compact_string()
+                            );
+                            let _ = stream.close(Some(CloseFrame {
+                                code: CloseCode::Size,
+                                reason: "Message too big".into(),
+                            })).await;
+                            break;
                         }
                         Ok(Some(Err(err))) => {
                             trc::event!(Jmap(JmapEvent::WebsocketError),
@@ -310,6 +339,35 @@ impl WebSocketHandler for Server {
                 // Send any queued changes
                 let elapsed = last_changes_sent.elapsed();
                 if elapsed >= throttle {
+                    #[cfg(feature = "test_mode")]
+                    common::za::test_hooks::stream_flush_pause_point(access_token.account_id())
+                        .await;
+                    if !self.is_access_token_current(&access_token) {
+                        match self
+                            .refresh_access_token(&access_token, session.remote_ip)
+                            .await
+                        {
+                            Ok(Some(renewed)) => access_token = renewed,
+                            Ok(None) => {}
+                            Err(err) if access_token.za_stream_refused(&err) => {
+                                trc::event!(
+                                    Jmap(JmapEvent::WebsocketStop),
+                                    SpanId = session.session_id,
+                                    Reason = "Authorization revoked"
+                                );
+                                let _ = stream
+                                    .close(Some(CloseFrame {
+                                        code: CloseCode::Policy,
+                                        reason: "Authorization revoked".into(),
+                                    }))
+                                    .await;
+                                break;
+                            }
+                            Err(err) => {
+                                trc::error!(err.span_id(session.session_id));
+                            }
+                        }
+                    }
                     for push in notifications_into_push_objects(std::mem::take(&mut notifications))
                     {
                         let payload = WebSocketPushObject {

@@ -110,25 +110,36 @@ mod tests {
     #[test]
     fn key_accounts_are_offered_no_metadata() {
         for capability in Capability::all_capabilities() {
-            // Ordinary account, ordinary caller: upstream's capabilities.
-            assert!(!za_hidden_capability(false, false, *capability));
             let metadata = *capability == Capability::Metadata;
-            // A key account: no metadata. Spec 6.10: the calendar
-            // capabilities are offered, so nothing but metadata is hidden.
+            let mdn = *capability == Capability::Mdn;
+            // Ordinary account, ordinary caller: upstream's capabilities.
+            assert!(!za_hidden_capability(false, false, false, *capability));
+            // A key account (so protected): no metadata, and no MDN (the
+            // 1.2.3 upgrade's MDN row). Spec 6.10: the calendar
+            // capabilities are offered, so nothing else is hidden.
             assert_eq!(
-                za_hidden_capability(true, false, *capability),
-                metadata,
+                za_hidden_capability(true, false, true, *capability),
+                metadata || mdn,
                 "{capability:?}"
             );
             assert_eq!(
-                za_hidden_capability(true, true, *capability),
-                metadata,
+                za_hidden_capability(true, true, true, *capability),
+                metadata || mdn,
                 "{capability:?}"
             );
-            // An ordinary account read by a key account: no metadata only.
+            // An ordinary account read by a key account: no metadata or MDN
+            // only.
             assert_eq!(
-                za_hidden_capability(false, true, *capability),
-                metadata,
+                za_hidden_capability(false, true, true, *capability),
+                metadata || mdn,
+                "{capability:?}"
+            );
+            // A protected account or caller that is not a key account (a
+            // pending record without its marker): no MDN, metadata kept, as
+            // its own rule reads the key flag.
+            assert_eq!(
+                za_hidden_capability(false, false, true, *capability),
+                mdn,
                 "{capability:?}"
             );
         }

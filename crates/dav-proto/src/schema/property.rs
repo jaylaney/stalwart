@@ -107,6 +107,16 @@ pub enum CalDavProperty {
     ScheduleDefaultCalendarURL,
     ScheduleTag,
     ScheduleCalendarTransp,
+    CalendarAvailability(AvailabilityNamespace),
+    CalendarColor,
+    CalendarOrder,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(serde::Serialize, serde::Deserialize))]
+pub enum AvailabilityNamespace {
+    CalDav,
+    CalendarServer,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

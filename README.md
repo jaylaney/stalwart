@@ -85,14 +85,12 @@ for sealed fields, visible metadata and security boundaries.
 
 ## Development
 
-The fork is based on upstream Stalwart `v1.0.3` (`8b32686532d34623e9ce8e1237cf2bed9554af38`)
+The fork is based on upstream Stalwart `v1.2.3` (`a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e`)
 and has an independent release version recorded in [fork-release.toml](fork-release.toml).
 `stalwart --version` prints both versions and the source commit. See the [fork changelog](CHANGELOG-fork.md) for releases.
 
-Fresh stores only: a build on the 1.0 base cannot open a store written by upstream 0.16 or
-by the fork's earlier 0.16-based releases (`0.1.x`), and there is no conversion. Those stores
-are not supported. Moving an installation means a fresh store and new account setup (new
-setup tokens and enrolment), keeping the old store and binary for rollback.
+Moving from upstream 0.16 or the fork's 0.16-based releases (`0.1.x`) requires a fresh store
+and new account setup. Keep the old store and binary for rollback.
 
 Build the fork from source with stable Rust:
 
@@ -100,7 +98,8 @@ Build the fork from source with stable Rust:
 cargo build --release -p stalwart --no-default-features --features rocks
 ```
 
-The product build excludes enterprise features. Do not deploy builds with the `test_mode`
+The product build excludes enterprise features and upstream's Microsoft Exchange protocols
+(the `exchange` feature, which has no zero-access gates). Do not deploy builds with the `test_mode`
 feature, which weakens password hashing for tests.
 
 - [Developer guide](docs/README-dev.md): prerequisites, builds, tests, account setup and

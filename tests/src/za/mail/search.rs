@@ -167,6 +167,7 @@ pub async fn test(test: &mut TestServer) {
     content_view_resamples_after_nonpublishing_deletion(test, &key.account).await;
     saved_search_previous_result(&key, &plain).await;
     guarded_saved_search_dependency(test, &key.account).await;
+    upgrade_search_term_parity(test, &admin).await;
 
     for account in [&key.account, &plain.account] {
         test.destroy_all_mailboxes(account).await;
@@ -1309,6 +1310,11 @@ async fn unavailable_refusal(test: &TestServer, account: &Account) {
     let reply = account.jmap_method_call("Email/query", args).await;
     assert_eq!(reply.name_at(0), "Email/query", "{:?}", reply.0);
     assert_eq!(reply.ids().count(), 1, "{:?}", reply.0);
+    // v1.2.3 searches only the messages the session has announced (a
+    // message delivered while it was selected enters the view at its
+    // EXISTS, after the command that found it), for every account: the
+    // refused searches above announced nothing, so NOOP announces it.
+    imap.send_ok("NOOP").await;
     let result = served(&mut imap, &format!("SEARCH BODY {TERM}"), "* SEARCH").await;
     assert_eq!(result.split_whitespace().count(), 3, "{result}");
     imap.send_ok("LOGOUT").await;
@@ -1992,10 +1998,13 @@ async fn guarded_saved_search_dependency(test: &TestServer, account: &Account) {
         server: test.server.clone(),
         session_id: 0,
         mailboxes: Default::default(),
-        stream_tx: Arc::new(tokio::sync::Mutex::new(stream_tx)),
+        stream_tx: Arc::new(tokio::sync::Mutex::new(
+            imap::core::compress::DeflateWriter::new(stream_tx),
+        )),
         state: Default::default(),
         remote_addr: "127.0.0.1".parse().unwrap(),
         in_flight: None,
+        za_refused: Default::default(),
     });
 
     for command in [
@@ -2193,4 +2202,223 @@ async fn visible_field_document(test: &TestServer, key_id: u32, plain_id: u32) {
         !plain.documents_are_ids_only(),
         "the control's documents list their terms"
     );
+}
+
+const MIGRATION_SENDER: &str = "alerts@mx.migrationneedle.example";
+const MIGRATION_ID: &str = "migrationneedle-7f3a@mx.migrationneedle.example";
+const MIGRATION_OTHER_ID: &str = "migrationneedle-7f3a@mx.otherneedle.example";
+const MIGRATION_PARTIAL: &str = "migrationneedle-7f3a";
+
+/// Search across the 1.2.3 upgrade: the target's term rules (address labels,
+/// Message-ID matching with or without brackets, the malformed sent date's
+/// fallback to the arrival time) answer new mail alike for a key and an ordinary account,
+/// and the key account's shared-store documents still hold ids only.
+async fn upgrade_search_term_parity(test: &mut TestServer, admin: &Account) {
+    println!("upgrade_search_term_parity");
+    let key = key_mail_account(test, "keymail69@example.com", STRONG).await;
+    let plain = admin
+        .create_user_account(
+            "plainmail60@example.com",
+            STRONG,
+            "Upgrade parity control",
+            &[],
+            user_permissions(),
+        )
+        .await;
+    // 31 February is not a date: 1.2.3 drops it, so the sent date falls
+    // back to the arrival time instead of rolling over into March.
+    let expected = format!(
+        "From: Migration Alerts <{MIGRATION_SENDER}>\r\n\
+         To: Recipient <recipient@example.com>\r\n\
+         Subject: Quarterly status\r\n\
+         Message-ID: <{MIGRATION_ID}>\r\n\
+         Date: Mon, 31 Feb 2025 10:00:00 +0000\r\n\
+         \r\n\
+         Routine status report\r\n"
+    );
+    let decoy = "From: Other Sender <other@example.org>\r\n\
+         To: Recipient <recipient@example.com>\r\n\
+         Subject: Weekly digest\r\n\
+         Message-ID: <status-7f3a@example.org>\r\n\
+         Date: Tue, 20 Oct 2026 10:00:00 +0000\r\n\
+         \r\n\
+         Nothing to report\r\n";
+    for account in [&key, &plain] {
+        deliver(test, MIGRATION_SENDER, account.name(), &expected).await;
+        deliver(test, "other@example.org", account.name(), decoy).await;
+    }
+    wait_for_delivery(test).await;
+
+    let yesterday = DateTime::from_timestamp(now() as i64 - 86_400);
+    let since = format!(
+        "{}-{}-{}",
+        yesterday.day,
+        [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+        ][usize::from(yesterday.month) - 1],
+        yesterday.year
+    );
+    // Upstream's internal search store plans a `KeyValueMatch::Equals` header
+    // leaf from the value's words, exactly as it plans `Contains`
+    // (`Leaf::plan`), so a partial identifier whose words the stored one holds
+    // matches. Keyed resolution always follows the internal store, so with
+    // an external backend only the key account keeps this behaviour (search
+    // design 7.5).
+    let internal = test.server.search_store().internal_fts().is_some();
+    let mut partial = Vec::new();
+    for account in [&key, &plain] {
+        let name = account.name();
+        let reply = account
+            .jmap_method_call(
+                "Email/get",
+                json!({
+                    "accountId": account.id_string(), "ids": null,
+                    "properties": ["id", "messageId", "sentAt"],
+                }),
+            )
+            .await;
+        assert_eq!(reply.list().len(), 2, "{name}: {:?}", reply.0);
+        let found = reply
+            .list()
+            .iter()
+            .find(|email| email["messageId"] == json!([MIGRATION_ID]))
+            .unwrap_or_else(|| panic!("{name}: {:?}", reply.0));
+        let id = found["id"].as_str().unwrap().to_string();
+        assert_eq!(found["sentAt"], Value::Null, "{name}: {found}");
+        assert!(
+            reply
+                .list()
+                .iter()
+                .any(|email| email["id"] != id.as_str() && email["sentAt"].is_string()),
+            "{name}: {:?}",
+            reply.0
+        );
+
+        for (filter, matches) in [
+            (json!({ "from": "migrationneedle" }), true),
+            (json!({ "text": "migrationneedle" }), true),
+            (
+                json!({ "header": ["Message-ID", format!("<{MIGRATION_ID}>")] }),
+                true,
+            ),
+            (json!({ "header": ["Message-ID", MIGRATION_ID] }), true),
+            // A different identifier that shares the local part.
+            (
+                json!({ "header": ["Message-ID", format!("<{MIGRATION_OTHER_ID}>")] }),
+                false,
+            ),
+        ] {
+            let reply = account
+                .jmap_method_call(
+                    "Email/query",
+                    query_args(account, Some(filter.clone()), None, false),
+                )
+                .await;
+            assert_eq!(
+                reply.name_at(0),
+                "Email/query",
+                "{name} {filter}: {:?}",
+                reply.0
+            );
+            let ids = reply.ids().map(str::to_string).collect::<Vec<_>>();
+            let wanted = if matches { vec![id.clone()] } else { vec![] };
+            assert_eq!(ids, wanted, "{name} {filter}");
+        }
+        // A partial identifier matches on the internal store, in both modes.
+        let reply = account
+            .jmap_method_call(
+                "Email/query",
+                query_args(
+                    account,
+                    Some(json!({ "header": ["Message-ID", MIGRATION_PARTIAL] })),
+                    None,
+                    false,
+                ),
+            )
+            .await;
+        let ids = reply.ids().map(str::to_string).collect::<Vec<_>>();
+        if internal {
+            assert_eq!(ids, [id.clone()], "{name}: a partial identifier");
+        } else {
+            assert!(ids.is_empty() || ids == [id.clone()], "{name}: {ids:?}");
+        }
+        partial.push(("jmap", !ids.is_empty()));
+
+        // The message delivered first holds UID 1 in a fresh INBOX.
+        let mut imap = imap_session(account, b"_migration ").await;
+        for (command, answer) in [
+            ("UID SEARCH FROM migrationneedle".to_string(), "* SEARCH 1"),
+            ("UID SEARCH TEXT migrationneedle".to_string(), "* SEARCH 1"),
+            (
+                format!("UID SEARCH HEADER Message-ID \"<{MIGRATION_ID}>\""),
+                "* SEARCH 1",
+            ),
+            (
+                format!("UID SEARCH HEADER Message-ID \"{MIGRATION_ID}\""),
+                "* SEARCH 1",
+            ),
+            (
+                format!("UID SEARCH HEADER Message-ID \"<{MIGRATION_OTHER_ID}>\""),
+                "* SEARCH",
+            ),
+            (format!("UID SEARCH SENTSINCE {since}"), "* SEARCH 1"),
+            (
+                "UID SEARCH SENTSINCE 1-Mar-2025 SENTBEFORE 1-Apr-2025".to_string(),
+                "* SEARCH",
+            ),
+        ] {
+            assert_eq!(
+                served(&mut imap, &command, "* SEARCH").await,
+                answer,
+                "{name}: {command}"
+            );
+        }
+        let answer = served(
+            &mut imap,
+            &format!("UID SEARCH HEADER Message-ID \"{MIGRATION_PARTIAL}\""),
+            "* SEARCH",
+        )
+        .await;
+        if internal {
+            assert_eq!(answer, "* SEARCH 1", "{name}: a partial identifier");
+        } else {
+            assert!(
+                answer == "* SEARCH" || answer == "* SEARCH 1",
+                "{name}: {answer}"
+            );
+        }
+        partial.push(("imap", answer == "* SEARCH 1"));
+        imap.send_ok("LOGOUT").await;
+    }
+    let (key_partial, plain_partial) = partial.split_at(2);
+    println!(
+        "upgrade_search_term_parity: partial identifier matches key {key_partial:?} \
+         plain {plain_partial:?}"
+    );
+    // Parity holds on the internal store only: an external backend compares
+    // an ordinary account's whole identifier.
+    if internal {
+        assert_eq!(
+            key_partial, plain_partial,
+            "the key and the ordinary account answer a partial identifier differently"
+        );
+    }
+
+    if internal {
+        let key_id = key.id().document_id();
+        let documents = search_keys(test, key_id, SearchIndex::Email).await;
+        assert_eq!(documents.document_ids().len(), 2);
+        assert_eq!(documents.terms, 0, "a key account's index holds no term");
+        assert!(
+            documents.documents_are_ids_only(),
+            "a key account's search document holds more than its ids: {documents:?}"
+        );
+        let plain_documents = search_keys(test, plain.id().document_id(), SearchIndex::Email).await;
+        assert!(plain_documents.terms > 0, "the control's index holds terms");
+    }
+
+    for account in [&key, &plain] {
+        test.destroy_all_mailboxes(account).await;
+    }
+    wait_for_delivery(test).await;
 }

@@ -14,6 +14,8 @@ members = [
     "crates/managesieve",
     "crates/pop3",
     "crates/dav-proto",
+    "crates/exchange-proto",
+    "crates/exchange",
     "crates/scim-proto",
     "crates/scim",
     "crates/dav",
@@ -38,7 +40,10 @@ members = [
     "crates/jmap-tools",
     "crates/s3",
     "crates/crypto",
+    "crates/fdb",
     "tests",
+    "tests/passkey-client",
+    "tests/store-inspector",
 ]
 default-members = [
     "crates/main",
@@ -54,6 +59,8 @@ default-members = [
     "crates/managesieve",
     "crates/pop3",
     "crates/dav-proto",
+    "crates/exchange-proto",
+    "crates/exchange",
     "crates/scim-proto",
     "crates/scim",
     "crates/dav",
@@ -150,3 +157,4 @@ hickory-proto = { git = "https://github.com/stalwartlabs/hickory-dns", branch = 
 hickory-net = { git = "https://github.com/stalwartlabs/hickory-dns", branch = "stalwart/0.26" }
 hickory-resolver = { git = "https://github.com/stalwartlabs/hickory-dns", branch = "stalwart/0.26" }
 librocksdb-sys = { git = "https://github.com/stalwartlabs/rust-rocksdb", branch = "stalwart/0.25" }
+rxing = { git = "https://github.com/stalwartlabs/rxing", branch = "finder-candidate-cap-0.9.4" }

@@ -101,7 +101,9 @@ pub async fn test(test: &TestServer) {
     .await;
     assert_ping(&mut event_rx).await;
 
-    // Import email and expect EmailDelivery state change
+    // Import email and expect a state change. Since v1.2.x only delivery
+    // raises EmailDelivery (an EmailPush); an import changes Email, Thread
+    // and Mailbox only.
     let account_id = account.id().document_id();
     let before_import = if key_accounts_mode() {
         Some(email_watermark(test, account_id).await)
@@ -133,7 +135,7 @@ pub async fn test(test: &TestServer) {
             .parse::<Id>()
             .unwrap()
             .document_id();
-        let (delivery, triples) = import_states(
+        let (insert, triples) = import_states(
             test,
             account_id,
             imported_document,
@@ -141,10 +143,10 @@ pub async fn test(test: &TestServer) {
             after_import,
         )
         .await;
+        assert!(triples.contains(&insert), "{insert} not in {triples:?}");
         assert_import_state(
             &mut event_rx,
             account.id_string(),
-            &delivery,
             &triples,
             Duration::from_secs(2),
         )
@@ -153,12 +155,7 @@ pub async fn test(test: &TestServer) {
         assert_state(
             &mut event_rx,
             account.id_string(),
-            &[
-                DataType::EmailDelivery,
-                DataType::Email,
-                DataType::Thread,
-                DataType::Mailbox,
-            ],
+            &[DataType::Email, DataType::Thread, DataType::Mailbox],
         )
         .await;
         assert_ping(&mut event_rx).await;
@@ -281,21 +278,19 @@ fn only_item(changes: &[Change]) -> Change {
 async fn assert_import_state(
     event_rx: &mut mpsc::Receiver<Changes>,
     account_id: &str,
-    delivery: &str,
     triples: &[String],
     wait: Duration,
 ) {
     let latest = triples.last().unwrap();
     let deadline = tokio::time::Instant::now() + wait;
-    let mut saw_delivery = false;
     let mut saw_latest = false;
     loop {
         let mut frame = tokio::time::timeout_at(deadline, event_rx.recv())
             .await
             .unwrap_or_else(|_| {
                 panic!(
-                    "import timed out waiting for operation coverage and ping. \
-                     Delivery {delivery} seen {saw_delivery}, latest state {latest} seen {saw_latest}"
+                    "import timed out waiting for the latest state and ping. \
+                     the latest state {latest} seen {saw_latest}"
                 )
             })
             .expect("EventSource closed during import");
@@ -304,39 +299,34 @@ async fn assert_import_state(
             .changes("ping")
             .is_some_and(|mut types| types.next().is_none())
         {
-            if saw_delivery && saw_latest {
+            if saw_latest {
                 break;
             }
             continue;
         }
 
-        let mut changes = frame
+        let changes = frame
             .account_changes(account_id)
             .unwrap_or_else(|| panic!("missing import account {account_id}: {frame:?}"));
-        assert!(!changes.is_empty(), "empty import state frame");
-        if let Some(state) = changes.remove(&DataType::EmailDelivery) {
-            assert_eq!(state, delivery, "unexpected import delivery state");
-            assert!(!saw_delivery, "duplicate import delivery {delivery}");
-            saw_delivery = true;
+        if let Some(state) = changes.get(&DataType::EmailDelivery) {
+            panic!("import raised EmailDelivery {state}");
         }
-        if !changes.is_empty() {
-            let email = changes.get(&DataType::Email);
-            assert!(
-                changes.len() == 3
-                    && email.is_some()
-                    && changes.get(&DataType::Thread) == email
-                    && changes.get(&DataType::Mailbox) == email,
-                "expected Email, Thread and Mailbox at the same state: {changes:?}",
-            );
-            let state = email.unwrap();
-            assert!(
-                triples.contains(state),
-                "unexpected import triple state {state}, expected one of {triples:?}"
-            );
-            saw_latest |= state == latest;
-        }
+        let email = changes.get(&DataType::Email);
+        assert!(
+            changes.len() == 3
+                && email.is_some()
+                && changes.get(&DataType::Thread) == email
+                && changes.get(&DataType::Mailbox) == email,
+            "expected Email, Thread and Mailbox at the same state: {changes:?}",
+        );
+        let state = email.unwrap();
+        assert!(
+            triples.contains(state),
+            "unexpected import triple state {state}, expected one of {triples:?}"
+        );
+        saw_latest |= state == latest;
     }
-    println!("Keyed EventSource import received delivery {delivery} and latest state {latest}");
+    println!("Keyed EventSource import received latest state {latest}");
 }
 
 async fn assert_state(
@@ -411,65 +401,35 @@ mod tests {
             tx.try_send(frame).unwrap();
         }
         let triples = [EARLIER, DELIVERY, LATEST].map(str::to_owned);
-        assert_import_state(
-            &mut rx,
-            ACCOUNT,
-            DELIVERY,
-            &triples,
-            Duration::from_millis(100),
-        )
-        .await;
+        assert_import_state(&mut rx, ACCOUNT, &triples, Duration::from_millis(100)).await;
         rx
     }
 
     #[tokio::test]
-    async fn split_and_combined_import_wait_for_the_ping_after_coverage() {
-        for notifications in [
-            vec![
-                frame(ACCOUNT, &[(DataType::EmailDelivery, DELIVERY)]),
-                triple(LATEST, None),
-            ],
-            vec![triple(LATEST, Some(DELIVERY))],
-        ] {
-            let sentinel = frame(ACCOUNT, &[(DataType::Mailbox, "sNext")]);
-            let mut rx = check(
-                [ping(), triple(EARLIER, None), ping()]
-                    .into_iter()
-                    .chain(notifications)
-                    .chain([ping(), sentinel.clone()]),
-            )
-            .await;
-            assert_eq!(rx.try_recv().unwrap(), sentinel);
-        }
-    }
-
-    #[tokio::test]
-    #[should_panic(expected = "Delivery sInsert seen false")]
-    async fn import_requires_delivery_even_after_ping() {
-        check([triple(LATEST, None), ping()]).await;
+    async fn import_waits_for_the_ping_after_the_latest_state() {
+        let sentinel = frame(ACCOUNT, &[(DataType::Mailbox, "sNext")]);
+        let mut rx = check([
+            ping(),
+            triple(EARLIER, None),
+            ping(),
+            triple(LATEST, None),
+            ping(),
+            sentinel.clone(),
+        ])
+        .await;
+        assert_eq!(rx.try_recv().unwrap(), sentinel);
     }
 
     #[tokio::test]
     #[should_panic(expected = "latest state sAfter seen false")]
     async fn pre_import_publication_cannot_satisfy_latest_state() {
-        check([triple(EARLIER, Some(DELIVERY)), ping()]).await;
+        check([triple(EARLIER, None), ping()]).await;
     }
 
     #[tokio::test]
-    #[should_panic(expected = "unexpected import delivery state")]
-    async fn import_rejects_stale_delivery() {
-        check([triple(LATEST, Some(EARLIER))]).await;
-    }
-
-    #[tokio::test]
-    #[should_panic(expected = "duplicate import delivery")]
-    async fn import_rejects_duplicate_delivery_before_the_ping() {
-        check([
-            triple(LATEST, Some(DELIVERY)),
-            frame(ACCOUNT, &[(DataType::EmailDelivery, DELIVERY)]),
-            ping(),
-        ])
-        .await;
+    #[should_panic(expected = "import raised EmailDelivery")]
+    async fn import_rejects_a_delivery_state() {
+        check([triple(LATEST, Some(DELIVERY))]).await;
     }
 
     #[tokio::test]
@@ -487,6 +447,6 @@ mod tests {
     #[tokio::test]
     #[should_panic(expected = "unexpected import triple state")]
     async fn import_rejects_unrecognized_commits() {
-        check([triple("sOther", Some(DELIVERY))]).await;
+        check([triple("sOther", None)]).await;
     }
 }

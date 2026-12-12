@@ -11,6 +11,7 @@ use common::{
     config::mailstore::email::DefaultFolder,
     network::{ServerInstance, SessionStream, limiter::InFlight},
 };
+use compress::{DeflateWriter, InflateReader};
 use email::cache::MessageCacheFetch;
 use imap_proto::{
     Command,
@@ -30,6 +31,7 @@ use trc::AddContext;
 use types::{keyword::Keyword, special_use::SpecialUse};
 
 pub mod client;
+pub mod compress;
 pub mod mailbox;
 pub mod rights;
 pub mod session;
@@ -50,6 +52,9 @@ impl ImapSessionManager {
 }
 
 pub const MAX_CONCURRENT_OPS: u32 = 5;
+const SESSION_REVOKED_BYE: &[u8] = b"* BYE Account access changed, please log in again.\r\n";
+
+pub type SessionWriter<T> = Arc<tokio::sync::Mutex<DeflateWriter<WriteHalf<T>>>>;
 
 pub struct Session<T: SessionStream> {
     pub server: Server,
@@ -65,11 +70,13 @@ pub struct Session<T: SessionStream> {
     pub is_objectid: bool,
     pub is_uidonly: bool,
     pub client: ClientId,
-    pub stream_rx: ReadHalf<T>,
-    pub stream_tx: Arc<tokio::sync::Mutex<WriteHalf<T>>>,
+    pub stream_rx: InflateReader<ReadHalf<T>>,
+    pub stream_tx: SessionWriter<T>,
     pub in_flight: InFlight,
     pub remote_addr: IpAddr,
     pub session_id: u64,
+    /// R48 (Task 5): the current read arrived while the token was stale.
+    pub za_stale_read: bool,
 }
 
 pub struct SessionData<T: SessionStream> {
@@ -78,10 +85,12 @@ pub struct SessionData<T: SessionStream> {
     pub server: Server,
     pub session_id: u64,
     pub mailboxes: parking_lot::Mutex<Vec<AccountView>>,
-    pub stream_tx: Arc<tokio::sync::Mutex<WriteHalf<T>>>,
+    pub stream_tx: SessionWriter<T>,
     pub state: AtomicU32,
     pub remote_addr: IpAddr,
     pub in_flight: Option<InFlight>,
+    /// Task 5 fix wave 2, F2: a key account's renewal was refused here.
+    pub za_refused: std::sync::atomic::AtomicBool,
 }
 
 pub struct SelectedMailbox {
@@ -253,7 +262,7 @@ pub enum State<T: SessionStream> {
 impl<T: SessionStream> State<T> {
     pub fn try_replace_stream_tx<U: SessionStream>(
         self,
-        new_stream: Arc<tokio::sync::Mutex<WriteHalf<U>>>,
+        new_stream: SessionWriter<U>,
     ) -> Option<State<U>> {
         match self {
             State::NotAuthenticated { auth_failures, .. } => State::NotAuthenticated {
@@ -289,16 +298,64 @@ impl<T: SessionStream> Session<T> {
 
 impl<T: SessionStream> SessionData<T> {
     pub async fn refresh_access_token(&self) -> trc::Result<AccessToken> {
-        self.server
+        match self
+            .server
             .renew_access_token(&self.access_token, self.remote_addr)
             .await
-            .caused_by(trc::location!())
+        {
             // Mail spec 3.3, ruling 11: the renewed token carries the
             // session's keys (R35's marker is carried by `renew_access_token`).
-            .map(|token| match self.access_token.session_keys() {
-                Some(keys) => token.with_session_keys(keys.clone()),
-                None => token,
-            })
+            Ok(access_token) => Ok(self.za_carry_session_keys(access_token)),
+            Err(err)
+                if matches!(
+                    err.as_ref(),
+                    trc::EventType::Auth(_) | trc::EventType::Security(_)
+                ) =>
+            {
+                // Task 5 fix wave 2, F2: a key account's refusal ends the session.
+                if self.access_token.za_credential().is_some() {
+                    return Err(self.za_end_refused(err).await);
+                }
+                Err(trc::ImapEvent::Error
+                    .into_err()
+                    .details("Account access changed.")
+                    .caused_by(err))
+            }
+            Err(err) => Err(err.caused_by(trc::location!())),
+        }
+    }
+
+    pub async fn assert_session_access(
+        &self,
+        access_token: &AccessToken,
+    ) -> trc::Result<Option<AccessToken>> {
+        self.za_assert_not_refused()?;
+        if self.server.is_access_token_current(access_token) {
+            return Ok(None);
+        }
+        let result = Box::pin(
+            self.server
+                .assert_session_access(access_token, self.remote_addr),
+        )
+        .await
+        // Mail spec 3.3, ruling 11: a renewed token keeps the session's keys.
+        .map(|renewed| renewed.map(|token| self.za_carry_session_keys(token)));
+        if result
+            .as_ref()
+            .is_err_and(|err| matches!(err.as_ref(), trc::EventType::Security(_)))
+        {
+            self.write_bytes(SESSION_REVOKED_BYE).await.ok();
+        }
+        result
+    }
+
+    /// Mail spec 3.3, ruling 11: a token renewed for this session carries the
+    /// keys the session logged in with.
+    fn za_carry_session_keys(&self, token: AccessToken) -> AccessToken {
+        match self.access_token.session_keys() {
+            Some(keys) => token.with_session_keys(keys.clone()),
+            None => token,
+        }
     }
 
     /// Mail spec 3.3: whether this session holds its account's keys.
@@ -308,7 +365,7 @@ impl<T: SessionStream> SessionData<T> {
 
     pub fn replace_stream_tx<U: SessionStream>(
         self,
-        new_stream: Arc<tokio::sync::Mutex<WriteHalf<U>>>,
+        new_stream: SessionWriter<U>,
     ) -> SessionData<U> {
         SessionData {
             account_id: self.account_id,
@@ -320,6 +377,7 @@ impl<T: SessionStream> SessionData<T> {
             in_flight: self.in_flight,
             access_token: self.access_token,
             remote_addr: self.remote_addr,
+            za_refused: self.za_refused,
         }
     }
 }

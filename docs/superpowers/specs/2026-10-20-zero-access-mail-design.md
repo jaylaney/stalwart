@@ -22,6 +22,15 @@ uploads without keys (4 and 5.7, F3), raw consumers of sealed sources
 (6.6, F6) and which connections keep keys after a credential change (4,
 C1). The revision history is in git.
 
+Amended 2026-12-08 by the Stalwart 1.2.3 upgrade (design
+`2026-12-06-stalwart-1.2.3-upgrade-design.md`, "Contract amendments and
+invariant 9 exceptions"; outcome note `../plans/2026-12-07-stalwart-1.2.3-upgrade-outcome.md`, Tasks 3
+and 5). A credential change now ends a key account's open sessions on
+every protocol that renews one, and a stale session's reads are traced
+redacted: sections 1.1, 2, 3.3, 4, 7, 10 and 12 carry the amendment
+where it applies. The project owner decided the session end on 2026-12-08 (IMAP,
+then IMAP, POP3, ManageSieve, SMTP AUTH, WebSocket and EventSource).
+
 The terms key account, master key (MK), data key (DEK), wrap type, session
 keys, key cache, generation and visible by structure are those of the
 release 1 spec, `2026-10-06-zero-access-calendar-design.md` (revision 7),
@@ -58,6 +67,9 @@ rest.
 - IMAP and POP3 sessions that hold the session keys for the life of the
   authenticated connection; JMAP mail methods served with the keys the
   HTTP layer already attaches.
+  *Amended 2026-12-08 (the 1.2.3 upgrade):* the session, and its keys,
+  also end when the credential that verified its login is no longer
+  valid (sections 3.3 and 4).
 - Password and app-password logins on the mail protocols. Bearer, OAuth and
   API-key logins to a key account's mail are refused (section 4).
 - A clear refusal of every server-side search, sort or snippet that would
@@ -176,6 +188,13 @@ administrator, and demands for stored data.
   updates and a POP3 session its STAT, LIST, UIDL and DELE, and what any
   of them sends is traced as an ordinary session's until the client
   reconnects (plan 13, R33, R48; section 10).
+  *Amended 2026-12-08 (the 1.2.3 upgrade):* this limit is closed. Setting
+  the account up changes its credential version, so each such session
+  (the owner's, a master-user or impersonated one, an SMTP submission, a
+  WebSocket or EventSource stream) is refused renewal and ends at its
+  next command, request or push; until then its reads are traced
+  redacted (section 10). The interval left is the one between the
+  provisioning commit and the session observing the invalidation.
 - **Key residency on connections.** A mail client cannot be re-asked for
   its password, so a session's keys live as long as its authenticated
   connection (section 3.3). For an IMAP connection kept open with IDLE,
@@ -307,6 +326,27 @@ the HTTP layer, for one request. This release amends that (invariant 24):
 `SessionData`'s and `State`'s `Debug` stay silent about the keys
 (`SessionKeys` prints only the account and generation).
 
+*Amended 2026-12-08 (the 1.2.3 upgrade).* A session's keys now also end
+with the credential that verified its login (section 4's amendment):
+the session renews before each protected operation, and a refused
+renewal drops the keys and ends the connection. Connection lifetimes by
+credential:
+
+- **The password.** The session lives until the connection ends or the
+  account's binding (release 6 D19: a password change, a second-factor
+  change or a recovery) changes. Another vault write leaves it open.
+- **An app password.** The session lives until the connection ends or
+  that app password is revoked. A password change, or the revocation of
+  another app password, leaves it open.
+- **An OAuth token** (ManageSieve and SMTP AUTH only; IMAP and POP3
+  refuse a key account's keyless login, section 4). The session lives
+  until the token's signed expiry, its grant's revocation or a change of
+  the binding; it stays keyless.
+
+An idle session is not woken by the change: it keeps its keys in memory
+until its next command, wake or timeout, and serves nothing before it
+renews (the fork's issue #111).
+
 ## 4. Authentication and sessions
 
 A mail session of a key account exists only with keys (invariant 26).
@@ -394,6 +434,23 @@ disconnects clients already connected, and that their sessions end when
 the client disconnects or the server's inactivity timeout closes them. A
 guaranteed disconnect on revocation would be a design of its own and is
 not part of this release.
+
+*Amended 2026-12-08 (the 1.2.3 upgrade): the paragraph above is
+superseded.* Upstream 1.2 renews an open session's access token before
+each protected command and ends the session when its credential no
+longer authorizes it, for every account. The fork keeps that renewal and
+adds the key account's rule: a session renews from the credential that
+verified it (section 3.3's amendment) and ends when that credential is no
+longer valid or the vault record cannot be read (fail closed), on IMAP
+(including IDLE), POP3, ManageSieve, SMTP AUTH, WebSocket and EventSource.
+IMAP answers `* BYE`, SMTP `421`, ManageSieve `NO` and closes, POP3
+closes, and a WebSocket closes with code 1008. A session opened before the
+account was set up is refused at its next renewal (section 2). POP3's
+NOOP, CAPA and QUIT skip upstream's access check, so QUIT still commits
+deletions marked before the change, for every account. The product copy
+says that changing the password, the second factor or recovering the
+account disconnects clients signed in with the password, and that
+revoking an app password disconnects the clients using it.
 
 Directory logins, registry credential edits and the vault endpoints are
 release 1's, unchanged.
@@ -1006,6 +1063,11 @@ prepended headers (review F5).
   reads and the session's own synchronisation work without them, and a
   key account's session opened while it was plain keeps its flag updates
   and gets `NO [NOPERM]` for content (plan 13, R33).
+  *Amended 2026-12-08 (the 1.2.3 upgrade):* the clause about a session
+  opened while the account was plain is retired, since that session now
+  ends at its next command (section 2). FETCH still takes the keys only
+  when an attribute needs content, and flag, UID and MODSEQ reads and the
+  session's own synchronisation still need none.
 - **POP3 RETR and TOP** (`crates/pop3/src/op/fetch.rs`): the same two
   opens. STAT, LIST and UIDL use the cache and need nothing.
 - **JMAP Email/get, Email/parse, SearchSnippet/get, Blob/get,
@@ -1149,6 +1211,17 @@ an open question of the plan 13 outcome.
   structure, so a key account's ManageSieve session, keyless by design,
   traces its authenticated raw input and output, script bodies included,
   in the clear.
+  *Amended 2026-12-08 (the 1.2.3 upgrade, plan 13 R48):* the sessions
+  opened while the account was plain are no longer traced in the clear
+  until they reconnect. Each IMAP, POP3, ManageSieve and SMTP session
+  checks its token's freshness before it traces a raw read: after any
+  invalidation or eviction of the account's cached credentials, on every
+  account, ordinary ones included, the whole read is traced `[redacted]`
+  (through fragments, pipelines and parser diagnostics) while the token is
+  stale or its freshness is unknown, until renewal succeeds or ends the
+  session. What remains is the interval between the provisioning commit
+  and the session observing the invalidation. This is an invariant 9
+  exception of the 1.2.3 upgrade.
 - `smtp.raw-input` records `[redacted]` for every read after
   authentication in a session authenticated as a key account
   (submission), and, in a transaction with a key-account recipient, for
@@ -1353,6 +1426,9 @@ to 23 hold, with two amendments:
   `SessionKeys` for the life of the authenticated connection (section
   3.3). WebSocket, EventSource, ManageSieve and SMTP sessions still never
   do.
+  *Amended 2026-12-08 (the 1.2.3 upgrade):* the connection, and its
+  keys, end when the credential that verified its login is no longer
+  valid (sections 3.3 and 10).
 - Release 2 invariant 11 ("the `pk` wrap is opened only inside a drain")
   is amended: a mail session that holds the owner's keys opens `pk`
   envelopes of the owner's messages on read.
@@ -1377,6 +1453,8 @@ Added:
     A session opened while the account was still plain is the
     transitional exception of section 2: it holds no keys, every content
     read it makes is refused, and it ends when the client reconnects.
+    *Amended 2026-12-08 (the 1.2.3 upgrade):* such a session ends at its
+    next renewal (sections 2 and 3.3).
 27. No threading index, no full-text term on the internal search store,
     no spam sample and no push payload with content is ever written or
     sent for a key account; its search document holds arrival time and
@@ -1400,6 +1478,10 @@ Added:
     the account was plain is traced until it reconnects (section 2), and
     section 10 lists what stays outside the rule, a trusted script's
     `query` call among it.
+    *Amended 2026-12-08 (the 1.2.3 upgrade, plan 13 R48):* a session
+    opened while the account was plain is no longer traced in the clear
+    until it reconnects: its reads are traced redacted from the
+    invalidation until renewal ends it (sections 2 and 10).
 31. No consumer reads a key account's sealed source (an upload, a message
     blob or a section of one) raw from storage: it reads through the
     unsealing reader with the owner's keys, or it is refused.

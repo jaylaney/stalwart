@@ -277,6 +277,10 @@ impl TestServer {
         self.server.core = core.into();
     }
 
+    // Upstream v1.2.2 (9944df808, `delivery_status_part` in
+    // crates/smtp/src/queue/dsn.rs) builds the `message/delivery-status`
+    // part as 7-bit binary without a charset parameter (RFC 3464), so the
+    // fixtures in resources/smtp/dsn carry no `charset="utf-8"` there.
     async fn compare_dsn(&self, message: Message, test: &str) {
         let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         path.push("resources");

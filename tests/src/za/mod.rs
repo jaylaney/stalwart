@@ -52,6 +52,11 @@ pub mod tokens;
 pub mod totp;
 pub mod tracing;
 pub mod uid_lease;
+mod upgrade_http_auth_cache;
+mod upgrade_open_session_renewal;
+mod upgrade_passkey_masked;
+mod upgrade_stream_renewal;
+mod upgrade_working_hours;
 pub mod websocket;
 
 pub const STRONG: &str = "correct horse battery staple 1";
@@ -139,6 +144,8 @@ pub async fn za_tests() {
     // skips every account's drain; the drain modules turn it on (`DrainOn`).
     test_hooks::set_drain_skip(test_hooks::DRAIN_SKIP_ALL);
 
+    upgrade_passkey_masked::upgrade_passkey_and_masked_setup(&test).await;
+    upgrade_working_hours::upgrade_working_hours_setup_and_availability(&test).await;
     setup::test(&mut test).await;
     setup::test_data_check(&mut test).await;
     setup::test_grants_die_with_the_marker(&mut test).await;
@@ -151,6 +158,7 @@ pub async fn za_tests() {
     #[cfg(feature = "sqlite")]
     external_directory::test(&mut test).await;
     cors::test(&mut test).await;
+    upgrade_http_auth_cache::test(&mut test).await;
     caches::test(&mut test).await;
     dav_gate::test(&mut test).await;
     dav_seal::test(&mut test).await;
@@ -229,6 +237,8 @@ pub async fn za_tests() {
     index_task::test_index_retry(&mut test).await;
     index_task::test_mid_pass_provisioning(&mut test).await;
     mail::login::test(&mut test).await;
+    upgrade_open_session_renewal::test(&mut test).await;
+    upgrade_stream_renewal::test(&mut test).await;
     mail::delivery::test(&mut test).await;
     mail::writes::test(&mut test).await;
     mail::fence::test(&mut test).await;

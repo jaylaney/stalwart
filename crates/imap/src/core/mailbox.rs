@@ -51,6 +51,7 @@ impl<T: SessionStream> SessionData<T> {
             remote_addr: session.remote_addr,
             access_token,
             in_flight,
+            za_refused: Default::default(),
         };
 
         let shared = data

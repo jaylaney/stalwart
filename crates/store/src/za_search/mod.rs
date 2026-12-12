@@ -204,6 +204,10 @@ impl std::fmt::Display for FormatError {
 // tombstone     = u32 document_id | u64 deleted
 // revision row  = u32 revision | u64 change_id
 pub const SEARCH_FORMAT_V1: u8 = 1;
+/// The manifest version this build writes (the 1.2.3 upgrade). Its layout is
+/// version 1's; the version marks the target's term rules. Version 1 manifests
+/// stay readable as stale, and blob headers stay at `SEARCH_FORMAT_V1`.
+pub const SEARCH_MANIFEST_V2: u8 = 2;
 pub const K: usize = 16;
 pub const RECORD_MAX: usize = 48 + 16 * K;
 pub const ALIAS_LEN: usize = 15;

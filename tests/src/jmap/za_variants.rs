@@ -100,6 +100,8 @@ use store::{
 };
 use tokio::sync::mpsc;
 use types::{
+    blob::{BlobClass, BlobId},
+    blob_hash::BlobHash,
     collection::{Collection, SyncCollection},
     field::PrincipalField,
     id::Id,
@@ -1630,6 +1632,7 @@ pub async fn thread_merge(test: &TestServer) {
                         received_at: None,
                         source: IngestSource::Smtp {
                             deliver_to: "test@domain.org",
+                            original_to: None,
                             envelope_from: "sender@domain.org",
                             sender_authentication: SenderAuthentication::DmarcPass,
                             is_spam: false,
@@ -3537,6 +3540,95 @@ pub async fn calendars(test: &TestServer) {
     calendar_identity(test).await;
     calendar_acl(test).await;
     calendar_availability(test).await;
+    calendar_writer_parity(test).await;
+}
+
+/// Task 8 of the 1.2.3 upgrade, the JMAP side of the webdav suite's
+/// `calendar_writer_parity`: a key account's event created over JMAP is read
+/// and updated over CalDAV, read back over JMAP and destroyed over JMAP, and
+/// CalDAV then reads nothing.
+async fn calendar_writer_parity(test: &TestServer) {
+    use types::id::Id;
+    println!("Running key-account calendar writer parity tests...");
+    let john = test.account("jdoe@example.com");
+    let dav = john.webdav_client();
+    let home = format!("/dav/cal/{}/za-parity/", john.name());
+    dav.request("MKCALENDAR", &home, crate::za::fanout::MKCALENDAR)
+        .await
+        .with_status(StatusCode::CREATED);
+    let calendar_id = Id::from(
+        crate::za::dav_seal::resource_id(test, john.id().document_id(), "za-parity").await,
+    )
+    .to_string();
+    let event_id = john
+        .jmap_create(
+            "CalendarEvent",
+            [json!({
+                "@type": "Event",
+                "uid": "za-jmap-parity",
+                "title": "parity-jmap",
+                "start": "2099-02-03T10:00:00",
+                "duration": "PT1H",
+                "timeZone": "Etc/UTC",
+                "calendarIds": { &calendar_id: true },
+            })],
+            Vec::<(&str, Value)>::new(),
+        )
+        .await
+        .created_id(0)
+        .to_string();
+    let listing = dav
+        .request_with_headers("PROPFIND", &home, [("depth", "1")], "")
+        .await
+        .with_status(StatusCode::MULTI_STATUS);
+    // A JMAP-created event has a random name without an extension
+    // (`DavName::new_with_rand_name`), so take the one member that is not
+    // the collection.
+    let members = listing
+        .hrefs()
+        .into_iter()
+        .filter(|href| !href.ends_with('/'))
+        .collect::<Vec<_>>();
+    assert_eq!(members.len(), 1, "the JMAP event's href: {members:?}");
+    let href = members[0].to_string();
+    let body = dav
+        .request("GET", &href, "")
+        .await
+        .with_status(StatusCode::OK)
+        .body
+        .unwrap();
+    assert!(body.contains("SUMMARY:parity-jmap"), "{body}");
+    dav.request_with_headers(
+        "PUT",
+        &href,
+        [("content-type", "text/calendar")],
+        body.replace("SUMMARY:parity-jmap", "SUMMARY:parity-dav"),
+    )
+    .await
+    .with_status(StatusCode::NO_CONTENT);
+    let reply = john
+        .jmap_method_call(
+            "CalendarEvent/get",
+            json!({ "accountId": john.id_string(), "ids": [&event_id], "properties": ["title"] }),
+        )
+        .await;
+    assert_eq!(reply.list()[0]["title"], "parity-dav", "{reply:?}");
+    let reply = john
+        .jmap_destroy(
+            "CalendarEvent",
+            [event_id.as_str()],
+            Vec::<(&str, Value)>::new(),
+        )
+        .await;
+    assert_eq!(reply.destroyed().collect::<Vec<_>>(), [event_id.as_str()]);
+    dav.request("GET", &href, "")
+        .await
+        .with_status(StatusCode::NOT_FOUND);
+    dav.request("DELETE", &home, "")
+        .await
+        .with_status(StatusCode::NO_CONTENT);
+    john.destroy_all_calendars().await;
+    test.assert_is_empty().await;
 }
 
 /// `calendar::event::test` in key mode, line for line except where a ruling
@@ -5072,7 +5164,7 @@ async fn calendar_acl(test: &TestServer) {
         .id()
         .to_string();
 
-    // Verify myRights
+    // Verify myRights (v1.2.x answers a null shareWith when no grant exists)
     john.jmap_get(
         MethodObject::Calendar,
         [
@@ -5099,7 +5191,7 @@ async fn calendar_acl(test: &TestServer) {
             "mayRSVP": true,
             "maySetMetadata": true
         },
-        "shareWith": {}
+        "shareWith": null
         }));
 
     // Obtain share notifications
@@ -5325,22 +5417,17 @@ async fn calendar_acl(test: &TestServer) {
 
     // Updating and deleting should fail.
     // 1.0 checks a sharee's update by what it changes: an empty patch changes
-    // nothing and is accepted; a sharing change needs `Share`. Release 6 spec
-    // 6.7: a key account's writer asks for the right to modify the caller's
-    // own entry before it looks at the patch, and a grantee at the `view`
-    // level holds none, so even the empty patch is refused.
-    assert_eq!(
-        jane.jmap_update_account(
-            john,
-            MethodObject::Calendar,
-            [(&john_calendar_id, json!({}))],
-            Vec::<(&str, &str)>::new(),
-        )
-        .await
-        .not_updated(&john_calendar_id)
-        .typ(),
-        "forbidden"
-    );
+    // nothing and is accepted; a sharing change needs `Share`. From the 1.2.3
+    // upgrade a key account's writer follows upstream here (release 6 spec
+    // 6.7 as amended).
+    jane.jmap_update_account(
+        john,
+        MethodObject::Calendar,
+        [(&john_calendar_id, json!({}))],
+        Vec::<(&str, &str)>::new(),
+    )
+    .await
+    .updated(&john_calendar_id);
     assert_eq!(
         jane.jmap_update_account(
             john,
@@ -5354,22 +5441,31 @@ async fn calendar_acl(test: &TestServer) {
         // Release 6 spec 6.11: `shareWith` is refused for a key account.
         "forbidden"
     );
-    // Release 6 spec 6.7: at the `view` level a grantee may not change its
-    // own entry of the calendar either.
+    // From the 1.2.3 upgrade (release 6 spec 6.7 as amended): at the `view`
+    // level a grantee changes its own entry's personal properties, as
+    // upstream's reader does, and is refused a shared one.
+    jane.jmap_update_account(
+        john,
+        MethodObject::Calendar,
+        [(&john_calendar_id, json!({"sortOrder": 6}))],
+        Vec::<(&str, &str)>::new(),
+    )
+    .await
+    .updated(&john_calendar_id);
     assert_eq!(
         jane.jmap_update_account(
             john,
             MethodObject::Calendar,
             [(
                 &john_calendar_id,
-                json!({"name": "Jane's version of John's Calendar"}),
+                json!({"description": "Jane's description of John's Calendar"}),
             )],
             Vec::<(&str, &str)>::new(),
         )
         .await
         .not_updated(&john_calendar_id)
-        .typ(),
-        "forbidden"
+        .description(),
+        "You are not allowed to modify this calendar."
     );
     assert_eq!(
         jane.jmap_destroy_account(
@@ -5672,7 +5768,7 @@ async fn calendar_acl(test: &TestServer) {
         .assert_is_equal(json!({
         "id": john_calendar_id,
         "name": "Test #1",
-        "shareWith": {}
+        "shareWith": null
         }));
 
     // Verify Jane can no longer access the calendar or its events
@@ -5902,6 +5998,27 @@ async fn calendar_availability(test: &TestServer) {
         .await;
     response.list_array().assert_is_equal(json!([]));
 
+    // The 1.2.3 upgrade (Task 8, extending Task 4's cases): with the
+    // server-wide free/busy sharing on by default, the key principal's
+    // availability stays withheld from the owner, an unrelated key account
+    // and the plain administrator alike.
+    for caller in ["jdoe@example.com", "bill@example.com", "admin@example.com"] {
+        let caller = test.account(caller);
+        let response = caller
+            .jmap_method_calls(json!([[
+                "Principal/getAvailability",
+                {
+                    "accountId": caller.id_string(),
+                    "id": &john_id,
+                    "utcStart": "2006-01-01T00:00:00Z",
+                    "utcEnd": "2006-01-08T00:00:00Z",
+                },
+                "0"
+            ]]))
+            .await;
+        response.list_array().assert_is_equal(json!([]));
+    }
+
     // Update availability to none
     john.jmap_update(
         MethodObject::Calendar,
@@ -5990,6 +6107,80 @@ async fn calendar_availability(test: &TestServer) {
         .await;
     response.list_array().assert_is_equal(json!([]));
 
+    // The 1.2.3 upgrade's Task 8 fix wave (W6): an ordinary group John
+    // belongs to contributes its busy periods to his availability (upstream's
+    // `DefaultFreeBusy` over the principal's member accounts), while his own
+    // key calendars stay withheld.
+    let admin = test.account("admin@example.com");
+    let sales = test.account("sales@example.com");
+    let sales_id = sales.id();
+    admin
+        .registry_update_object(
+            ObjectType::Account,
+            john.id(),
+            json!({ "memberGroupIds": { sales_id: true } }),
+        )
+        .await;
+    let reply = john
+        .jmap_method_call(
+            "Calendar/set",
+            json!({ "accountId": sales.id_string(), "create": { "g": {
+                "name": "Sales Calendar", "includeInAvailability": "all" } } }),
+        )
+        .await;
+    let group_calendar = reply.0["methodResponses"][0][1]["created"]["g"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the group calendar: {reply:?}"))
+        .to_string();
+    let reply = john
+        .jmap_method_call(
+            "CalendarEvent/set",
+            json!({ "accountId": sales.id_string(), "create": { "e": {
+                "@type": "Event", "uid": "za-availability-group", "title": "group busy",
+                "start": "2006-01-06T09:00:00", "duration": "PT1H", "timeZone": "Etc/UTC",
+                "calendarIds": { &group_calendar: true } } } }),
+        )
+        .await;
+    assert!(
+        reply.0["methodResponses"][0][1]["created"]["e"].is_object(),
+        "the group event: {reply:?}"
+    );
+    for caller in [jane, john] {
+        let response = caller
+            .jmap_method_calls(json!([[
+                "Principal/getAvailability",
+                {
+                    "accountId": caller.id_string(),
+                    "id": &john_id,
+                    "utcStart": "2006-01-01T00:00:00Z",
+                    "utcEnd": "2006-01-08T00:00:00Z",
+                },
+                "0"
+            ]]))
+            .await;
+        response.list_array().assert_is_equal(json!([{
+            "utcStart": "2006-01-06T09:00:00Z",
+            "utcEnd": "2006-01-06T10:00:00Z",
+            "busyStatus": "confirmed",
+            "event": null,
+            "accountId": null
+        }]));
+    }
+    john.jmap_method_calls(json!([
+        ["Calendar/get", { "accountId": sales.id_string(), "ids": (), "properties": ["id"] }, "R1"],
+        ["Calendar/set", { "accountId": sales.id_string(),
+            "#destroy": { "resultOf": "R1", "name": "Calendar/get", "path": "/list/*/id" },
+            "onDestroyRemoveEvents": true }, "R2"]
+    ]))
+    .await;
+    admin
+        .registry_update_object(
+            ObjectType::Account,
+            john.id(),
+            json!({ "memberGroupIds": { sales_id: false } }),
+        )
+        .await;
+
     // Cleanup
     john.destroy_all_calendars().await;
     test.assert_is_empty().await;
@@ -6048,6 +6239,8 @@ pub async fn principal_get(test: &TestServer) {
         "urn:ietf:params:jmap:filenode": {},
         "urn:ietf:params:jmap:principals": {},
         "urn:ietf:params:jmap:principals:availability": {},
+        "urn:ietf:params:jmap:mail:share": {},
+        "urn:ietf:params:jmap:mdn": {},
         "urn:ietf:params:jmap:submission": {},
         "urn:ietf:params:jmap:vacationresponse": {},
         "urn:ietf:params:jmap:sieve": {
@@ -6103,6 +6296,9 @@ pub async fn principal_get(test: &TestServer) {
                 "REQUIRETLS": []
               }
             },
+            // The 1.2.3 upgrade (design, MDN row): a key account's object
+            // offers no `urn:ietf:params:jmap:mdn`, since MDN/send and
+            // MDN/parse answer `forbidden` for it.
             "urn:ietf:params:jmap:vacationresponse": {},
             "urn:ietf:params:jmap:contacts": {
               "maxAddressBooksPerCard": 10,
@@ -6124,7 +6320,7 @@ pub async fn principal_get(test: &TestServer) {
             "urn:ietf:params:jmap:websocket": {},
             "urn:ietf:params:jmap:sieve": {
               "maxSizeScriptName": 512,
-              "maxSizeScript": 102400,
+              "maxSizeScript": 524288,
               "maxNumberScripts": 100,
               "maxNumberRedirects": 1,
               "sieveExtensions": [
@@ -6181,8 +6377,8 @@ pub async fn principal_get(test: &TestServer) {
               "externalLists": null
             },
             "urn:ietf:params:jmap:blob": {
-              "maxSizeBlobSet": 7499488,
-              "maxDataSources": 16,
+              "maxSizeBlobSet": 50000000,
+              "maxDataSources": 64,
               "supportedTypeNames": [
                 "Email",
                 "Thread",
@@ -6421,4 +6617,531 @@ pub async fn principal_get(test: &TestServer) {
       },
       "accounts": null
     }));
+}
+
+/// The capabilities of the MDN requests (RFC 9007 needs mail as well).
+const MDN_USING: &[&str] = &[
+    "urn:ietf:params:jmap:core",
+    "urn:ietf:params:jmap:mail",
+    "urn:ietf:params:jmap:mdn",
+];
+
+/// An `MDN/parse` call of `caller` against `account_id`.
+async fn mdn_parse_as(caller: &Account, account_id: &str, blob_ids: &[&str]) -> JmapResponse {
+    caller
+        .jmap_request(
+            MDN_USING,
+            json!([["MDN/parse", {"accountId": account_id, "blobIds": blob_ids}, "mdn-parse-call"]]),
+        )
+        .await
+}
+
+/// An `MDN/send` call of `caller` against `account_id`, one receipt per
+/// `(create id, email id)`, each with its `$mdnsent` update.
+async fn mdn_send_as(
+    caller: &Account,
+    account_id: &str,
+    identity_id: &str,
+    items: &[(&str, &str)],
+) -> JmapResponse {
+    let mut send = serde_json::Map::new();
+    let mut updates = serde_json::Map::new();
+    for (create_id, email_id) in items {
+        send.insert(
+            create_id.to_string(),
+            json!({
+                "forEmailId": email_id,
+                "subject": "za-mdn receipt",
+                "textBody": "This message was displayed.",
+                "disposition": {
+                    "actionMode": "manual-action",
+                    "sendingMode": "mdn-sent-manually",
+                    "type": "displayed"
+                }
+            }),
+        );
+        updates.insert(format!("#{create_id}"), json!({"keywords/$mdnsent": true}));
+    }
+    caller
+        .jmap_request(
+            MDN_USING,
+            json!([["MDN/send", {
+                "accountId": account_id,
+                "identityId": identity_id,
+                "send": send,
+                "onSuccessUpdateEmail": updates
+            }, "mdn-send-call"]]),
+        )
+        .await
+}
+
+/// The account object `caller`'s `Principal/get` lists for principal `id`.
+async fn principal_account(caller: &Account, id: &str) -> serde_json::Value {
+    let response = caller
+        .jmap_get(MethodObject::Principal, [PrincipalProperty::Accounts], [id])
+        .await;
+    let list = response.list();
+    assert_eq!(list.len(), 1, "Principal/get of {id}: {response:?}");
+    list[0]["accounts"][id].clone()
+}
+
+/// The ids of a JSON array (`null` is empty), sorted.
+fn sorted_ids(ids: &serde_json::Value) -> Vec<String> {
+    let mut ids = ids
+        .as_array()
+        .map(|ids| {
+            ids.iter()
+                .map(|id| id.as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    ids.sort();
+    ids
+}
+
+fn sorted<const N: usize>(ids: [&String; N]) -> Vec<String> {
+    let mut ids = ids.into_iter().cloned().collect::<Vec<_>>();
+    ids.sort();
+    ids
+}
+
+/// The method error of a single-call response: its type and call id.
+fn method_error(response: &JmapResponse) -> (String, String) {
+    let call = &response.0["methodResponses"][0];
+    assert_eq!(call[0], "error", "expected a method error: {response:?}");
+    (
+        call[1]["type"].as_str().unwrap_or_default().to_string(),
+        call[2].as_str().unwrap_or_default().to_string(),
+    )
+}
+
+/// Design, MDN row (the 1.2.3 upgrade): `MDN/send` and `MDN/parse` answer
+/// `forbidden` with the call's id when the caller or the request account is
+/// protected (pending or enrolled), a keyed session targeting an ordinary
+/// shared account included; no protected caller's session or
+/// `Principal/get` offers or maps `urn:ietf:params:jmap:mdn`, and no
+/// protected account's object offers it. The pending caller is an ordinary
+/// account with a password whose issuance stopped before its marker
+/// (`plant_markerless_pending`), the state the cached key flag misses; the
+/// pending account the administrator targets was issued its token through
+/// the endpoint. For an ordinary caller and account, a mixed `MDN/parse`
+/// lists a protected blob id in `notFound` and parses the rest, its list
+/// ordered so that sources of accounts with different answers follow each
+/// other, and an ordinary caller without `Impersonate` gets upstream's
+/// `notFound` for another account's message; a mixed `MDN/send` answers
+/// `notSent` with `notFound` ("Email not found.") for the missing source,
+/// skips its `$mdnsent` update and sends the ordinary receipt once.
+pub async fn protected_mdn(test: &TestServer) {
+    println!("Running key-account MDN refusal tests...");
+    let admin = test.account("admin@example.com");
+    let john = test.account("jdoe@example.com");
+    let admin_id = admin.id_string().to_string();
+    let john_id = john.id_string().to_string();
+    let admin_client = admin.jmap_client().await;
+
+    // An ordinary mailbox of the admin's, shared with john, and a message
+    // in it that asks for a receipt at the admin's own address.
+    let mailbox_id = admin_client
+        .mailbox_create("za-mdn", None::<String>, Role::None)
+        .await
+        .unwrap()
+        .take_id();
+    let shared = admin
+        .jmap_method_call(
+            "Mailbox/set",
+            json!({
+                "accountId": admin_id,
+                "update": {
+                    mailbox_id.as_str(): {
+                        "shareWith": { john_id.as_str(): { "mayReadItems": true } }
+                    }
+                }
+            }),
+        )
+        .await;
+    assert!(
+        shared.0["methodResponses"][0][1]["updated"]
+            .as_object()
+            .is_some_and(|updated| updated.contains_key(mailbox_id.as_str())),
+        "the admin's mailbox is shared with john: {shared:?}"
+    );
+    let email_id = admin_client
+        .email_import(
+            concat!(
+                "From: Admin <admin@example.com>\r\n",
+                "To: admin@example.com\r\n",
+                "Subject: za-mdn request\r\n",
+                "Message-ID: <za-mdn-request@example.com>\r\n",
+                "Disposition-Notification-To: admin@example.com\r\n",
+                "\r\n",
+                "Please acknowledge.\r\n"
+            )
+            .as_bytes()
+            .to_vec(),
+            [&mailbox_id],
+            None::<Vec<&str>>,
+            None,
+        )
+        .await
+        .unwrap()
+        .take_id();
+    let identity = admin
+        .jmap_method_call(
+            "Identity/set",
+            json!({
+                "accountId": admin_id,
+                "create": { "i0": { "name": "Admin", "email": "admin@example.com" } }
+            }),
+        )
+        .await;
+    let identity_id = identity.0["methodResponses"][0][1]["created"]["i0"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the admin's identity: {identity:?}"))
+        .to_string();
+
+    // A pending account (its setup token issued) and john's sealed upload.
+    let pending = admin
+        .create_passwordless_user_account(
+            "mdn-pending@example.com",
+            "mdn pending secret",
+            "MDN pending",
+            &[],
+            vec![],
+        )
+        .await;
+    crate::utils::za::za_setup_token(admin, pending.name()).await;
+    let pending_id = pending.id_string().to_string();
+    let john_blob = john
+        .jmap_client()
+        .await
+        .upload(None, b"za-mdn sealed upload".to_vec(), None)
+        .await
+        .unwrap()
+        .take_blob_id();
+
+    // An ordinary caller with a password and without `Impersonate`, and a
+    // pending caller with a password (its stopped issuance's record planted
+    // after its upload). Each uploads a blob of its own.
+    let plain = admin
+        .create_user_account(
+            "mdn-plain@example.com",
+            STRONG,
+            "MDN plain",
+            &[],
+            user_permissions(),
+        )
+        .await;
+    let pending_caller = admin
+        .create_user_account(
+            "mdn-pending-caller@example.com",
+            STRONG,
+            "MDN pending caller",
+            &[],
+            user_permissions(),
+        )
+        .await;
+    let plain_id = plain.id_string().to_string();
+    let pending_caller_id = pending_caller.id_string().to_string();
+    let plain_blob = plain
+        .jmap_client()
+        .await
+        .upload(None, b"za-mdn plain upload".to_vec(), None)
+        .await
+        .unwrap()
+        .take_blob_id();
+    let pending_blob = pending_caller
+        .jmap_client()
+        .await
+        .upload(None, b"za-mdn pending upload".to_vec(), None)
+        .await
+        .unwrap()
+        .take_blob_id();
+    crate::utils::za::plant_markerless_pending(test, pending_caller.id().document_id()).await;
+
+    // A protected caller: john, on its own account and on the admin's
+    // shared one; then the admin on john's and on the pending account.
+    for (caller, account_id, what) in [
+        (john, john_id.as_str(), "a key caller on its own account"),
+        (
+            john,
+            admin_id.as_str(),
+            "a key caller on an ordinary shared account",
+        ),
+        (
+            admin,
+            john_id.as_str(),
+            "an ordinary caller on a key account",
+        ),
+        (
+            admin,
+            pending_id.as_str(),
+            "an ordinary caller on a pending account",
+        ),
+        (
+            &pending_caller,
+            pending_caller_id.as_str(),
+            "a pending caller on its own account",
+        ),
+        (
+            admin,
+            pending_caller_id.as_str(),
+            "an ordinary caller on a markerless pending account",
+        ),
+    ] {
+        let parse = mdn_parse_as(caller, account_id, &[john_blob.as_str()]).await;
+        assert_eq!(
+            method_error(&parse),
+            ("forbidden".to_string(), "mdn-parse-call".to_string()),
+            "MDN/parse, {what}: {parse:?}"
+        );
+        let send = mdn_send_as(caller, account_id, &identity_id, &[("k1", &email_id)]).await;
+        assert_eq!(
+            method_error(&send),
+            ("forbidden".to_string(), "mdn-send-call".to_string()),
+            "MDN/send, {what}: {send:?}"
+        );
+    }
+    let unchanged = admin_client
+        .email_get(&email_id, Some([Property::Keywords]))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !unchanged.keywords().contains(&"$mdnsent"),
+        "a refused MDN/send changed no keyword"
+    );
+
+    // The session objects: john's account offers no MDN, and john's view of
+    // the admin's shared account neither; the admin's own still does.
+    let session = john.jmap_session_object().await.into_inner();
+    for (account_id, account) in session["accounts"].as_object().unwrap() {
+        assert!(
+            account["accountCapabilities"]
+                .get("urn:ietf:params:jmap:mdn")
+                .is_none(),
+            "john's session offers MDN for {account_id}: {session}"
+        );
+    }
+    assert!(
+        session["primaryAccounts"]
+            .get("urn:ietf:params:jmap:mdn")
+            .is_none(),
+        "john's session maps MDN to a primary account: {session}"
+    );
+    let session = admin.jmap_session_object().await.into_inner();
+    assert!(
+        session["accounts"][admin_id.as_str()]["accountCapabilities"]
+            .get("urn:ietf:params:jmap:mdn")
+            .is_some(),
+        "control: the admin's account offers MDN: {session}"
+    );
+    assert_eq!(
+        session["primaryAccounts"]["urn:ietf:params:jmap:mdn"], admin_id,
+        "control: the admin's primary MDN account"
+    );
+
+    // The pending caller's session and `Principal/get` offer no MDN on any
+    // account object and map none; nor does the administrator's
+    // `Principal/get` of the pending account. The ordinary caller's own
+    // are the controls: upstream offers MDN on them.
+    let session = pending_caller.jmap_session_object().await.into_inner();
+    let accounts = session["accounts"].as_object().unwrap();
+    assert!(
+        accounts.contains_key(pending_caller_id.as_str()),
+        "the pending caller's session lists its account: {session}"
+    );
+    for (account_id, account) in accounts {
+        assert!(
+            account["accountCapabilities"]
+                .get("urn:ietf:params:jmap:mdn")
+                .is_none(),
+            "the pending caller's session offers MDN for {account_id}: {session}"
+        );
+    }
+    assert!(
+        session["primaryAccounts"]
+            .get("urn:ietf:params:jmap:mdn")
+            .is_none(),
+        "the pending caller's session maps MDN to a primary account: {session}"
+    );
+    for (caller, what) in [
+        (&pending_caller, "the pending caller's own Principal/get"),
+        (
+            admin,
+            "the administrator's Principal/get of the pending caller",
+        ),
+    ] {
+        let account = principal_account(caller, &pending_caller_id).await;
+        assert!(
+            account["accountCapabilities"].is_object(),
+            "{what} lists the account: {account}"
+        );
+        assert!(
+            account["accountCapabilities"]
+                .get("urn:ietf:params:jmap:mdn")
+                .is_none(),
+            "{what} offers MDN: {account}"
+        );
+    }
+    let session = plain.jmap_session_object().await.into_inner();
+    assert!(
+        session["accounts"][plain_id.as_str()]["accountCapabilities"]
+            .get("urn:ietf:params:jmap:mdn")
+            .is_some(),
+        "control: the ordinary caller's account offers MDN: {session}"
+    );
+    assert_eq!(
+        session["primaryAccounts"]["urn:ietf:params:jmap:mdn"], plain_id,
+        "control: the ordinary caller's primary MDN account"
+    );
+    let account = principal_account(&plain, &plain_id).await;
+    assert!(
+        account["accountCapabilities"]
+            .get("urn:ietf:params:jmap:mdn")
+            .is_some(),
+        "control: the ordinary caller's Principal/get offers MDN: {account}"
+    );
+
+    // An ordinary mixed MDN/send: the missing source is not sent and keeps
+    // no update; the other receipt goes out once.
+    let missing = Id::from_parts(0, 4_000_000).to_string();
+    let send = mdn_send_as(
+        admin,
+        &admin_id,
+        &identity_id,
+        &[("k1", &email_id), ("k2", &missing)],
+    )
+    .await;
+    let result = &send.0["methodResponses"][0];
+    assert_eq!(result[0], "MDN/send", "{send:?}");
+    assert!(result[1]["sent"]["k1"].is_object(), "k1 is sent: {send:?}");
+    assert_eq!(result[1]["notSent"]["k2"]["type"], "notFound", "{send:?}");
+    assert_eq!(
+        result[1]["notSent"]["k2"]["description"], "Email not found.",
+        "{send:?}"
+    );
+    let updated = &send.0["methodResponses"][1];
+    assert_eq!(updated[0], "Email/set", "{send:?}");
+    assert_eq!(
+        updated[1]["updated"]
+            .as_object()
+            .map(|updated| updated.keys().cloned().collect::<Vec<_>>()),
+        Some(vec![email_id.clone()]),
+        "only the sent receipt's source is updated: {send:?}"
+    );
+    crate::utils::za::wait_for_delivery(test).await;
+    let mut receipts = Vec::new();
+    for id in admin_client
+        .email_query(None::<Filter>, None::<Vec<_>>)
+        .await
+        .unwrap()
+        .take_ids()
+    {
+        let email = admin_client
+            .email_get(&id, Some([Property::Subject]))
+            .await
+            .unwrap()
+            .unwrap();
+        if email.subject() == Some("za-mdn receipt") {
+            receipts.push(id);
+        }
+    }
+    assert_eq!(receipts.len(), 1, "the ordinary receipt is delivered once");
+
+    // An ordinary mixed MDN/parse: the receipt parses; john's sealed blob,
+    // the pending caller's upload and a reserved id naming john's account
+    // are not found. The administrator holds `Impersonate`, so upstream
+    // would open each of them: the classification answers for them. The
+    // list alternates answers (the administrator's, john's, then the pending
+    // caller's after john's memo entry).
+    let receipt_blob = admin_client
+        .email_get(&receipts[0], Some([Property::BlobId]))
+        .await
+        .unwrap()
+        .unwrap()
+        .blob_id()
+        .unwrap()
+        .to_string();
+    let reserved = BlobId::new(
+        BlobHash::generate(b"za-mdn reserved"),
+        BlobClass::Reserved {
+            account_id: john.id().document_id(),
+            expires: u64::MAX - 1,
+        },
+    )
+    .to_string();
+    let parse = mdn_parse_as(
+        admin,
+        &admin_id,
+        &[
+            receipt_blob.as_str(),
+            john_blob.as_str(),
+            pending_blob.as_str(),
+            reserved.as_str(),
+        ],
+    )
+    .await;
+    let result = &parse.0["methodResponses"][0];
+    assert_eq!(result[0], "MDN/parse", "{parse:?}");
+    assert!(
+        result[1]["parsed"][receipt_blob.as_str()].is_object(),
+        "the ordinary receipt parses: {parse:?}"
+    );
+    assert_eq!(
+        sorted_ids(&result[1]["notFound"]),
+        sorted([&john_blob, &pending_blob, &reserved]),
+        "{parse:?}"
+    );
+    assert_eq!(
+        sorted_ids(&result[1]["notParsable"]),
+        Vec::<String>::new(),
+        "{parse:?}"
+    );
+
+    // An ordinary caller without `Impersonate`: its own upload is read and
+    // is not an MDN; john's sealed blob is not found by the classification,
+    // and the administrator's message by upstream's access check.
+    let parse = mdn_parse_as(
+        &plain,
+        &plain_id,
+        &[
+            plain_blob.as_str(),
+            john_blob.as_str(),
+            receipt_blob.as_str(),
+        ],
+    )
+    .await;
+    let result = &parse.0["methodResponses"][0];
+    assert_eq!(result[0], "MDN/parse", "{parse:?}");
+    assert_eq!(
+        sorted_ids(&result[1]["notParsable"]),
+        sorted([&plain_blob]),
+        "{parse:?}"
+    );
+    assert_eq!(
+        sorted_ids(&result[1]["notFound"]),
+        sorted([&john_blob, &receipt_blob]),
+        "{parse:?}"
+    );
+    assert!(
+        result[1]["parsed"]
+            .as_object()
+            .is_none_or(|parsed| parsed.is_empty()),
+        "{parse:?}"
+    );
+
+    // Cleanup
+    admin
+        .jmap_method_call(
+            "Identity/set",
+            json!({ "accountId": admin_id, "destroy": [identity_id] }),
+        )
+        .await;
+    admin.destroy_account(pending).await;
+    crate::utils::za::clear_planted_vault(test, pending_caller.id().document_id()).await;
+    admin.destroy_account(pending_caller).await;
+    admin.destroy_account(plain).await;
+    test.destroy_all_mailboxes(admin).await;
+    test.blob_expire_all().await;
+    test.assert_is_empty().await;
 }

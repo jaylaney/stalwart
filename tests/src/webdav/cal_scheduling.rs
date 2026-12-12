@@ -817,18 +817,17 @@ pub async fn test(test: &TestServer) {
                 account = value.strip_prefix("mailto:").unwrap();
             }
             "A:schedule-response.A:response.A:request-status" => {
-                // 1.0 answers another account's free-busy only through a
-                // calendar it shares with read or free-busy rights
-                // (`AvailabilityCalendars::owner`); Jane and Bill share none.
-                // 0.16 answered any account of the tenant.
+                // 1.0 answered another account's free-busy only through a
+                // calendar it shares with read or free-busy rights, so Jane
+                // and Bill, who share none, answered 3.8. v1.2.x grants it by
+                // default within the tenant (`DefaultFreeBusy`, the
+                // `shareFreeBusy` setting), as 0.16 did. A key account still
+                // answers 3.7 (spec 9).
                 match account {
                     "unknown@example.com" => assert_eq!(
                         value,
                         "3.7;Invalid calendar user or insufficient permissions"
                     ),
-                    "jane.smith@example.com" | "bill@example.com" => {
-                        assert_eq!(value, "3.8;No authority")
-                    }
                     _ => assert_eq!(value, "2.0;Success"),
                 }
             }

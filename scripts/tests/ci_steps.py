@@ -22,7 +22,9 @@ difference: a step missing or renamed, a changed command (a narrowed filter, a d
 a changed environment, a changed `if`, a changed rerun, a step that may fail without failing its
 job (`continue-on-error`), a `cargo test` step the table does not hold, or a gates job that runs
 the net or the capture on fewer steps, or a style job that no longer runs the gate self-tests
-on every trigger. The distributed contract includes `test-retention-shard.yml`. `test_gates.py` runs it on the committed workflow (it must
+on every trigger, or a product candidate job (`product-build`, its consumers and the two-binary
+upgrade gate `upgrade-store`) that departs from `product_workflow`'s contract. The distributed
+contract includes `test-retention-shard.yml`. `test_gates.py` runs it on the committed workflow (it must
 find nothing) and on edited copies. Run as a command, it checks the committed workflow, or PATH,
 and exits 1 if it finds a difference.
 
@@ -41,6 +43,7 @@ REPO = Path(__file__).resolve().parents[2]
 WORKFLOW = REPO / ".github" / "workflows" / "test.yml"
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import product_workflow  # noqa: E402
 import retention_workflow  # noqa: E402
 
 # Every gated job sets these for all its steps.
@@ -55,7 +58,7 @@ COVERAGE_SHARDS = {
 }
 # Kept separate from the historical capture/net environment; no arbitrary extras are allowed.
 JOB_DIAGNOSTIC_ENV = {"zero-access": {"RUST_BACKTRACE": "1"}}
-SPAM_URL = ("https://github.com/stalwartlabs/spam-filter/releases/download/v3.0.4/"
+SPAM_URL = ("https://github.com/stalwartlabs/spam-filter/releases/download/v3.0.5/"
             "spam-filter-rules.json.gz")
 # The workspace unit step's features: test.yml's workflow-level variable, which the gates job's
 # listing capture reads from its environment too.
@@ -72,6 +75,10 @@ JOBS = {
     "unit-tests": dict(when=None, env=BASE_ENV),
     "upstream-suites": dict(when=NOT_ON_PUSH, env=BASE_ENV),
     "zero-access": dict(when=None, env={**BASE_ENV, **JOB_DIAGNOSTIC_ENV["zero-access"]}),
+    # The two-binary upgrade gate (the 1.2.3 upgrade's Task 11 part D): every trigger, as
+    # fresh-store, no job environment and no cargo test step. Its steps, and the candidate
+    # producer and consumers it depends on, are product_workflow's contract.
+    "upgrade-store": dict(when=None, env={}),
 }
 
 # Final review N14: the style job's step that runs this check and the gates' self-tests on every
@@ -132,7 +139,7 @@ STEPS = [
          "SMTP Unit Tests (without enterprise)",
          "cargo test -p smtp --lib --bins --features test_mode", when=None),
     Step("test.yml__unit-tests__http-unit-tests", "unit-tests", "HTTP Unit Tests",
-         "cargo test -p http@1.0.3 --lib --bins --features test_mode,enterprise", when=None),
+         "cargo test -p http@1.2.3 --lib --bins --features test_mode,enterprise", when=None),
     # upstream-suites
     Step("test.yml__upstream-suites__caldav-query-expansion-tests", "upstream-suites",
          "CalDAV Query Expansion Tests", "cargo test -p tests 'webdav::cal_query::' -- --nocapture",
@@ -161,6 +168,13 @@ STEPS = [
          "Zero-access Leak Scanner Unit Test",
          "cargo test -p tests za::leak::tests::try_archive_short_values_are_not_archives "
          "-- --exact --nocapture", net="leak-unit-test"),
+    Step(None, "zero-access", "Passkey Verifier Interop Test",
+         "cargo test -p tests utils::passkey::fixture_matches_upstream_verifier "
+         "-- --exact --nocapture",
+         capture=False,
+         note="new at the 1.2.3 upgrade (Task 2's passkey test client): no baseline "
+              "configuration or net step; its test is listed in the tests binary's unfiltered "
+              "sections"),
     Step("test.yml__zero-access__zero-access-tests", "zero-access", "Zero-access Tests",
          "cargo test -p tests za::za_tests -- --nocapture", rerun="same", net="za-tests"),
     Step("test.yml__zero-access__zero-access-tests-filesystem-blob-store", "zero-access",
@@ -544,6 +558,7 @@ def check_workflow(text, shard_text=None):
         problems.append(f"{retention_workflow.SHARD_WORKFLOW_NAME}: expected a workflow mapping")
         return problems
     problems.extend(retention_workflow.check(workflow, shard, BASE_ENV, COVERAGE_SHARDS))
+    problems.extend(product_workflow.check(jobs))
     return problems
 
 

@@ -10,12 +10,15 @@ use crate::{
 };
 use ::email::sieve::SeenIdHash;
 use jmap_client::{
-    Error,
-    core::set::{SetError, SetErrorType},
     email, mailbox,
     sieve::query::{Comparator, Filter},
 };
-use registry::schema::{prelude::ObjectType, structs::SieveUserScript};
+use mail_auth::{dns::TxtRecordParser, spf::SpfRecord};
+use registry::schema::{
+    prelude::ObjectType,
+    properties::Property,
+    structs::{Expression, SenderAuth, SieveUserScript},
+};
 use std::{
     fs,
     path::PathBuf,
@@ -48,15 +51,28 @@ pub async fn test(test: &TestServer) {
         .sieve_script_validate(get_script("validate_ok"))
         .await
         .unwrap();
-    assert!(matches!(
-        client
-            .sieve_script_validate(get_script("validate_error"))
-            .await,
-        Err(Error::Set(SetError {
-            type_: SetErrorType::InvalidScript,
-            ..
-        }))
-    ));
+    // v1.2.1 names the errors as RFC 9661 does (`invalidSieve`,
+    // `sieveIsActive`), which jmap-client 0.4.3 cannot deserialize, so the
+    // two refusals are read from the raw responses.
+    let blob_id = client
+        .upload(None, get_script("validate_error"), None)
+        .await
+        .unwrap()
+        .take_blob_id();
+    let response = account
+        .jmap_method_call(
+            "SieveScript/validate",
+            serde_json::json!({
+                "accountId": account.id_string(),
+                "blobId": blob_id,
+            }),
+        )
+        .await;
+    assert_eq!(
+        response.pointer("/methodResponses/0/1/error/type"),
+        Some(&serde_json::Value::from("invalidSieve")),
+        "{response:?}"
+    );
 
     // Create 5 Sieve scripts, all deactivated.
     let mut script_ids = Vec::new();
@@ -121,15 +137,15 @@ pub async fn test(test: &TestServer) {
     );
 
     // Destroying an active script should not work
-    assert!(matches!(
-        client
-            .sieve_script_destroy(script_ids.first().unwrap())
-            .await,
-        Err(Error::Set(SetError {
-            type_: SetErrorType::ScriptIsActive,
-            ..
-        }))
-    ));
+    let first = script_ids.first().unwrap();
+    let response = account
+        .jmap_destroy("SieveScript", [first], Vec::<(&str, &str)>::new())
+        .await;
+    assert_eq!(
+        response.not_destroyed(first).get("type"),
+        Some(&serde_json::Value::from("sieveIsActive")),
+        "{response:?}"
+    );
 
     // Deactivate all scripts
     client.sieve_script_deactivate().await.unwrap();
@@ -296,6 +312,32 @@ pub async fn test(test: &TestServer) {
         Instant::now() + Duration::from_secs(10),
     );
 
+    // v1.2.x mails a Sieve `reject` notice (an MDN with a null return path)
+    // only to a verified return path: an authenticated sender or an SPF pass
+    // for the MAIL FROM domain. The LMTP listener verifies no SPF by default,
+    // so the reject cases enable it, give remote.org a passing record and
+    // reconnect.
+    admin
+        .registry_update_setting(
+            SenderAuth {
+                spf_from_verify: Expression {
+                    else_: "relaxed".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &[Property::SpfFromVerify],
+        )
+        .await;
+    admin.reload_settings().await;
+    server.txt_add(
+        "remote.org",
+        SpfRecord::parse(b"v=spf1 ip4:127.0.0.1 -all").unwrap(),
+        Instant::now() + Duration::from_secs(120),
+    );
+    // A session evaluates its SPF strategy when it connects.
+    lmtp = SmtpConnection::connect().await;
+
     // Run reject and duplicate check tests
     lmtp.ingest(
         "bill@remote.org",
@@ -439,6 +481,13 @@ pub async fn test(test: &TestServer) {
         ),
     )
     .await;
+
+    // Back to the default SPF verification for the rest of the suite.
+    admin
+        .registry_update_setting(SenderAuth::default(), &[Property::SpfFromVerify])
+        .await;
+    admin.reload_settings().await;
+    lmtp = SmtpConnection::connect().await;
 
     // Run enclose + redirect tests
     client

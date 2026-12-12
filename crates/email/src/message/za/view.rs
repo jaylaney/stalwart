@@ -120,7 +120,8 @@ pub trait ZaMailView: Sync + Send {
     /// account and class, not by the session asking: a key account's
     /// `Reserved` blob (an upload) or `Linked` or `Embedded` blob of
     /// `Collection::Email` (a message, opened through its stub, or a
-    /// section of one).
+    /// section of one). Queue blobs contain transit bytes and have queue-
+    /// specific authorization at their read entry points.
     fn za_is_sealed_source(
         &self,
         blob_id: &BlobId,
@@ -273,7 +274,9 @@ impl ZaMailView for Server {
             } if collection == u8::from(Collection::Email) => {
                 self.za_is_key_account(account_id).await
             }
-            BlobClass::Linked { .. } | BlobClass::Embedded { .. } => Ok(false),
+            BlobClass::Linked { .. } | BlobClass::Embedded { .. } | BlobClass::Queued { .. } => {
+                Ok(false)
+            }
         }
     }
 

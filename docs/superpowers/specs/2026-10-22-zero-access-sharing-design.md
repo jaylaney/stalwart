@@ -151,6 +151,16 @@ per-principal colour; release 4 claims none. What is per principal is the
 display name, the description, the custom time zone and the visible sort
 order, flags and default alerts of each preferences entry.
 
+*Amended by the Stalwart 1.2.3 upgrade (outcome note
+`../plans/2026-12-07-stalwart-1.2.3-upgrade-outcome.md`, Tasks 3 and 8; the project owner's
+decisions of 2026-12-08).* Upstream 1.2 makes `calendar-color` and `calendar-order` live
+properties: the calendar's JMAP `color` and `sortOrder`, per principal. On a key calendar the
+colour is sealed in the caller's personal bundle, and the order is the entry's visible sort order,
+accepted as visible metadata. A grantee at the view level sets its own colour and order, as
+upstream lets the reader of an ordinary calendar. A colour a client set over CalDAV under release 4
+to `0.4.0-beta.1` was stored as a dead property in the sealed shared bundle and is not migrated
+to the live property; users set their colours again (accepted as lost).
+
 The `write` privilege of the CalDAV `ACL` method maps to `Modify`,
 `Delete`, `AddItems`, `ModifyItems` and `RemoveItems`
 (`crates/dav/src/common/acl.rs`); edit is that set without `Delete`.

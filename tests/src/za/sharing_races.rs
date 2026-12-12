@@ -4357,7 +4357,8 @@ async fn calendar_conditional_proppatch_races(
     assert!(failures.is_empty(), "{}", failures.join("; "));
 }
 
-/// Ruling 96: 1.0 keeps a calendar's dead properties (`calendar-color`) in
+/// Ruling 96: 1.0 keeps a calendar's dead properties (a custom property;
+/// v1.2.3 made Apple's `calendar-color` a live preference) in
 /// a container of their own, outside the archive whose hash is the
 /// collection's ETag, so a dead-only PROPPATCH leaves the ETag unchanged and
 /// a PROPPATCH whose If-Match was read before a competing one still
@@ -4384,10 +4385,10 @@ async fn calendar_dead_property_last_writer_wins(
     let key_client = DummyWebDavClient::new(owner, owner_name, STRONG, owner_name);
     let patch = |value: &str| {
         format!(
-            "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:A=\"http://apple.com/ns/ical/\"><D:set><D:prop><A:calendar-color>{value}</A:calendar-color></D:prop></D:set></D:propertyupdate>"
+            "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:X=\"urn:x-race-dead\"><D:set><D:prop><X:race-dead-colour>{value}</X:race-dead-colour></D:prop></D:set></D:propertyupdate>"
         )
     };
-    let properties = "<D:propfind xmlns:D=\"DAV:\" xmlns:A=\"http://apple.com/ns/ical/\"><D:prop><A:calendar-color/><D:getetag/></D:prop></D:propfind>";
+    let properties = "<D:propfind xmlns:D=\"DAV:\" xmlns:X=\"urn:x-race-dead\"><D:prop><X:race-dead-colour/><D:getetag/></D:prop></D:propfind>";
     for (client, path, kind) in [
         (&key_client, path.to_string(), "key"),
         (&plain_client, plain_path.clone(), "ordinary"),
@@ -4406,8 +4407,8 @@ async fn calendar_dead_property_last_writer_wins(
                     .unwrap_or_default()
             };
             // 1.0 may write the property with an inline namespace
-            // (`<calendar-color xmlns=...>`), so the names match by suffix.
-            (value("calendar-color"), value(":getetag"))
+            // (`<race-dead-colour xmlns=...>`), so the names match by suffix.
+            (value("race-dead-colour"), value(":getetag"))
         };
         client
             .request("PROPPATCH", &path, patch("#111111FF"))

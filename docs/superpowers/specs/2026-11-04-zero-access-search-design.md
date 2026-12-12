@@ -5,7 +5,22 @@ Historical review files and their named rounds are preserved through the
 Current execution evidence and limits live in the
 [qualification report](../plans/2026-11-07-zero-access-plan16-outcome.md).
 
-Date: 2026-11-04. Status: revision 38 (2026-11-14), PR 84 loader lock follow-up.
+Date: 2026-11-04. Status: revision 39 (2026-12-10), the Stalwart 1.2.3 upgrade.
+Revision 39 writes manifest version 2 (`SEARCH_MANIFEST_V2`), the same layout as
+version 1, so that an index built under the 1.0.3 threading rules is never
+served or extended under 1.2.3's: 1.2.3's thread scan drops an impossible sent
+date (`is_valid_date` on `sent_at`, `crates/email/src/message/thread.rs`), and
+the sealed threading fields carry it. Correction (2026-12-12, the 1.2.3
+upgrade's Task 11 part A): this paragraph first also named address labels and
+Message-ID matching. Neither changes a term on the internal search store: the
+tokenizer already split an address into its labels, so 1.2.3's extra address
+parts repeat terms the 1.0.3 index holds (1.2's partial-address matching is for
+PostgreSQL and Elasticsearch), and Message-ID matching with or without angle
+brackets is decided when the query is planned. An authenticated version 1 index
+is the loss class `manifest_stale_version` and takes the full rebuild of 5.4;
+a version 1 destroying marker stays a marker; keyless reset and destruction read
+either version's inventory (5.4, 5.7). Blob headers stay at version 1.
+Revision 38 (2026-11-14), the PR 84 loader lock follow-up.
 Revision 38 keeps a warm pass's manifest read outside the shared index guard,
 then compares the authenticated observation with the resident head under a newly
 acquired guard. A mismatching or missing resident head takes the existing freshly
@@ -736,7 +751,8 @@ delivered beside a target cannot shrink the blob by what they share
 hashes and are stored uncompressed. Each section is sealed under the
 search key with the AAD of 3.1, the section kind in it. The
 serialization format is the fork's own, versioned by
-`SEARCH_FORMAT_V1`; it is not an upstream rkyv archive read with
+`SEARCH_FORMAT_V1` (blob headers; the manifest carries its own version,
+`SEARCH_MANIFEST_V2` from the 1.2.3 upgrade, 5.4); it is not an upstream rkyv archive read with
 `access_unchecked`, so the "stored structs never change layout" rule of
 release 1 does not bind it: a format bump is a version bump in the
 manifest and, on the newer binary, a rebuild (5.4). Upstream's
@@ -869,7 +885,8 @@ index's blobs instead of stranding them under a retired key.
 = 152` (`crates/types/src/field.rs`, beside 150 and 151), on principal
 document 0, in the clear, holding:
 
-- the format version;
+- the format version (2 from the 1.2.3 upgrade; the index tag covers it,
+  so a relabelled version fails authentication);
 - `revision`: a counter incremented by every publishing write and never
   reset (a rebuild continues it), and the newest row of the revision
   table, `(revision, change_id)`, whose change id the batch fills in at
@@ -1558,12 +1575,32 @@ unavailable (7.4) for that account until it is upgraded, and never
 rebuilds under the older format. A destroying marker also gives no map.
 Transient and over-cap results do not authorize recovery.
 
+**A stale version** (the 1.2.3 upgrade). Version 1 manifests stay
+readable: the layout is unchanged. A keyed read authenticates a version 1
+index over its original bytes and classifies it as loss of class
+`manifest_stale_version`, carrying those bytes; it never serves it, and a
+keyed read writes nothing. A version 1 index that fails its tag is
+ordinary tag loss. `za_search_rebuild_start` admits the stale class only
+after the current bytes equal the observed ones, re-authenticates them as
+version 1 (`ManifestValue::decode_stale`), and then takes the first
+replacement's ordinary path: revision the observed one plus one, a fresh
+epoch from the boundary's Email change id, the old inventory unlinked (the
+Principal link scan when the chain cannot be traversed) and the state
+logs. Concurrent first requests converge on one replacement by the
+manifest assertion. Content-only recovery decodes the current index with
+the key and so never writes from a version 1 observation. Version 3 and
+above stay "no map" and unavailable, the bytes unchanged on keyed paths.
+An operator reset or an account destruction reads them without the key as
+unreadable, with no inventory, so it replaces them with an empty version 2
+destroying marker that asserts their hash and takes the Principal link scan
+of 5.7.
+
 **Loss evidence** (P1-STALE-LOSS). A recovery write asserts the exact
 optional raw manifest value for which loss was established. Capture that
 value once and classify or decode the same capture. A missing manifest
 supplies raw absence and still requires the exact read-vault hash in the
-creating batch (5.7). A tag, parse or older-format failure supplies the
-actual failing bytes. For a decoded manifest, thread loss binds to the
+creating batch (5.7). A tag, parse, older-format or stale-version failure
+supplies the actual failing bytes. For a decoded manifest, thread loss binds to the
 named thread input that failed. Content loss binds to that manifest's
 epoch and the exact content head and chain that failed. Construct the
 replacement and unlink inventory from the same asserted base.
@@ -1893,6 +1930,14 @@ does not already prevent, and a lease would add a sweep.
   rebuilds asserting absence lose. The step unlinks every thread blob and every
   content blob reachable from the marker's inventory, so a retry retains that
   inventory after an interrupted attempt.
+
+  **Version 1 inventories (the 1.2.3 upgrade).** Destroy and reset read the
+  inventory without the key, so a version 1 index or destroying marker left
+  by the released fork serves as the base exactly as a version 2 one does: a
+  populated marker resumes with its inventory, an empty one takes the scan
+  below, and the replacement marker (written as version 2) asserts the
+  version 1 bytes it replaces. A parked stale rebuild asserts the version 1
+  bytes it observed and loses to the marker.
 
   **Double absence (P2-DUPLICATE).** If permanent destroy reads both fields
   absent, it writes no marker. It still scans exact Principal/document-0 blob
@@ -2803,6 +2848,13 @@ apart from the recorded differences:
   only when the insert came first (5.4, H3);
 - a pass's duration, and where its time cap stops it, reveal the
   processing cost of the messages it admitted (section 2, R30, H4);
+- leaf semantics are the internal search store's (`Leaf::plan`) for a
+  key account whatever backend the server's ordinary accounts use, so
+  parity holds on the internal store. With an external search backend
+  (ElasticSearch, MeiliSearch, a SQL full-text store) an ordinary account
+  matches a Message-ID-class header leaf (`Equals`) against the whole
+  identifier, while a key account matches it by the identifier's words,
+  as the internal store does for both (the 1.2.3 upgrade);
 - what 6.4 keeps off at delivery.
 
 Parity is by construction where it matters: the same `index_document`,
@@ -2872,7 +2924,13 @@ deleted within the range, singleton and threaded, which yields nothing
 cancel and the unfolded one shows (F10), and for a pinned range whose
 end is older than the current revision (R2, R3, R5, R12); a deletion the
 record lacks but the range shows renders as destroyed, exactly once
-(R14); the manifest-hash comparison reloads on a deletion-only change
+(R14); `upgrade_manifest_v1_decode` (the 1.2.3 upgrade,
+`crates/store/src/za_search/manifest_tests.rs`) decodes the released
+fork's version 1 index and destroying marker, thread and content
+inventory included, keyless in full, authenticates the index only as
+`StaleVersion(1)` over its original bytes, rejects tampered, re-keyed and
+relabelled bytes, writes version 2, answers version 3 as newer and keeps
+the version 1 blob header; the manifest-hash comparison reloads on a deletion-only change
 with an equal identity version (R18), and the identity version rejects
 a map of another epoch with an equal or lower revision (R2); the state
 check of the validated snapshot rejects a counter below the newest
@@ -3142,7 +3200,33 @@ and `fence.rs` and `index_task.rs` reach `keymail45` and `plainmail49`):
   with `cannotCalculateChanges`, a resynced client's new state works,
   and a second loss with no mail activity in between gives a second,
   distinct boundary (R3); a manifest of a newer format version gives
-  "no map" and the unavailable refusal, and no rebuild (F7); a blob
+  "no map" and the unavailable refusal, and no rebuild (F7); the 1.2.3
+  upgrade's `upgrade_v1_rebuild_and_destroy` (`tests/src/za/mail/index.rs`):
+  a released version 1 index is stale loss on the first keyed request,
+  rebuilt at the observed revision plus one and a fresh epoch, its old links
+  unlinked, unavailable until the passes finish, one boundary across a
+  restart and across two concurrent clients and a delivery; two first
+  clients forced to collide (hook `SEARCH_REBUILD_CREATE_PAUSE`): one
+  commits at the observed revision plus one, the other loses its assertion
+  and reads the same epoch; a newer format
+  stays unavailable with its bytes unchanged; a transient manifest read
+  (hook `SEARCH_MANIFEST_FAIL_ONCE`) retries; content-only recovery refuses a
+  version 1 observation; the operator reindex resets it keylessly; a broken
+  content chain and corrupt version 1 bytes take the scan, a missing thread
+  blob the inventory; deletion before rebuild (its version 2 marker carries
+  the version 1 inventory, hook `SEARCH_DESTROY_PAUSE`), a populated version 1
+  destroying marker that unlinks only its inventory (a link only the scan
+  would remove survives the unlink, hook `SEARCH_POST_UNLINK_PAUSE`), an
+  empty one that scans (hook `SEARCH_DESTROY_FAIL_ONCE`) and a parked stale
+  rebuild (hook `SEARCH_REBUILD_CREATE_PAUSE`, now also at the stale class)
+  losing to destruction leave nothing; and `upgrade_search_term_parity`
+  (`tests/src/za/mail/search.rs`) checks address labels, bracketed and exact
+  Message-ID matching with a different-identifier negative control, a
+  partial identifier that matches in both modes on the internal store
+  (upstream's internal store plans an `Equals` leaf from the value's words;
+  parity is asserted only there, 7.5) and the malformed sent date's fallback
+  on new mail, alike for a key and an ordinary account,
+  with ids-only shared documents for the key account; a blob
   store that times out once (hook `SEARCH_BLOB_FAIL_ONCE`) aborts the
   pass with no index write, its attempt count checkpointed, and the
   next permitted pass indexes the message, and

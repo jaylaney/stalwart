@@ -135,7 +135,7 @@ fn h9_a_manifest_without_fill_keeps_its_change_ids() {
 fn f7_newer_format_is_no_map_older_is_loss() {
     let key = ZaSearchKey::new([7; 32]);
     for (version, error) in [
-        (2, ManifestError::NewerFormat(2)),
+        (3, ManifestError::NewerFormat(3)),
         (0, ManifestError::OlderFormat(0)),
     ] {
         let mut bytes = ManifestValue::Index(manifest()).encode(&key);
@@ -293,5 +293,218 @@ fn a_principal_manifest_fill_uses_its_accounts_email_change_id() {
     assert_eq!(
         ManifestValue::decode(&bytes, &key),
         Ok(ManifestValue::Index(manifest))
+    );
+}
+
+/// The manifest bytes of the released fork (fork-v0.4.0-beta.1, `adb417777`),
+/// a full manifest and its destroying marker: HEAD writes the same layout
+/// under manifest version 2 (the index re-tagged over the new version byte),
+/// reads the released index only as a stale version 1 index and the released
+/// marker as a marker (the 1.2.3 upgrade's persisted-encoding check).
+#[test]
+fn released_manifest_bytes_decode() {
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+    let key = ZaSearchKey::new([7; 32]);
+    let index = ManifestValue::Index(manifest());
+    let destroying = ManifestValue::Destroying(manifest().inventory());
+    for (value, released) in [
+        (&index, RELEASED_INDEX),
+        (&destroying, RELEASED_DESTROYING),
+        (&ManifestValue::Index(Manifest::default()), RELEASED_EMPTY),
+    ] {
+        let released = unhex_released(released);
+        let written = value.encode(&key);
+        assert_eq!(written.len(), released.len(), "{value:?}");
+        assert_eq!(written[0], 2);
+        let body = match value {
+            ManifestValue::Index(_) => written.len() - blake3::OUT_LEN,
+            ManifestValue::Destroying(_) => written.len(),
+        };
+        assert_eq!(hex(&written[1..body]), hex(&released[1..body]), "{value:?}");
+        assert_eq!(hex(&value.encode_v1(&key)), hex(&released), "{value:?}");
+        match value {
+            ManifestValue::Index(manifest) => {
+                assert_eq!(
+                    ManifestValue::decode(&released, &key),
+                    Err(ManifestError::StaleVersion(1))
+                );
+                assert_eq!(
+                    ManifestValue::decode_stale(&released, &key).as_ref(),
+                    Ok(manifest)
+                );
+            }
+            ManifestValue::Destroying(_) => {
+                assert_eq!(ManifestValue::decode(&released, &key).as_ref(), Ok(value));
+            }
+        }
+    }
+}
+
+const RELEASED_INDEX: &str = "01010300000003000000960000000000000095000000000000000b000000001e0000000000000003010101010101010101010101010101010b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b61ea0000020202020202020202020202020202020c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c62ea0000030303030303030303030303030303030d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d63ea0000012a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c11000000b0710b00000000008f000000000000000c0000000101010b00000001130000001f000000017a000000000000000d00000001510000000226797c9ccf413bff1a93ef05cd3e0b7f68863c48a92e642e019dd21e3f0ebad9";
+const RELEASED_DESTROYING: &str = "010203010101010101010101010101010101010b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b61ea0000020202020202020202020202020202020c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c62ea0000030303030303030303030303030303030d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d63ea0000012a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c11000000b0710b0000000000";
+const RELEASED_EMPTY: &str = "01010000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000100000000001c8e9ab259b64da261b880e34c0be8ae6ed81bdd6ede795b6e1324ab4f909ca8";
+
+fn unhex_released(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// Search across the 1.2.3 upgrade: the released fork's v1 manifests (an
+/// index with thread and content inventory, and its destroying marker) stay
+/// readable, an authenticated v1 index is never returned as current, a newer
+/// format stays unavailable, writes carry the new manifest version, and the
+/// v1 blob-header reader does not follow the manifest version.
+#[test]
+fn upgrade_manifest_v1_decode() {
+    let key = ZaSearchKey::new([7; 32]);
+    let index = ManifestValue::Index(manifest());
+    let destroying = ManifestValue::Destroying(manifest().inventory());
+    let released_index = unhex_released(RELEASED_INDEX);
+    let released_destroying = unhex_released(RELEASED_DESTROYING);
+    let released_empty = unhex_released(RELEASED_EMPTY);
+
+    // The fixture helper reproduces the released wire byte for byte.
+    assert_eq!(index.encode_v1(&key), released_index);
+    assert_eq!(destroying.encode_v1(&key), released_destroying);
+    assert_eq!(
+        ManifestValue::Index(Manifest::default()).encode_v1(&key),
+        released_empty
+    );
+
+    // Keyless inventory reads decode v1 in full, for reset and destruction.
+    assert_eq!(
+        ManifestValue::decode_unverified(&released_index),
+        Ok(index.clone())
+    );
+    assert_eq!(
+        ManifestValue::decode_inventory(&released_index),
+        Ok(manifest().inventory())
+    );
+    assert_eq!(
+        ManifestValue::decode_unverified(&released_destroying),
+        Ok(destroying.clone())
+    );
+    // A v1 destroying marker stays authoritative on a keyed read.
+    assert_eq!(
+        ManifestValue::decode(&released_destroying, &key),
+        Ok(destroying.clone())
+    );
+
+    // A keyed read never returns a v1 index as a current map: it is a stale
+    // version, whose original bytes authenticate for the full rebuild.
+    for (released, manifest) in [
+        (&released_index, manifest()),
+        (&released_empty, Manifest::default()),
+    ] {
+        assert_eq!(
+            ManifestValue::decode(released, &key),
+            Err(ManifestError::StaleVersion(1)),
+            "a released v1 index decoded as current"
+        );
+        assert_eq!(ManifestValue::decode_stale(released, &key), Ok(manifest));
+    }
+    // Only an authenticated v1 index is stale input.
+    assert_eq!(
+        ManifestValue::decode_stale(&released_destroying, &key),
+        Err(ManifestError::Parse)
+    );
+    assert_eq!(
+        ManifestValue::decode_stale(&index.encode(&key), &key),
+        Err(ManifestError::Parse)
+    );
+
+    // Writes carry the new manifest version, and the version byte is
+    // authenticated: relabelling either version without the key fails.
+    let written = index.encode(&key);
+    assert_eq!(written[0], 2, "the index is written as manifest version 2");
+    assert_eq!(ManifestValue::decode(&written, &key), Ok(index.clone()));
+    assert_eq!(
+        ManifestValue::encode_destroying(&manifest().inventory())[0],
+        2
+    );
+    let mut relabelled = released_index.clone();
+    relabelled[0] = 2;
+    assert_eq!(
+        ManifestValue::decode(&relabelled, &key),
+        Err(ManifestError::Tag)
+    );
+    let mut relabelled = written.clone();
+    relabelled[0] = 1;
+    assert_eq!(
+        ManifestValue::decode(&relabelled, &key),
+        Err(ManifestError::Tag)
+    );
+
+    // Tampered v1 bytes and a wrong key fail authentication.
+    let mut tampered = released_index.clone();
+    tampered[18] ^= 1;
+    assert_eq!(
+        ManifestValue::decode(&tampered, &key),
+        Err(ManifestError::Tag)
+    );
+    assert_eq!(
+        ManifestValue::decode(&released_index, &ZaSearchKey::new([9; 32])),
+        Err(ManifestError::Tag)
+    );
+    assert_eq!(
+        ManifestValue::decode_stale(&tampered, &key),
+        Err(ManifestError::Tag)
+    );
+
+    // A newer, unknown format stays unavailable to this reader.
+    let mut newer = written.clone();
+    newer[0] = 3;
+    assert_eq!(
+        ManifestValue::decode(&newer, &key),
+        Err(ManifestError::NewerFormat(3))
+    );
+    assert_eq!(
+        ManifestValue::decode_unverified(&newer),
+        Err(ManifestError::NewerFormat(3))
+    );
+    assert_eq!(
+        ManifestValue::decode_stale(&newer, &key),
+        Err(ManifestError::NewerFormat(3))
+    );
+    let mut older = written.clone();
+    older[0] = 0;
+    assert_eq!(
+        ManifestValue::decode(&older, &key),
+        Err(ManifestError::OlderFormat(0))
+    );
+    // The serialized write carries the new version too.
+    let mut ids = AssignedIds::default();
+    ids.push_change_id(
+        ChangeCounter {
+            account_id: 6,
+            group: SyncCollection::Email.change_group(),
+        },
+        9,
+    );
+    let (serialized, _) =
+        ManifestWrite::for_account(index.clone(), key.clone(), ManifestFill::default(), 6)
+            .serialize_with_ids(&ids)
+            .unwrap();
+    assert_eq!(serialized[0], 2);
+
+    // Blob headers stay at version 1, independently of the manifest.
+    let header = super::BlobHeader {
+        kind: super::BlobKind::Content,
+        tier: 2,
+        segment: SegmentId([5; 16]),
+        predecessor: Some((BlobHash([6; 32]), SegmentId([8; 16]))),
+    };
+    let encoded = header.encode();
+    assert_eq!(encoded[0], super::SEARCH_FORMAT_V1);
+    assert_eq!(super::BlobHeader::decode(&encoded).unwrap().0, header);
+    let mut second = encoded;
+    second[0] = 2;
+    assert_eq!(
+        super::BlobHeader::decode(&second),
+        Err(super::FormatError::Version(2))
     );
 }

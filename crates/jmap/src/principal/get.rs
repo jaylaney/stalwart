@@ -4,7 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
-use crate::api::session::{JmapAccount, za_hidden_capability};
+use crate::{
+    api::session::{JmapAccount, za_hidden_capability, za_mdn_account_protected, za_mdn_protected},
+    principal::{PrincipalRef, directory_query},
+};
 use common::{
     Server,
     auth::{AccessToken, AccountCache},
@@ -16,9 +19,12 @@ use jmap_proto::{
     types::state::State,
 };
 use jmap_tools::{Key, Map, Value};
-use registry::schema::prelude::{ObjectType, Permission};
+use registry::schema::{
+    prelude::{ObjectType, Permission, ResourceKind},
+    structs::MailingList,
+};
 use std::{future::Future, sync::Arc};
-use store::{registry::RegistryQuery, roaring::RoaringBitmap};
+use store::roaring::RoaringBitmap;
 use trc::AddContext;
 use types::id::Id;
 
@@ -37,6 +43,12 @@ pub trait PrincipalGet: Sync + Send {
         access_token: &AccessToken,
         principal_id: u32,
     ) -> impl Future<Output = trc::Result<Option<Arc<AccountCache>>>> + Send;
+
+    fn visible_mailing_list(
+        &self,
+        access_token: &AccessToken,
+        list_id: u32,
+    ) -> impl Future<Output = trc::Result<Option<VisibleMailingList>>> + Send;
 }
 
 impl PrincipalGet for Server {
@@ -59,27 +71,38 @@ impl PrincipalGet for Server {
             PrincipalProperty::Accounts,
         ]);
 
-        // Return all principals
-        let query = RegistryQuery::new(ObjectType::Account);
-        // SPDX-SnippetBegin
-        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
-        // SPDX-License-Identifier: LicenseRef-SEL
-        #[cfg(feature = "enterprise")]
-        let query = query.with_tenant(access_token.tenant_id());
-        // SPDX-SnippetEnd
         let ids = match ids {
             Some(ids) => ids,
-            None if allow_directory_query => all_ids(
-                self.registry()
+            None if allow_directory_query => {
+                let limit = self.core.jmap.get_max_objects.saturating_add(1);
+                let accounts = self
+                    .registry()
                     .query::<RoaringBitmap>(
-                        query.with_limit(self.core.jmap.get_max_objects.saturating_add(1)),
+                        directory_query(ObjectType::Account, access_token).with_limit(limit),
                     )
                     .await
-                    .caused_by(trc::location!())?
-                    .iter()
-                    .map(Into::into),
-                self.core.jmap.get_max_objects,
-            )?,
+                    .caused_by(trc::location!())?;
+                let lists =
+                    if self.core.groupware.list_mailing_lists && accounts.len() < limit as u64 {
+                        self.registry()
+                            .query::<RoaringBitmap>(
+                                directory_query(ObjectType::MailingList, access_token)
+                                    .with_limit(limit),
+                            )
+                            .await
+                            .caused_by(trc::location!())?
+                    } else {
+                        RoaringBitmap::new()
+                    };
+                all_ids(
+                    accounts
+                        .iter()
+                        .map(PrincipalRef::Account)
+                        .chain(lists.iter().map(PrincipalRef::MailingList))
+                        .map(PrincipalRef::id),
+                    self.core.jmap.get_max_objects,
+                )?
+            }
             None => all_ids(
                 access_token.all_ids().map(Into::into),
                 self.core.jmap.get_max_objects,
@@ -89,12 +112,15 @@ impl PrincipalGet for Server {
             access_token.has_permission(Permission::JmapPrincipalGetAvailability);
         let mut accounts = AccountObjects::default();
         // Task 6: no object metadata on any account object a key account
-        // reads (`za_hidden_capability`).
+        // reads; the 1.2.3 upgrade: no MDN on any a protected caller reads
+        // (`za_hidden_capability`).
         let za_caller_is_key = self
             .account(access_token.account_id())
             .await
             .caused_by(trc::location!())?
             .is_key_account();
+        let za_caller_protected =
+            za_mdn_protected(self, za_caller_is_key, access_token.account_id()).await?;
         let mut response = GetResponse {
             account_id: request.account_id.into(),
             state: State::Initial.into(),
@@ -103,8 +129,22 @@ impl PrincipalGet for Server {
         };
 
         for id in ids {
-            // Obtain the principal
-            let document_id = id.document_id();
+            let document_id = match PrincipalRef::parse(id) {
+                Some(PrincipalRef::Account(account_id)) => account_id,
+                Some(PrincipalRef::MailingList(list_id))
+                    if self.core.groupware.list_mailing_lists =>
+                {
+                    match self.visible_mailing_list(access_token, list_id).await? {
+                        Some(list) => response.list.push(list.into_principal(id, &properties)),
+                        None => response.push_not_found(id),
+                    }
+                    continue;
+                }
+                _ => {
+                    response.push_not_found(id);
+                    continue;
+                }
+            };
             if !allow_directory_query && !access_token.has_account_access(document_id) {
                 response.push_not_found(id);
                 continue;
@@ -120,10 +160,11 @@ impl PrincipalGet for Server {
                 let value = match property {
                     PrincipalProperty::Id => Value::Element(PrincipalValue::Id(id)),
                     PrincipalProperty::Type => {
-                        Value::Element(PrincipalValue::Type(if principal.is_user_account() {
-                            PrincipalType::Individual
-                        } else {
-                            PrincipalType::Group
+                        Value::Element(PrincipalValue::Type(match principal.resource_kind() {
+                            Some(ResourceKind::Room) => PrincipalType::Location,
+                            Some(ResourceKind::Equipment) => PrincipalType::Resource,
+                            None if principal.is_user_account() => PrincipalType::Individual,
+                            None => PrincipalType::Group,
                         }))
                     }
                     PrincipalProperty::Name => Value::Str(principal.name().to_string().into()),
@@ -136,6 +177,14 @@ impl PrincipalGet for Server {
                         if access_token.is_member(document_id)
                             || access_token.is_shared(document_id)
                         {
+                            let za_mdn_hidden = za_caller_protected
+                                || za_mdn_account_protected(
+                                    self,
+                                    access_token,
+                                    &principal,
+                                    accounts.offers_mdn(self, access_token, document_id)?,
+                                )
+                                .await?;
                             Value::Object(Map::from(vec![(
                                 Key::Property(PrincipalProperty::IdValue(id)),
                                 accounts.account(
@@ -143,8 +192,7 @@ impl PrincipalGet for Server {
                                     access_token,
                                     id,
                                     principal.name(),
-                                    is_key,
-                                    za_caller_is_key,
+                                    (is_key, za_caller_is_key, za_mdn_hidden),
                                 )?,
                             )]))
                         } else {
@@ -201,7 +249,7 @@ impl PrincipalGet for Server {
                                 ),
                             ])),
                         )])
-                        .filter(|(key, _)| za_shown_capability(is_key, false, key)),
+                        .filter(|(key, _)| za_shown_capability(is_key, false, is_key, key)),
                     )),
                     _ => Value::Null,
                 };
@@ -212,6 +260,46 @@ impl PrincipalGet for Server {
         }
 
         Ok(response)
+    }
+
+    #[cfg_attr(not(feature = "enterprise"), allow(unused_variables))]
+    async fn visible_mailing_list(
+        &self,
+        access_token: &AccessToken,
+        list_id: u32,
+    ) -> trc::Result<Option<VisibleMailingList>> {
+        let Some(list) = self
+            .registry()
+            .object::<MailingList>(list_id.into())
+            .await
+            .caused_by(trc::location!())?
+        else {
+            return Ok(None);
+        };
+        // SPDX-SnippetBegin
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+        // SPDX-License-Identifier: LicenseRef-SEL
+        #[cfg(feature = "enterprise")]
+        if access_token.tenant_id().is_some_and(|tenant_id| {
+            list.member_tenant_id.map(|id| id.document_id()) != Some(tenant_id)
+        }) {
+            return Ok(None);
+        }
+        // SPDX-SnippetEnd
+        let Some(domain) = self
+            .domain_by_id(list.domain_id.document_id())
+            .await
+            .caused_by(trc::location!())?
+        else {
+            return Ok(None);
+        };
+        let Some(domain_name) = domain.names.first() else {
+            return Ok(None);
+        };
+        Ok(Some(VisibleMailingList {
+            email: format!("{}@{}", list.name, domain_name),
+            description: list.description,
+        }))
     }
 
     #[cfg_attr(
@@ -256,24 +344,15 @@ impl AccountObjects {
         access_token: &AccessToken,
         id: Id,
         name: &str,
-        is_key: bool,
-        caller_is_key: bool,
+        (is_key, caller_is_key, mdn_hidden): (bool, bool, bool),
     ) -> trc::Result<PrincipalObject> {
         let account_id = id.document_id();
-        let template = if access_token.is_member(account_id) {
-            &mut self.member_capabilities
-        } else {
-            &mut self.shared_capabilities
-        };
-        let template = match template {
-            Some(template) => template,
-            None => template.insert(Self::capabilities(server, access_token, account_id)?),
-        };
+        let template = self.template(server, access_token, account_id)?;
         let mut capabilities = PrincipalMap::with_capacity(template.len() + 1);
         capabilities.extend(
             template
                 .iter()
-                .filter(|(key, _)| za_shown_capability(is_key, caller_is_key, key))
+                .filter(|(key, _)| za_shown_capability(is_key, caller_is_key, mdn_hidden, key))
                 .map(|(key, value)| (key.clone(), value.clone())),
         );
         capabilities.insert_unchecked(
@@ -305,6 +384,40 @@ impl AccountObjects {
                 Value::Object(capabilities),
             ),
         ])))
+    }
+
+    /// The capabilities upstream offers on `account_id`'s object, built once
+    /// for member accounts and once for shared ones.
+    fn template(
+        &mut self,
+        server: &Server,
+        access_token: &AccessToken,
+        account_id: u32,
+    ) -> trc::Result<&PrincipalMap> {
+        let template = if access_token.is_member(account_id) {
+            &mut self.member_capabilities
+        } else {
+            &mut self.shared_capabilities
+        };
+        Ok(match template {
+            Some(template) => template,
+            None => template.insert(Self::capabilities(server, access_token, account_id)?),
+        })
+    }
+
+    /// The 1.2.3 upgrade: whether upstream offers MDN on `account_id`'s
+    /// object (`za_mdn_account_protected` reads the vault only then).
+    fn offers_mdn(
+        &mut self,
+        server: &Server,
+        access_token: &AccessToken,
+        account_id: u32,
+    ) -> trc::Result<bool> {
+        Ok(self
+            .template(server, access_token, account_id)?
+            .contains_key(&Key::Property(PrincipalProperty::Capability(
+                Capability::Mdn,
+            ))))
     }
 
     fn capabilities(
@@ -368,17 +481,50 @@ impl IntoPrincipalValue for serde_json::Value {
     }
 }
 
+pub struct VisibleMailingList {
+    email: String,
+    description: Option<String>,
+}
+
+impl VisibleMailingList {
+    fn into_principal(self, id: Id, properties: &[PrincipalProperty]) -> PrincipalObject {
+        let mut result = Map::with_capacity(properties.len());
+        for property in properties {
+            let value = match property {
+                PrincipalProperty::Id => Value::Element(PrincipalValue::Id(id)),
+                PrincipalProperty::Type => {
+                    Value::Element(PrincipalValue::Type(PrincipalType::Group))
+                }
+                PrincipalProperty::Name | PrincipalProperty::Email => {
+                    Value::Str(self.email.clone().into())
+                }
+                PrincipalProperty::Description => self
+                    .description
+                    .as_ref()
+                    .map(|v| Value::Str(v.clone().into()))
+                    .unwrap_or(Value::Null),
+                PrincipalProperty::Capabilities => Value::Object(Map::new()),
+                _ => Value::Null,
+            };
+            result.insert_unchecked(property.clone(), value);
+        }
+        Value::Object(result)
+    }
+}
+
 /// Spec 6.10: a key principal's calendar capability block is shown with
 /// `mayGetAvailability` false; Task 6: an account object advertises no object
-/// metadata to or for a key account (`za_hidden_capability`).
+/// metadata to or for a key account; the 1.2.3 upgrade: no MDN where
+/// `mdn_hidden` (`za_hidden_capability`).
 fn za_shown_capability(
     is_key: bool,
     caller_is_key: bool,
+    mdn_hidden: bool,
     key: &Key<'_, PrincipalProperty>,
 ) -> bool {
     !matches!(
         key,
         Key::Property(PrincipalProperty::Capability(capability))
-            if za_hidden_capability(is_key, caller_is_key, *capability)
+            if za_hidden_capability(is_key, caller_is_key, mdn_hidden, *capability)
     )
 }

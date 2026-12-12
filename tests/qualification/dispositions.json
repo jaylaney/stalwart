@@ -4,7 +4,8 @@
   "dispositions": "id, kind (see `kinds`), scope (libtest {package, name} | crate {crate} | file {file} | sub_test_call {suite, call} | function {file, in, name} | configuration {configuration} | case {file, in, name, case}: documentation of a case retired inside a function that still runs, never applied (ruling 103)), subjects, steps (optional: the baseline step names the entry is limited to; absent, it applies in every step), equivalents (internals_replaced_equivalent only: libtest ids for a libtest subject, function ids otherwise; the gate requires every equivalent where the subject was required), evidence (the 1.0 change, ruling or ledger row), unconfirmed (true: the gate does not apply it until the primary confirms it).",
   "renames": "libtest and functions: exact {from, to} pairs; the gate accepts the old identifier if the candidate still has it, else the new one; never fuzzy. steps and configurations: {from, to} names of coverage steps and listing configurations.",
   "selection_moves": "tests whose CI step changed: the gate requires them in to_configuration where from_configuration selected them at 0.16.27, exempts them from the feature-set captures in absent_from, and requires a capture of to_configuration (to_command produces it).",
-  "cohort": "moves {from, to}, additions {file, runtime_excluded, evidence}: fork runtime files the port added; excluded_additions {file, reason}: fork test and test-support files the port added, reported as their own group, never counted in the cohort."
+  "cohort": "moves {from, to}, additions {file, runtime_excluded, evidence}: fork runtime files the port added; excluded_additions {file, reason}: fork test and test-support files the port added, reported as their own group, never counted in the cohort.",
+  "scope_notes": "documentation only, never applied by the gates: id, subject (a package, crate or test identity), configurations (the captures that list or select it), evidence. A scope note records a test-selection fact a later reader needs, such as a new workspace member's tests joining a step, that no disposition, rename or selection move expresses."
  },
  "kinds": {
   "sel_only": "SEL-only subject (design Decision 1, ruling 33): not ported",
@@ -766,6 +767,17 @@
      "name": "message::za::seal::tests::a_plaintext_row_is_not_a_stub"
     },
     "evidence": "Expectation ledger `email::message::za::seal::tests::*`: rewritten for 1.0's metadata row (`email/src/message/metadata/{mod,row}.rs`). The rename itself is not recorded in the note; the pair is inferred from `git diff 9601038de -- crates/email/src/message/za/seal.rs`. Confirmed in part 7d1: read against the 0.16.27 test; the same three checks (a plaintext value is not a stub and does not open, a crafted header with the format byte reads as a stub and fails to open) on 1.0's metadata row. Expectation ledger `email::message::za::seal::tests::*`."
+   },
+   {
+    "from": {
+     "package": "jmap",
+     "name": "vacation::set::tests::vacation_compile_error_reason_is_fixed"
+    },
+    "to": {
+     "package": "email",
+     "name": "sieve::rules::managed::za_tests::vacation_compile_error_reason_is_fixed"
+    },
+    "evidence": "Fork test, moved with its code (1.2.3 upgrade, commit 3c6476c8f, \"Trace a managed Sieve script's compile reason by position only\"): v1.2 builds the vacation script through upstream's `managed_script_save` and drops the vacation compile path in `jmap/src/vacation/set.rs`, so the position-only compile reason (`za_compile_reason`) and its unit test moved to `email/src/sieve/rules/managed.rs`. The 1.2.3 upgrade's Task 10 listing capture lists and selects the new identity in test.yml__unit-tests__workspace-unit-tests, and no capture lists the old one; the outcome note's invariant 9 row 6b and its hook census row \"Tracing: vacation compile reason\" record the move. The za-suite test of the same name (`tests/src/za/mail/traces.rs`) is unchanged in name."
    }
   ],
   "functions": [
@@ -921,12 +933,12 @@
    ],
    "from_configuration": "test.yml__unit-tests__workspace-unit-tests",
    "to_configuration": "test.yml__unit-tests__http-unit-tests",
-   "to_command": "cargo test -p http@1.0.3 --lib --bins --features test_mode,enterprise -- --list",
+   "to_command": "cargo test -p http@1.2.3 --lib --bins --features test_mode,enterprise -- --list",
    "absent_from": [
     "exists__WORKSPACE__all-members"
    ],
    "unconfirmed": false,
-   "evidence": "Task 2, '`UNIT_TEST_FEATURES` for 1.0': `http/test_mode` cannot be listed in the workspace step (1.0's `telemetry` crate depends on the crates.io `http` crate), and `http`'s unit tests need `test_mode` for the fork's `za_test` module, so Task 8 runs them in a step of their own with this command. The other four `http` tests need no `test_mode` and stay required in the workspace step. Confirmed at Task 8 (part 8c, ruling 124): test.yml's unit-tests job has the step \"HTTP Unit Tests\", which runs the fork's HTTP package (then at 1.0.1) with the `test_mode` and `enterprise` features; part 7d1 captured the listing command and verified it lists every moved test."
+   "evidence": "Task 2, '`UNIT_TEST_FEATURES` for 1.0': `http/test_mode` cannot be listed in the workspace step (1.0's `telemetry` crate depends on the crates.io `http` crate), and `http`'s unit tests need `test_mode` for the fork's `za_test` module, so Task 8 runs them in a step of their own with this command. The other four `http` tests need no `test_mode` and stay required in the workspace step. Confirmed at Task 8 (part 8c, ruling 124): test.yml's unit-tests job has the step \"HTTP Unit Tests\", which runs the fork's HTTP package (then at 1.0.1) with the `test_mode` and `enterprise` features; part 7d1 captured the listing command and verified it lists every moved test. The 1.2.3 upgrade (Task 10) moved the selector to the package's current version, `http@1.2.3` (cargo refuses `http@1.0.3` on this base); its capture lists both moved tests: the capture of test.yml__unit-tests__http-unit-tests at the 1.2.3 upgrade's Task 10 lists ten tests, `auth::authenticate::za_test::tests::endpoint_slot_is_independent` and `auth::authenticate::za_test::tests::pause_fires_once_for_its_account_only` among them, and the workspace step's capture lists neither."
   },
   {
    "tests": [
@@ -1162,5 +1174,30 @@
     "reason": "0.16's upstream test-only milter codec, restored under test_mode by Task 2 (commit 3376e84b0): test support, not fork runtime code"
    }
   ]
- }
+ },
+ "scope_notes": [
+  {
+   "id": "passkey-helper-workspace-unit-tests",
+   "subject": {
+    "package": "upgrade-passkey-client",
+    "crate": "tests/passkey-client"
+   },
+   "configurations": [
+    "test.yml__unit-tests__workspace-unit-tests",
+    "exists__tests__default"
+   ],
+   "evidence": "The 1.2.3 upgrade adds the workspace member `upgrade-passkey-client` (`tests/passkey-client`, first committed in a4dd95376), the passkey test client the tests crate uses as a dev-dependency. The workspace unit step (`cargo test --workspace --exclude tests --exclude scim --exclude scim-proto --lib --bins --features \"$UNIT_TEST_FEATURES\"`) does not exclude it, so it builds the helper's library and binary. The Task 10 listing capture lists and selects its two unit tests there, `tests::registration_round_trips_as_none_attestation` (the CBOR registration round trip) and `tests::assertion_round_trips_as_der_signature` (the signature round trip), and its binary (`src/main.rs`) lists none. The same capture lists the new members `exchange`, `exchange-proto` and `fdb` in that step, beside the existing exclusions `tests`, `scim` and `scim-proto` only. The upstream-verifier test `utils::passkey::fixture_matches_upstream_verifier` belongs to the tests crate: the capture lists it in the tests crate's unfiltered listing (exists__tests__default and every tests-crate step's UNFILTERED section), and no suite filter selects it; it ran under Task 2's explicit selector (`task2-fixture-verifier.log` in the execution ledger). From Task 10 part B the zero-access job selects it by exact name in its own step, `Passkey Verifier Interop Test` (`cargo test -p tests utils::passkey::fixture_matches_upstream_verifier -- --exact --nocapture`, beside the leak scanner's unit-test step). That step has no capture configuration or coverage-net step (`ci_steps.py` gives it `capture=False`, as the cache swap step), so its listing evidence stays the tests crate's unfiltered section. None of these tests is in the 0.16.27 baseline, so no gate requirement covers them."
+  },
+  {
+   "id": "store-inspector-workspace-unit-tests",
+   "subject": {
+    "package": "upgrade-store-inspector",
+    "crate": "tests/store-inspector"
+   },
+   "configurations": [
+    "test.yml__unit-tests__workspace-unit-tests"
+   ],
+   "evidence": "The 1.2.3 upgrade's Task 11 part A adds the workspace member `upgrade-store-inspector` (`tests/store-inspector`), the read-only offline RocksDB inspector of the two-binary upgrade harness (`tests/product/upgrade_store.py`). It is not a dependency of any other crate and not a default member, so the product build never compiles it. The workspace unit step (`cargo test --workspace --exclude tests --exclude scim --exclude scim-proto --lib --bins --features \"$UNIT_TEST_FEATURES\"`) does not exclude it, so it builds the inspector's library and binary and lists and selects its unit tests there: part A's three, `tests::field_152_is_recognised_only_at_principal_document_zero`, `tests::principal_links_are_told_from_other_link_shapes` and `tests::the_report_ends_with_its_counts`, and from part B1 the leak scan's eight decoder and report tests (`leak::tests::dictionary_frames_of_every_shipped_dictionary_decode`, `leak::tests::versioned_archives_blobs_and_documents_decode`, `leak::tests::a_frame_after_a_prefix_and_a_nested_frame_decode`, `leak::tests::lz4_blobs_and_hashed_lz4_archives_decode`, `leak::tests::plain_values_are_scanned_as_stored`, `leak::tests::undecodable_values_are_unscanned`, `leak::tests::the_report_counts_hits_by_label_and_family`, `leak::tests::malformed_marker_files_are_refused`) and the token-record reader's two (`tokens::tests::a_token_record_lists_its_grants`, `tokens::tests::a_damaged_token_record_is_refused`), and from part B2 the raw pass's ten (`raw::tests::a_frame_split_across_log_blocks_is_joined`, `raw::tests::a_malformed_log_is_unscanned`, `raw::tests::a_marker_in_an_lz4_block_of_an_sst_is_found`, `raw::tests::a_size_prefixed_lz4_body_and_a_plain_frame_are_decoded`, `raw::tests::a_truncated_frame_inside_a_confirmed_block_is_covered`, `raw::tests::an_undecodable_frame_in_a_confirmed_block_is_unscanned`, `raw::tests::an_undecodable_frame_outside_a_block_is_unscanned`, `raw::tests::blob_file_values_are_decoded`, `raw::tests::the_lz4_decoder_matches_lz4_flex`, `raw::tests::the_report_counts_files_by_kind_and_label`); its binary (`src/main.rs`) lists none. From part B1 it also depends on the fork-owned `vault` crate (for the token record's archived type), which changes no other crate's build. The unit tests added after part B2 (Task 11's later parts and its review wave's fix wave, 33 in all at that wave) are listed and selected by the same step and are not named here. The Python decoder of its report is covered by `tests/product/test_upgrade_store.py`, which the `upgrade-store` job's \"Check harness failure boundaries\" step runs from Task 11 part D. None of these tests is in the 0.16.27 baseline, so no gate requirement covers them."
+  }
+ ]
 }

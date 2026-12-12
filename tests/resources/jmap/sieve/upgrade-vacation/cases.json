@@ -1,0 +1,247 @@
+{
+  "writer": "stalwart",
+  "cases": [
+    {
+      "case": "default",
+      "input": {
+        "isEnabled": true
+      },
+      "vacationResponse": {
+        "id": "singleton",
+        "isEnabled": true,
+        "fromDate": null,
+        "toDate": null,
+        "subject": null,
+        "textBody": null,
+        "htmlBody": null
+      },
+      "script": {
+        "id": "b",
+        "name": "vacation",
+        "isActive": true,
+        "blobId": "chucwu0ospb3kigispeu3igzjewutott3xvkqzitssgp7olnvw09iaifaeaj7ai",
+        "size": 157,
+        "sha256": "66fe4f9944d269bacb9ae5a50c0a7fef92a4009ad20b639f76f19eabd813d9f6"
+      }
+    },
+    {
+      "case": "dates",
+      "input": {
+        "isEnabled": true,
+        "fromDate": "2026-12-20T09:30:00Z",
+        "toDate": "2027-01-04T18:00:00Z",
+        "subject": "Out of office",
+        "textBody": "I am away until January.\nBack on the 4th.",
+        "htmlBody": null
+      },
+      "vacationResponse": {
+        "id": "singleton",
+        "isEnabled": true,
+        "fromDate": "2026-12-20T09:30:00Z",
+        "toDate": "2027-01-04T18:00:00Z",
+        "subject": "Out of office",
+        "textBody": "I am away until January.\nBack on the 4th.",
+        "htmlBody": null
+      },
+      "script": {
+        "id": "b",
+        "name": "vacation",
+        "isActive": true,
+        "blobId": "ce13fjxx3frqes33e7rfnwe77wundryrjznfqp7rzk7ziyl1mhf0aaifaeanuaq",
+        "size": 346,
+        "sha256": "55e85b1c228e5a0b7943996e1856078e1795b8de184010fd28e6ecf790a02961"
+      }
+    },
+    {
+      "case": "subject-escaped",
+      "input": {
+        "isEnabled": true,
+        "fromDate": null,
+        "toDate": null,
+        "subject": "Away \"for now\" \\ back soon",
+        "textBody": "Plain body.",
+        "htmlBody": null
+      },
+      "vacationResponse": {
+        "id": "singleton",
+        "isEnabled": true,
+        "fromDate": null,
+        "toDate": null,
+        "subject": "Away \"for now\" \\ back soon",
+        "textBody": "Plain body.",
+        "htmlBody": null
+      },
+      "script": {
+        "id": "b",
+        "name": "vacation",
+        "isActive": true,
+        "blobId": "cgsjwbsgf1e0jbuw7p7wgws9jbnkdfqsfjb3ttl3ul0braw31khpaaifaeamoai",
+        "size": 199,
+        "sha256": "8f6805b85fc1583e9f0bbbb38707b04a1db90dce1ea109fddc8cbf100a982424"
+      }
+    },
+    {
+      "case": "text-only",
+      "input": {
+        "isEnabled": true,
+        "fromDate": null,
+        "toDate": null,
+        "subject": null,
+        "textBody": "Quotes \"here\", a backslash \\ there, café ☃ and\r\na CRLF line.",
+        "htmlBody": null
+      },
+      "vacationResponse": {
+        "id": "singleton",
+        "isEnabled": true,
+        "fromDate": null,
+        "toDate": null,
+        "subject": null,
+        "textBody": "Quotes \"here\", a backslash \\ there, café ☃ and\r\na CRLF line.",
+        "htmlBody": null
+      },
+      "script": {
+        "id": "b",
+        "name": "vacation",
+        "isActive": true,
+        "blobId": "chl3alrcnzdgckjhzudper7x2fwerhd9kegceefudmsajcfjhkjicaifaeaowai",
+        "size": 235,
+        "sha256": "c907f8988bcfaf15bb7ff8fc0f8f0b21a3056356287b0e5b13909c1bf0658365"
+      }
+    },
+    {
+      "case": "html-only",
+      "input": {
+        "isEnabled": true,
+        "fromDate": null,
+        "toDate": null,
+        "subject": "Away",
+        "textBody": null,
+        "htmlBody": "<div>Away</div><div>until \"Monday\" \\ back</div><p>See <a href=\"https://example.com/x\">the page</a> &amp; more</p><table><tr><td>a</td><td>b</td></tr></table>"
+      },
+      "vacationResponse": {
+        "id": "singleton",
+        "isEnabled": true,
+        "fromDate": null,
+        "toDate": null,
+        "subject": "Away",
+        "textBody": null,
+        "htmlBody": "<div>Away</div><div>until \"Monday\" \\ back</div><p>See <a href=\"https://example.com/x\">the page</a> &amp; more</p><table><tr><td>a</td><td>b</td></tr></table>"
+      },
+      "script": {
+        "id": "b",
+        "name": "vacation",
+        "isActive": true,
+        "blobId": "ch30wet1mctdqkbk9wncbj2fjvz1knwojp1jeft0od9wuyweh9ldcaifaeaosbi",
+        "size": 745,
+        "sha256": "2e9eeee3aaebb49242402bbbba71550a024762f2eb7061ef6e941e33118accbc"
+      }
+    },
+    {
+      "case": "multipart",
+      "input": {
+        "isEnabled": true,
+        "fromDate": "2026-12-24T00:00:00Z",
+        "toDate": null,
+        "subject": "Holidays",
+        "textBody": "Away for the holidays.",
+        "htmlBody": "<p>Away for the <b>holidays</b>.</p>"
+      },
+      "vacationResponse": {
+        "id": "singleton",
+        "isEnabled": true,
+        "fromDate": "2026-12-24T00:00:00Z",
+        "toDate": null,
+        "subject": "Holidays",
+        "textBody": "Away for the holidays.",
+        "htmlBody": "<p>Away for the <b>holidays</b>.</p>"
+      },
+      "script": {
+        "id": "b",
+        "name": "vacation",
+        "isActive": true,
+        "blobId": "cediye0dqfnwg1j01r27z0ky7sefxdly1m7citugb9efecjtbzjguaifaeaiibi",
+        "size": 644,
+        "sha256": "085a75345253865a93c0766d978ab5ced5a86c65e2be7c6b07a426ced5d5e428"
+      }
+    },
+    {
+      "case": "absent-bodies",
+      "input": {
+        "isEnabled": true,
+        "fromDate": null,
+        "toDate": "2027-02-01T00:00:00Z",
+        "subject": "Subject only",
+        "textBody": null,
+        "htmlBody": null
+      },
+      "vacationResponse": {
+        "id": "singleton",
+        "isEnabled": true,
+        "fromDate": null,
+        "toDate": "2027-02-01T00:00:00Z",
+        "subject": "Subject only",
+        "textBody": null,
+        "htmlBody": null
+      },
+      "script": {
+        "id": "b",
+        "name": "vacation",
+        "isActive": true,
+        "blobId": "cfydsegnyoyynsd19dwixaodp7sbg0ocbn0dr2jrujoueqmzcjtewaifaeapoai",
+        "size": 247,
+        "sha256": "8ca023a66427106368dec8f55c18761c4aa17cdaa7678a8d82a8c213e49edbe0"
+      }
+    },
+    {
+      "case": "subject-linebreak",
+      "input": {
+        "isEnabled": true,
+        "fromDate": null,
+        "toDate": null,
+        "subject": "Line one\r\nline two",
+        "textBody": "Body.",
+        "htmlBody": null
+      },
+      "vacationResponse": {
+        "id": "singleton",
+        "isEnabled": true,
+        "fromDate": null,
+        "toDate": null,
+        "subject": "Line one\r\nline two",
+        "textBody": "Body.",
+        "htmlBody": null
+      },
+      "script": {
+        "id": "b",
+        "name": "vacation",
+        "isActive": true,
+        "blobId": "chz9esjxdskklvjwtqjtisohvuep217kto9o321aqoks9yxal3xzoaifaealiai",
+        "size": 180,
+        "sha256": "c4545a27733958e31917781dbf37eac61ef85ff56a02a5a6e4a6f04b4d5806dd"
+      }
+    },
+    {
+      "case": "disabled",
+      "input": {
+        "isEnabled": false
+      },
+      "vacationResponse": {
+        "id": "singleton",
+        "isEnabled": false,
+        "fromDate": null,
+        "toDate": null,
+        "subject": "Line one\r\nline two",
+        "textBody": "Body.",
+        "htmlBody": null
+      },
+      "script": {
+        "id": "b",
+        "name": "vacation",
+        "isActive": false,
+        "blobId": "chz9esjxdskklvjwtqjtisohvuep217kto9o321aqoks9yxal3xzoaifaealiai",
+        "size": 180,
+        "sha256": "c4545a27733958e31917781dbf37eac61ef85ff56a02a5a6e4a6f04b4d5806dd"
+      }
+    }
+  ]
+}

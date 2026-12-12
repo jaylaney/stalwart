@@ -63,6 +63,28 @@
 //!   check and seal, immediately before storing the hand-off (release 6, D6).
 //! - `TOKEN_EXCHANGE_PAUSE`: in `za_token_issue` after the binding check
 //!   and before the batch, keyed by the account.
+//! - `VERIFIED_READ_PAUSE` (upgrade design, Task 5 wave B): in
+//!   `authenticate_basic`, after a key account's primary password or app
+//!   password was verified against its vault record (and published wrap)
+//!   and before the shared account token is loaded or built, keyed by the
+//!   account (`common::auth::authentication`).
+//! - `STREAM_SUBSCRIBE_PAUSE`, `STREAM_DISPATCH_PAUSE`, `STREAM_FLUSH_PAUSE`
+//!   and `STREAM_EMIT_PAUSE` (upgrade design, Task 5 wave C), keyed by the
+//!   account: in `handle_websocket_stream` after the upgrade and before the
+//!   push subscription, before a request's renewal and before a push
+//!   flush's currency test; in the EventSource stream after a wake and
+//!   before its renewal (`jmap::websocket::stream`, `jmap::api::event_source`).
+//! - `VAULT_READ_FAIL_ONCE` (task 5 fix wave, review R10): one vault record
+//!   read (`Server::za_vault_record`) of the account fails with a store
+//!   error, keyed by the account: its next read, or (fix wave 2, F1) the
+//!   read after a given number of its reads passed. Set it through the
+//!   disarming guard `VaultReadFailOnce`, which refuses a second arming
+//!   while one is active (F8). A renewal then meets a transient vault error,
+//!   whether at the account token's load, at the account's load or at the
+//!   renewal check's read.
+//! - `RENEWAL_CHECK_PAUSE` (task 5 fix wave, review R8): in
+//!   `Server::za_renewal_check`, after upstream's renewal and before the
+//!   vault record is read, keyed by the account.
 //! - `TOKEN_VERSION_CHECK_PAUSE`: at the head of `za_refuse_unversioned_token`,
 //!   keyed by the account (PR #90 review C4633314515: an authentication
 //!   slowed after the decode). That function runs for an access token's
@@ -134,9 +156,26 @@
 //!   spec 6.1's provisioning fence).
 //! - `COPY_PAUSE`: in `copy_message` right after the destination account
 //!   read, keyed by the destination (`email::message::copy`).
+//! - `SETUP_TOKEN_ACCOUNT_PAUSE`: after setup-token reads the Account and
+//!   checks eligibility, before it reads the pending vault.
+//! - `SETUP_TOKEN_WITHDRAW_PAUSE`: after a withdrawal attempt reads the
+//!   markerless Account, before its conditional delete.
 //! - `SETUP_TOKEN_PAUSE`: in `setup-token` after its first emptiness check
 //!   and immediately before the pending record's write, keyed by the
 //!   account (`http::api::vault`, mail spec 6.1's recheck).
+//! - `SETUP_TOKEN_MARKER_PAUSE`: after the post-pending emptiness check and
+//!   before the revision-checked Account marker write, keyed by the account.
+//! - `PASSKEY_REGISTRATION_PAUSE`: after an ordinary registration has been
+//!   validated and before its revision-checked Account write.
+//! - `MASKED_REGISTRY_COMMIT_PAUSE`: immediately before a masked registry
+//!   mutation's fenced write, keyed by the target owner.
+//! - `WORKING_HOURS_COMMIT_PAUSE`: immediately before the fenced registry
+//!   commit of an account's working hours (`CalendarSettings`), shared by the
+//!   DAV `calendar-availability` PROPPATCH and `x:CalendarSettings/set`, keyed
+//!   by the owner (`groupware::calendar::working_hours::za`).
+//! - `PASSKEY_LOGIN_PAUSE`: in OAuth passkey sign-in after the passkey was
+//!   authenticated and before the login handler's own protected-account
+//!   check, keyed by the account (`http::auth::oauth::auth`).
 //! - `FORCE_SQL_STORE`: `setup-token` answers as on PostgreSQL or MySQL
 //!   (mail spec 6.1).
 //! - `INDEX_WRITE_PAUSE`: in the index worker after a pass's documents are
@@ -170,6 +209,17 @@
 //!   batch whose current account is the named account before its second
 //!   commit chunk, after the first is written; one-shot. Defined in
 //!   `store::za_test`; its setter is re-exported here.
+//! - `SECOND_CHUNK_PAUSE` (the 1.2.3 upgrade, Task 8): `Store::write_batch`
+//!   waits before the second commit chunk of a batch whose current account
+//!   is the pause's, after the first is written. Defined in `store::za_test`;
+//!   its setter is re-exported here.
+//! - `KNOWN_EVENT_READS` (the 1.2.3 upgrade, Task 8): a witness of the
+//!   UID lookup in `itip_updates_known_event` (`groupware::calendar::itip`),
+//!   before its archived-event read, counted per account;
+//!   `known_event_reads` answers the count and `clear_known_event_reads`
+//!   forgets an account's.
+//! - `DELETE_COMMIT_PAUSE` also holds an ordinary account's `EventWriter`
+//!   delete before its commit (the 1.2.3 upgrade, Task 8).
 //! - `PROPFIND_ADMITTED_PAUSE` (upgrade ruling 142): in a foreign key
 //!   account's calendar PROPFIND, after `foreign_calendar_contexts` admitted
 //!   the calendars and before any item is read, keyed by the requesting
@@ -186,6 +236,7 @@ use std::{
 };
 pub use store::za_test::{
     FORCE_COMMIT_SPLIT, Pause, set_index_chunk_pause, set_second_chunk_fail_once,
+    set_second_chunk_pause,
 };
 use types::blob_hash::BlobHash;
 
@@ -238,6 +289,12 @@ pub static TOKEN_REFRESH_READ_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None
 pub static TOKEN_REFRESH_WRITE_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 pub static TOKEN_FORGET_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 pub static TOKEN_VERSION_CHECK_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+pub static VERIFIED_READ_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+pub static STREAM_SUBSCRIBE_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+pub static STREAM_DISPATCH_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+pub static STREAM_FLUSH_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+pub static STREAM_EMIT_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+pub static RENEWAL_CHECK_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 pub static CALENDAR_DELETE_FENCE_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 pub static CALENDAR_DELETE_BUILT_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 
@@ -292,6 +349,59 @@ pub static IMIP_SUBMIT_FAIL_ONCE: Mutex<Option<u32>> = Mutex::new(None);
 /// The account whose next pin-state read fails.
 pub static PIN_READ_FAIL_ONCE: Mutex<Option<u32>> = Mutex::new(None);
 
+/// The account one of whose vault record reads fails, and how many of its
+/// reads pass before that one.
+pub static VAULT_READ_FAIL_ONCE: Mutex<Option<(u32, u32)>> = Mutex::new(None);
+
+/// Arms `VAULT_READ_FAIL_ONCE` for `account_id` for the guard's lifetime: a
+/// disarming guard, not a restoring one. One slot serves every account, so
+/// arming while another guard's failure is still armed panics (task 5 fix
+/// wave 2, F8) rather than silently replacing it; the drop disarms the
+/// guard's own failure if no read took it, also when the test panics.
+#[must_use = "dropping the guard disarms VAULT_READ_FAIL_ONCE"]
+pub struct VaultReadFailOnce(u32);
+
+impl VaultReadFailOnce {
+    /// The account's next vault record read fails.
+    pub fn new(account_id: u32) -> Self {
+        Self::after(account_id, 0)
+    }
+
+    /// The account's vault record read after `skip` of its reads passed
+    /// fails (task 5 fix wave 2, F1).
+    pub fn after(account_id: u32, skip: u32) -> Self {
+        let mut slot = VAULT_READ_FAIL_ONCE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(
+            slot.is_none(),
+            "VAULT_READ_FAIL_ONCE is already armed: {:?}",
+            *slot
+        );
+        *slot = Some((account_id, skip));
+        VaultReadFailOnce(account_id)
+    }
+
+    /// Whether the armed failure is still waiting for a read.
+    pub fn is_armed(&self) -> bool {
+        VAULT_READ_FAIL_ONCE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|(account_id, _)| account_id == self.0)
+    }
+}
+
+impl Drop for VaultReadFailOnce {
+    fn drop(&mut self) {
+        let mut slot = VAULT_READ_FAIL_ONCE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.is_some_and(|(account_id, _)| account_id == self.0) {
+            *slot = None;
+        }
+    }
+}
+
 /// The account whose next token-record removal fails before reading the record.
 pub static TOKEN_FORGET_FAIL_ONCE: Mutex<Option<u32>> = Mutex::new(None);
 
@@ -327,6 +437,13 @@ pub static INGEST_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 pub static COPY_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 
 pub static SETUP_TOKEN_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+static SETUP_TOKEN_ACCOUNT_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+static SETUP_TOKEN_WITHDRAW_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+static SETUP_TOKEN_MARKER_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+static PASSKEY_REGISTRATION_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+static MASKED_REGISTRY_COMMIT_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+static WORKING_HOURS_COMMIT_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+static PASSKEY_LOGIN_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 
 pub static INDEX_WRITE_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 
@@ -403,6 +520,30 @@ pub fn set_token_forget_pause(pause: Option<Arc<Pause>>) {
 
 pub fn set_token_version_check_pause(pause: Option<Arc<Pause>>) {
     set_slot(&TOKEN_VERSION_CHECK_PAUSE, pause);
+}
+
+pub fn set_verified_read_pause(pause: Option<Arc<Pause>>) {
+    set_slot(&VERIFIED_READ_PAUSE, pause);
+}
+
+pub fn set_stream_subscribe_pause(pause: Option<Arc<Pause>>) {
+    set_slot(&STREAM_SUBSCRIBE_PAUSE, pause);
+}
+
+pub fn set_stream_dispatch_pause(pause: Option<Arc<Pause>>) {
+    set_slot(&STREAM_DISPATCH_PAUSE, pause);
+}
+
+pub fn set_stream_flush_pause(pause: Option<Arc<Pause>>) {
+    set_slot(&STREAM_FLUSH_PAUSE, pause);
+}
+
+pub fn set_stream_emit_pause(pause: Option<Arc<Pause>>) {
+    set_slot(&STREAM_EMIT_PAUSE, pause);
+}
+
+pub fn set_renewal_check_pause(pause: Option<Arc<Pause>>) {
+    set_slot(&RENEWAL_CHECK_PAUSE, pause);
 }
 
 pub fn set_task_consumer_pause(pause: Option<Arc<Pause>>) {
@@ -521,6 +662,34 @@ pub fn set_setup_token_pause(pause: Option<Arc<Pause>>) {
     set_slot(&SETUP_TOKEN_PAUSE, pause);
 }
 
+pub fn set_setup_token_account_pause(pause: Option<Arc<Pause>>) {
+    set_slot(&SETUP_TOKEN_ACCOUNT_PAUSE, pause);
+}
+
+pub fn set_setup_token_withdraw_pause(pause: Option<Arc<Pause>>) {
+    set_slot(&SETUP_TOKEN_WITHDRAW_PAUSE, pause);
+}
+
+pub fn set_setup_token_marker_pause(pause: Option<Arc<Pause>>) {
+    set_slot(&SETUP_TOKEN_MARKER_PAUSE, pause);
+}
+
+pub fn set_passkey_registration_pause(pause: Option<Arc<Pause>>) {
+    set_slot(&PASSKEY_REGISTRATION_PAUSE, pause);
+}
+
+pub fn set_masked_registry_commit_pause(pause: Option<Arc<Pause>>) {
+    set_slot(&MASKED_REGISTRY_COMMIT_PAUSE, pause);
+}
+
+pub fn set_working_hours_commit_pause(pause: Option<Arc<Pause>>) {
+    set_slot(&WORKING_HOURS_COMMIT_PAUSE, pause);
+}
+
+pub fn set_passkey_login_pause(pause: Option<Arc<Pause>>) {
+    set_slot(&PASSKEY_LOGIN_PAUSE, pause);
+}
+
 pub fn set_index_write_pause(pause: Option<Arc<Pause>>) {
     set_slot(&INDEX_WRITE_PAUSE, pause);
 }
@@ -622,6 +791,33 @@ pub async fn delete_commit_pause_point(account_id: u32) {
     wait(take_for(&DELETE_COMMIT_PAUSE, account_id)).await;
 }
 
+/// The archived-event reads of `itip_updates_known_event`, per account.
+static KNOWN_EVENT_READS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+pub fn known_event_read(account_id: u32) {
+    KNOWN_EVENT_READS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(account_id);
+}
+
+pub fn known_event_reads(account_id: u32) -> usize {
+    KNOWN_EVENT_READS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|read| **read == account_id)
+        .count()
+}
+
+/// Forgets the account's recorded reads, so a later case counts from zero.
+pub fn clear_known_event_reads(account_id: u32) {
+    KNOWN_EVENT_READS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|read| *read != account_id);
+}
+
 pub async fn calendar_delete_fence_pause_point(account_id: u32) {
     wait(take_for(&CALENDAR_DELETE_FENCE_PAUSE, account_id)).await;
 }
@@ -652,6 +848,30 @@ pub async fn token_forget_pause_point(account_id: u32) {
 
 pub async fn token_version_check_pause_point(account_id: u32) {
     wait(take_for(&TOKEN_VERSION_CHECK_PAUSE, account_id)).await;
+}
+
+pub async fn verified_read_pause_point(account_id: u32) {
+    wait(take_for(&VERIFIED_READ_PAUSE, account_id)).await;
+}
+
+pub async fn stream_subscribe_pause_point(account_id: u32) {
+    wait(take_for(&STREAM_SUBSCRIBE_PAUSE, account_id)).await;
+}
+
+pub async fn stream_dispatch_pause_point(account_id: u32) {
+    wait(take_for(&STREAM_DISPATCH_PAUSE, account_id)).await;
+}
+
+pub async fn stream_flush_pause_point(account_id: u32) {
+    wait(take_for(&STREAM_FLUSH_PAUSE, account_id)).await;
+}
+
+pub async fn stream_emit_pause_point(account_id: u32) {
+    wait(take_for(&STREAM_EMIT_PAUSE, account_id)).await;
+}
+
+pub async fn renewal_check_pause_point(account_id: u32) {
+    wait(take_for(&RENEWAL_CHECK_PAUSE, account_id)).await;
 }
 
 pub async fn task_consumer_pause_point() {
@@ -692,6 +912,34 @@ pub async fn copy_pause_point(to_account_id: u32) {
 
 pub async fn setup_token_pause_point(account_id: u32) {
     wait(take_for(&SETUP_TOKEN_PAUSE, account_id)).await;
+}
+
+pub async fn setup_token_account_pause_point(account_id: u32) {
+    wait(take_for(&SETUP_TOKEN_ACCOUNT_PAUSE, account_id)).await;
+}
+
+pub async fn setup_token_withdraw_pause_point(account_id: u32) {
+    wait(take_for(&SETUP_TOKEN_WITHDRAW_PAUSE, account_id)).await;
+}
+
+pub async fn setup_token_marker_pause_point(account_id: u32) {
+    wait(take_for(&SETUP_TOKEN_MARKER_PAUSE, account_id)).await;
+}
+
+pub async fn passkey_registration_pause_point(account_id: u32) {
+    wait(take_for(&PASSKEY_REGISTRATION_PAUSE, account_id)).await;
+}
+
+pub async fn masked_registry_commit_pause_point(owner_id: u32) {
+    wait(take_for(&MASKED_REGISTRY_COMMIT_PAUSE, owner_id)).await;
+}
+
+pub async fn working_hours_commit_pause_point(owner_id: u32) {
+    wait(take_for(&WORKING_HOURS_COMMIT_PAUSE, owner_id)).await;
+}
+
+pub async fn passkey_login_pause_point(account_id: u32) {
+    wait(take_for(&PASSKEY_LOGIN_PAUSE, account_id)).await;
 }
 
 pub async fn index_write_pause_point(account_id: u32) {
@@ -737,6 +985,25 @@ pub fn take_imip_submit_fail(account_id: u32) -> bool {
 /// Whether the account's pin-state read must fail now; clears the flag.
 pub fn take_pin_read_fail(account_id: u32) -> bool {
     take_flag(&PIN_READ_FAIL_ONCE, account_id)
+}
+
+/// Whether the account's vault record read must fail now; clears the slot
+/// when it does, and counts a read that passes before it.
+pub fn take_vault_read_fail(account_id: u32) -> bool {
+    let mut slot = VAULT_READ_FAIL_ONCE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match *slot {
+        Some((armed, 0)) if armed == account_id => {
+            *slot = None;
+            true
+        }
+        Some((armed, skip)) if armed == account_id => {
+            *slot = Some((armed, skip - 1));
+            false
+        }
+        _ => false,
+    }
 }
 
 /// Whether the next token-record removal for this account must fail.

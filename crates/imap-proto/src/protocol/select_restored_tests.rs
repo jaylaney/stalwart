@@ -9,6 +9,8 @@ use types::id::Id;
 
 use super::HighestModSeq;
 
+// At v1.2 SELECT writes its `[CLOSED]` response itself (`imap::op::select`),
+// so the serialized `Response` no longer carries it.
 #[test]
 fn serialize_select() {
     let objectid = ObjectId {
@@ -30,7 +32,6 @@ fn serialize_select() {
                 unseen_seq: 3,
                 uid_validity: 3857529045,
                 uid_next: 4392,
-                closed_previous: false,
                 is_rev2: true,
                 is_utf8: true,
                 highest_modseq: HighestModSeq::new(100).into(),
@@ -74,7 +75,6 @@ fn serialize_select() {
                 unseen_seq: 3,
                 uid_validity: 3857529045,
                 uid_next: 4392,
-                closed_previous: true,
                 is_rev2: true,
                 is_utf8: true,
                 highest_modseq: None,
@@ -84,7 +84,6 @@ fn serialize_select() {
             "A142",
             format!(
                 concat!(
-                    "* OK [CLOSED] Closed previous mailbox\r\n",
                     "* 172 EXISTS\r\n",
                     "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)\r\n",
                     // 1.0 drops the OLDNAME tag for a rev2 client (RFC 9051 5.1).
@@ -98,7 +97,6 @@ fn serialize_select() {
             ),
             format!(
                 concat!(
-                    "* OK [CLOSED] Closed previous mailbox\r\n",
                     "* 172 EXISTS\r\n",
                     "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft \\Recent)\r\n",
                     "* 5 RECENT\r\n",

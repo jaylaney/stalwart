@@ -374,6 +374,25 @@ mod tests {
     }
 
     #[test]
+    fn v1_marker_bytes_resume_with_their_inventory() {
+        // The released fork's version 1 marker: the same untagged layout
+        // under version byte 1, still a fence with its inventory, asserted
+        // by its own bytes when the version 2 marker replaces it.
+        let inventory = sample_inventory();
+        let mut marker = ManifestValue::encode_destroying(&inventory);
+        marker[0] = 1;
+        let state = read_destroy_state(Some(&marker));
+        assert!(state.fenced);
+        assert_eq!(state.expected, AssertValue::Hash(xxh3_64(&marker)));
+        assert_eq!(state.inventory, Some(inventory));
+        let mut empty = ManifestValue::encode_destroying(&Inventory::default());
+        empty[0] = 1;
+        let state = read_destroy_state(Some(&empty));
+        assert!(state.fenced);
+        assert!(state.inventory.is_none());
+    }
+
+    #[test]
     fn garbage_bytes_take_the_scan_and_assert_their_hash() {
         let garbage = [0x55; 40];
         let state = read_destroy_state(Some(&garbage));

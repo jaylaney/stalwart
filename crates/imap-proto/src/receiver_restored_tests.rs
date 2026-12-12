@@ -506,7 +506,9 @@ fn receiver_discard_oversized_non_sync_literal() {
             "a1 APPEND inbox (\\Draft) {40+}\r\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\r\nb2 NOOP\r\n",
         ],
     ] {
-        let mut receiver = Receiver::<Command>::with_max_request_size(30);
+        // Fit the mailbox and three flag-list tokens. The literal must be
+        // rejected at its size check so the test exercises literal discard.
+        let mut receiver = Receiver::<Command>::with_max_request_size(4 * size_of::<Token>() + 30);
         let mut requests = Vec::new();
         let mut errors = 0;
         for frame in &frames {

@@ -9,13 +9,16 @@ use crate::{
     registry::{
         mapping::{
             RegistryGetResponse, RegistryQueryResponse, RegistrySetResponse,
-            principal::build_set_error, public_key::PublicKeyManagement,
+            passkey::{ZA_PASSKEY_CREATION_REFUSED, passkey_get, passkey_set},
+            principal::build_set_error,
+            public_key::PublicKeyManagement,
         },
         query::RegistryQueryFilters,
         set::map_write_error,
     },
 };
 use common::{
+    Server,
     auth::{
         AccessToken, Permissions,
         credential::{ApiKey, AppPassword},
@@ -54,16 +57,26 @@ use trc::AddContext;
 use types::id::Id;
 use utils::map::vec_map::VecMap;
 
+async fn read_account(
+    server: &Server,
+    id: Id,
+    object_type: ObjectType,
+) -> trc::Result<Option<Object>> {
+    if object_type == ObjectType::Passkey {
+        server.za_read_account(id.document_id()).await
+    } else {
+        server
+            .registry()
+            .get(ObjectId::new(ObjectType::Account, id))
+            .await
+    }
+}
+
 pub(crate) async fn account_set(
     mut set: RegistrySetResponse<'_>,
 ) -> trc::Result<RegistrySetResponse<'_>> {
     let item_id = Id::from(set.account_id);
-    let Some(object) = set
-        .server
-        .registry()
-        .get(ObjectId::new(ObjectType::Account, item_id))
-        .await?
-    else {
+    let Some(object) = read_account(set.server, item_id, set.object_type).await? else {
         set.fail_all(SetError::not_found());
         return Ok(set);
     };
@@ -401,6 +414,12 @@ pub(crate) async fn account_set(
                             }
                             api_key_total += 1;
                         }
+                        Credential::Passkey(c) => {
+                            let credential_id = c.credential_id.id();
+                            if credential_id > last_credential_id {
+                                last_credential_id = credential_id;
+                            }
+                        }
                     }
                 }
 
@@ -547,7 +566,7 @@ pub(crate) async fn account_set(
                 if let Some(mut old_credential) = account
                     .credentials
                     .values_mut()
-                    .find(|credential| credential.credential_id() == id)
+                    .find(|credential| is_secondary_credential(credential, set.object_type, id))
                 {
                     let mut credential = old_credential.clone();
                     let mut unpatched_properties = VecMap::new();
@@ -632,26 +651,17 @@ pub(crate) async fn account_set(
                     .credentials
                     .0
                     .inner
-                    .iter_mut()
-                    .position(|c| c.value.credential_id() == id)
+                    .iter()
+                    .position(|c| is_secondary_credential(&c.value, set.object_type, id))
                 {
-                    let credentials = &mut account.credentials.inner_mut().inner;
-                    if !matches!(credentials[idx].value, Credential::Password(_)) {
-                        credentials.remove(idx);
-                        set.response.destroyed.push(id);
-                    } else {
-                        set.response.not_destroyed.append(
-                            id,
-                            SetError::forbidden().with_description(
-                                "Users are not allowed to destroy their own credentials.",
-                            ),
-                        );
-                    }
+                    account.credentials.inner_mut().inner.remove(idx);
+                    set.response.destroyed.push(id);
                 } else {
                     set.response.not_destroyed.append(id, SetError::not_found());
                 }
             }
         }
+        ObjectType::Passkey => passkey_set(&mut set, &mut account).await?,
         _ => unreachable!(),
     }
 
@@ -675,7 +685,11 @@ pub(crate) async fn account_set(
         let object = Object::new(Account::User(account).into());
         let old_object = Object::with_revision(Account::User(old_account.clone()).into(), revision);
 
-        match set
+        #[cfg(feature = "test_mode")]
+        if set.object_type == ObjectType::Passkey && !set.response.created.is_empty() {
+            common::za::test_hooks::passkey_registration_pause_point(set.account_id).await;
+        }
+        let error = match set
             .server
             .registry()
             .write(RegistryWrite::Update {
@@ -683,41 +697,37 @@ pub(crate) async fn account_set(
                 id: item_id,
                 old_object: &old_object,
             })
-            .await?
+            .await
         {
-            RegistryWriteResult::Success(_) => {
-                // Invalidate caches
+            Ok(RegistryWriteResult::Success(_)) => {
                 set.server.invalidate_caches(cache_invalidator).await?;
+                return Ok(set);
             }
-            err => {
-                let err = map_write_error(err);
-                let failed_create = set
-                    .response
-                    .created
-                    .into_keys()
-                    .map(|id| (id, err.clone()))
-                    .collect::<Vec<_>>();
-                let failed_update = set
-                    .response
-                    .updated
-                    .into_keys()
-                    .map(|id| (MaybeInvalid::Value(id), err.clone()))
-                    .collect::<Vec<_>>();
-                let failed_delete = set
-                    .response
-                    .destroyed
-                    .into_iter()
-                    .map(|id| (MaybeInvalid::Value(id), err.clone()))
-                    .collect::<Vec<_>>();
+            Ok(err) => map_write_error(err),
+            Err(err)
+                if err.is_assertion_failure()
+                    && set.object_type == ObjectType::Passkey
+                    && !set.response.created.is_empty()
+                    && set.server.za_is_protected_account(set.account_id).await? =>
+            {
+                // Setup's marker and passkey registration update the same Account.
+                SetError::forbidden().with_description(ZA_PASSKEY_CREATION_REFUSED)
+            }
+            Err(err) => return Err(err),
+        };
+        let failed_create = std::mem::take(&mut set.response.created)
+            .into_keys()
+            .map(|id| (id, error.clone()));
+        let failed_update = std::mem::take(&mut set.response.updated)
+            .into_keys()
+            .map(|id| (MaybeInvalid::Value(id), error.clone()));
+        let failed_delete = std::mem::take(&mut set.response.destroyed)
+            .into_iter()
+            .map(|id| (MaybeInvalid::Value(id), error.clone()));
 
-                set.response.not_created.extend(failed_create);
-                set.response.not_updated.extend(failed_update);
-                set.response.not_destroyed.extend(failed_delete);
-                set.response.created = Default::default();
-                set.response.updated = Default::default();
-                set.response.destroyed = Default::default();
-            }
-        }
+        set.response.not_created.extend(failed_create);
+        set.response.not_updated.extend(failed_update);
+        set.response.not_destroyed.extend(failed_delete);
     }
 
     Ok(set)
@@ -726,11 +736,10 @@ pub(crate) async fn account_set(
 pub(crate) async fn account_get(
     mut get: RegistryGetResponse<'_>,
 ) -> trc::Result<RegistryGetResponse<'_>> {
-    let Some(Account::User(account)) = get
-        .server
-        .registry()
-        .object::<Account>(get.account_id.into())
-        .await?
+    let Some(Account::User(account)) =
+        read_account(get.server, get.account_id.into(), get.object_type)
+            .await?
+            .map(Account::from)
     else {
         return Ok(get.not_found_any());
     };
@@ -839,6 +848,7 @@ pub(crate) async fn account_get(
                 get.not_found(id);
             }
         }
+        ObjectType::Passkey => passkey_get(&mut get, account),
         _ => unreachable!(),
     }
 
@@ -859,51 +869,50 @@ pub(crate) async fn credential_query(
             .details("Account not found."));
     };
 
-    let credential_type = match query.object_type {
-        ObjectType::AppPassword => CredentialType::AppPassword,
-        ObjectType::ApiKey => CredentialType::ApiKey,
+    let (credential_type, date_property) = match query.object_type {
+        ObjectType::AppPassword => (CredentialType::AppPassword, Property::ExpiresAt),
+        ObjectType::ApiKey => (CredentialType::ApiKey, Property::ExpiresAt),
+        ObjectType::Passkey => (CredentialType::Passkey, Property::CreatedAt),
         _ => unreachable!(),
     };
-    let mut expires_at_filter = None;
+    let mut date_filter = None;
 
-    query
-        .request
-        .extract_filters(|property, op, value| match property {
-            Property::ExpiresAt => {
-                if let Some(value) = value
-                    .as_str()
-                    .and_then(|value| UTCDateTime::from_str(value).ok())
-                {
-                    expires_at_filter = Some((op, value));
-                    true
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        })?;
+    query.request.extract_filters(|property, op, value| {
+        if property == date_property
+            && let Some(value) = value
+                .as_str()
+                .and_then(|value| UTCDateTime::from_str(value).ok())
+        {
+            date_filter = Some((op, value));
+            true
+        } else {
+            false
+        }
+    })?;
 
     let mut matches = Vec::new();
     for credential in account.credentials.iter() {
         if credential.object_type() == credential_type {
-            let (credential_id, expires_at) = match credential {
-                Credential::AppPassword(credential) => {
+            let (credential_id, date) = match credential {
+                Credential::AppPassword(credential) | Credential::ApiKey(credential) => {
                     (credential.credential_id, credential.expires_at)
                 }
-                Credential::ApiKey(credential) => (credential.credential_id, credential.expires_at),
+                Credential::Passkey(credential) => {
+                    (credential.credential_id, Some(credential.created_at))
+                }
                 _ => unreachable!(),
             };
-            if expires_at_filter.is_none_or(|(op, filter_value)| {
-                expires_at.is_some_and(|expires_at| match op {
-                    RegistryFilterOp::Equal => expires_at == filter_value,
-                    RegistryFilterOp::GreaterThan => expires_at > filter_value,
-                    RegistryFilterOp::GreaterEqualThan => expires_at >= filter_value,
-                    RegistryFilterOp::LowerThan => expires_at < filter_value,
-                    RegistryFilterOp::LowerEqualThan => expires_at <= filter_value,
+            if date_filter.is_none_or(|(op, filter_value)| {
+                date.is_some_and(|date| match op {
+                    RegistryFilterOp::Equal => date == filter_value,
+                    RegistryFilterOp::GreaterThan => date > filter_value,
+                    RegistryFilterOp::GreaterEqualThan => date >= filter_value,
+                    RegistryFilterOp::LowerThan => date < filter_value,
+                    RegistryFilterOp::LowerEqualThan => date <= filter_value,
                     RegistryFilterOp::TextMatch => false,
                 })
             }) {
-                matches.push((credential_id, expires_at));
+                matches.push((credential_id, date));
             }
         }
     }
@@ -913,7 +922,7 @@ pub(crate) async fn credential_query(
         .extract_parameters(query.server.core.jmap.query_max_results, None)?;
 
     match params.sort_by {
-        Property::ExpiresAt => {
+        property if property == date_property => {
             if params.sort_ascending {
                 matches.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
             } else {
@@ -952,6 +961,14 @@ pub(crate) async fn credential_query(
     }
 
     Ok(response)
+}
+
+fn is_secondary_credential(credential: &Credential, object_type: ObjectType, id: Id) -> bool {
+    match (credential, object_type) {
+        (Credential::AppPassword(credential), ObjectType::AppPassword)
+        | (Credential::ApiKey(credential), ObjectType::ApiKey) => credential.credential_id == id,
+        _ => false,
+    }
 }
 
 pub(crate) fn validate_credential_permissions(

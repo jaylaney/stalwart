@@ -190,7 +190,9 @@ const EVENT_PATH: &str = "/dav/cal/key2%40example.com/leak/e.ics";
 const EXTRA_CANARIES: &[&str] = &[
     "shared-owner-name-canary",
     "shared-grantee-name-canary",
-    "shared-colour-canary",
+    // The shared calendar's Apple colour as v1.2.3 stores it (a live
+    // preference, sealed in the calendar's bundle).
+    "#c0105a",
     "leakcal-canary",
     "leakdesc-canary",
     "leakcolor-canary",
@@ -5364,7 +5366,7 @@ async fn test_shared_structure(test: &mut TestServer) {
     let carol = test.account(CAROL).id().document_id();
     let alice = DummyWebDavClient::new(owner, OWNER, STRONG, OWNER);
     let reader = DummyWebDavClient::new(bob, BOB, STRONG, BOB);
-    alice.request("MKCALENDAR", PATH, "<A:mkcalendar xmlns:A=\"urn:ietf:params:xml:ns:caldav\" xmlns:D=\"DAV:\" xmlns:I=\"http://apple.com/ns/ical/\"><D:set><D:prop><D:displayname>shared-owner-name-canary</D:displayname><I:calendar-color>shared-colour-canary</I:calendar-color></D:prop></D:set></A:mkcalendar>").await.with_status(StatusCode::CREATED);
+    alice.request("MKCALENDAR", PATH, "<A:mkcalendar xmlns:A=\"urn:ietf:params:xml:ns:caldav\" xmlns:D=\"DAV:\" xmlns:I=\"http://apple.com/ns/ical/\"><D:set><D:prop><D:displayname>shared-owner-name-canary</D:displayname><I:calendar-color>#C0105A</I:calendar-color></D:prop></D:set></A:mkcalendar>").await.with_status(StatusCode::CREATED);
     for (name, id) in [(BOB, bob), (CAROL, carol)] {
         let public = test.server.za_served_public_key(id).await.unwrap().unwrap();
         super::pinning::pin(OWNER, name, &vault::keys::display_fingerprint(&public))
@@ -5413,9 +5415,9 @@ async fn test_shared_structure(test: &mut TestServer) {
         let body = response.body.unwrap();
         assert!(
             body.contains(name)
-                && body.contains("shared-colour-canary")
+                && body.contains("#C0105AFF")
                 && body.contains("http://apple.com/ns/ical/"),
-            "personal name and actual Apple shared colour must be returned"
+            "personal name and the Apple colour (the owner's, which the grantee's entry copies, D14) must be returned"
         );
     }
     let resources = test

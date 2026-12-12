@@ -214,6 +214,12 @@ const CALENDAR_WRITER: &str = "plainmail39@example.com";
 /// The ordinary account whose shared event `calendar_writes_lose_to_provisioning`
 /// copies into the writer's calendar over JMAP (upgrade ruling 181).
 const CALENDAR_SOURCE: &str = "plainmail40@example.com";
+/// `parked_calendar_writes_lose_to_provisioning`'s organizer (the 1.2.3
+/// upgrade, Task 8), an ordinary one that writes over DAV.
+const PARKED_WRITER: &str = "plainmail61@example.com";
+/// Its attendee and, with a write grant on its default calendar, its
+/// ordinary delegate.
+const PARKED_DELEGATE: &str = "plainmail62@example.com";
 const PLAIN: &str = "plainmail3@example.com";
 /// The organizer of `forward_race_imip_side_write`'s invitation, which it
 /// sends through authenticated submission.
@@ -297,6 +303,7 @@ pub async fn test(test: &mut TestServer) {
     let metadata_writer = metadata_writes_lose_to_provisioning(test).await;
     let dead_writer = dead_property_writes_lose_to_provisioning(test).await;
     let (calendar_writer, calendar_source) = calendar_writes_lose_to_provisioning(test).await;
+    let (parked_writer, parked_delegate) = parked_calendar_writes_lose_to_provisioning(test).await;
 
     // The accounts that log in empty their own mailboxes; the others are
     // pending or credentialless, and the account's destruction removes
@@ -364,6 +371,8 @@ pub async fn test(test: &mut TestServer) {
         dead_writer,
         calendar_writer,
         calendar_source,
+        parked_writer,
+        parked_delegate,
     ] {
         admin.destroy_account(account).await;
     }
@@ -1638,6 +1647,7 @@ async fn stress_the_fence(test: &TestServer, admin: &Account) -> Account {
                     received_at: None,
                     source: IngestSource::Smtp {
                         deliver_to: FENCE7,
+                        original_to: None,
                         envelope_from: SENDER,
                         sender_authentication: SenderAuthentication::DmarcPass,
                         is_spam: false,
@@ -3777,4 +3787,314 @@ END:VEVENT\r\nEND:VCALENDAR\r\n"
         .with_status(StatusCode::NO_CONTENT);
     // The accounts' destruction removes their calendars, events and items.
     (account, source)
+}
+
+/// Task 8 of the 1.2.3 upgrade: upstream's ordinary `EventWriter` carries the
+/// vault-absence assertion in every commit chunk. A PUT update held before
+/// its commit (`UPDATE_COMMIT_PAUSE`), a DELETE held before its commit
+/// (`DELETE_COMMIT_PAUSE`), and a PUT update and a PUT create each held
+/// between their first and second commit chunk (`FORCE_COMMIT_SPLIT` with
+/// `SECOND_CHUNK_PAUSE`) lose to a vault record planted while they wait: the
+/// held chunk commits nothing. The two held before their commit answer 503.
+/// A split write's first chunk committed before the record; its refused
+/// second chunk is lost, and upstream's whole-request replay of an ordinary
+/// write that met an assertion failure (`dav/src/request.rs`) finds the
+/// stored event equal to the body and answers 204 without writing (a
+/// recorded residual: the fence under upstream's replay, not a 503). The
+/// split update's second chunk held its alarm and scheduling task, so the
+/// stored event carries a VALARM with no alarm task (until a later write
+/// changes the alarm) and its invitation is never queued; the split create's held its scheduling task only (its
+/// alarm task is in the event's chunk). With the record cleared the same PUT
+/// and DELETE succeed, and upstream's UID conflict answers stand: the owner
+/// and an ordinary delegate are given the conflicting href of a public
+/// event, and the delegate is given none for a secret (`CLASS:CONFIDENTIAL`)
+/// event while the owner is.
+async fn parked_calendar_writes_lose_to_provisioning(test: &TestServer) -> (Account, Account) {
+    use crate::utils::{
+        webdav::DummyWebDavClient,
+        za::{HookParked, alarm_tasks_for, hold_task_consumer, itip_tasks_for},
+    };
+    use common::za::test_hooks::{self, ForceCommitSplit};
+    use hyper::StatusCode;
+    println!("parked_calendar_writes_lose_to_provisioning");
+    const HOME: &str = "/dav/cal/plainmail61@example.com/default/";
+    let ical = |uid: &str, summary: &str, extra: &str| {
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//za//fence//EN\r\n\
+BEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:20261020T090000Z\r\n\
+DTSTART:20991021T090000Z\r\nDTEND:20991021T100000Z\r\nSUMMARY:{summary}\r\n\
+{extra}END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+    };
+    let attendee = "ORGANIZER:mailto:plainmail61@example.com\r\n\
+ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:plainmail62@example.com\r\n";
+    // An email alarm in 2099: its task stays pending through the case.
+    let alarmed = format!(
+        "{attendee}BEGIN:VALARM\r\nACTION:EMAIL\r\nSUMMARY:parked\r\n\
+DESCRIPTION:parked\r\nATTENDEE:mailto:plainmail61@example.com\r\n\
+TRIGGER:-PT15M\r\nEND:VALARM\r\n"
+    );
+    let admin = test.account("admin@example.com").clone();
+    let writer = admin
+        .create_user_account(PARKED_WRITER, STRONG, "Parked", &[], user_permissions())
+        .await;
+    let delegate = admin
+        .create_user_account(PARKED_DELEGATE, STRONG, "Parked", &[], user_permissions())
+        .await;
+    let id = writer.id().document_id();
+    let delegate_id = delegate.id().document_id();
+    let client = move || DummyWebDavClient::new(id, PARKED_WRITER, STRONG, PARKED_WRITER);
+    let dav = client();
+    let delegate_dav =
+        DummyWebDavClient::new(delegate_id, PARKED_DELEGATE, STRONG, PARKED_DELEGATE);
+    let put = parked_put;
+    put(
+        &dav,
+        "parked-1.ics",
+        ical("parked-1", "parked one", attendee),
+    )
+    .await
+    .with_status(StatusCode::CREATED);
+    put(&dav, "parked-2.ics", ical("parked-2", "parked two", ""))
+        .await
+        .with_status(StatusCode::CREATED);
+    test.wait_for_tasks().await;
+    let change_id = async || {
+        test.server
+            .store()
+            .get_last_change_id(id, types::collection::SyncCollection::Calendar.into())
+            .await
+            .unwrap()
+    };
+    let plant = async || {
+        let record = VaultRecord::pending(vec![0x5d; 32], i64::MAX);
+        test.server.za_vault_write(id, &record, None).await.unwrap();
+        assert!(
+            !test.server.account(id).await.unwrap().is_key_account(),
+            "the planted record changed the cached classification"
+        );
+    };
+    let clear = async || {
+        let mut batch = BatchBuilder::new();
+        batch
+            .with_account_id(id)
+            .with_collection(Collection::Principal)
+            .with_document(0)
+            .clear(types::field::PrincipalField::ZeroAccessVault);
+        test.server.store().write_batch(&mut batch).await.unwrap();
+    };
+    let summary = async |name: &str| {
+        dav.request("GET", &format!("{HOME}{name}"), "")
+            .await
+            .with_status(StatusCode::OK)
+            .body
+            .unwrap()
+    };
+
+    // A PUT update held before its commit.
+    let held = hold_task_consumer(test).await;
+    let (tasks, before) = (itip_tasks_for(test, id).await, change_id().await);
+    let body = ical("parked-1", "parked one held", attendee);
+    let parked = HookParked::start(id, test_hooks::set_update_commit_pause, async move {
+        parked_put(&client(), "parked-1.ics", body).await.status
+    })
+    .await;
+    plant().await;
+    assert_eq!(parked.finish().await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(change_id().await, before, "the held update stored a change");
+    assert_eq!(
+        itip_tasks_for(test, id).await,
+        tasks,
+        "the held update queued a scheduling task"
+    );
+    assert!(!summary("parked-1.ics").await.contains("held"));
+    clear().await;
+
+    // A DELETE held before its commit.
+    let parked = HookParked::start(id, test_hooks::set_delete_commit_pause, async move {
+        client()
+            .request("DELETE", &format!("{HOME}parked-2.ics"), "")
+            .await
+            .status
+    })
+    .await;
+    plant().await;
+    assert_eq!(parked.finish().await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(change_id().await, before, "the held delete stored a change");
+    assert!(summary("parked-2.ics").await.contains("parked two"));
+    clear().await;
+
+    // A PUT update held between its commit chunks: the alarm and the
+    // scheduling task are written after the event's commit point, so a later
+    // chunk holds them. The event's chunk committed before the record; the
+    // replay of the refused write finds it stored and answers 204 without a
+    // commit, so the alarm and the invitation are lost (the residual).
+    let alarms = alarm_tasks_for(test, id).await;
+    let split = ForceCommitSplit::new(id);
+    let body = ical("parked-1", "parked one split", &alarmed);
+    let parked = HookParked::start(id, test_hooks::set_second_chunk_pause, async move {
+        parked_put(&client(), "parked-1.ics", body).await.status
+    })
+    .await;
+    let first_chunk = change_id().await;
+    assert_ne!(
+        first_chunk, before,
+        "the split update's first chunk did not commit"
+    );
+    plant().await;
+    let status = parked.finish().await;
+    drop(split);
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        change_id().await,
+        first_chunk,
+        "a chunk or the replay committed after the record"
+    );
+    assert_eq!(
+        itip_tasks_for(test, id).await,
+        tasks,
+        "the losing chunk queued a scheduling task"
+    );
+    assert_eq!(
+        alarm_tasks_for(test, id).await,
+        alarms,
+        "the losing chunk scheduled an alarm"
+    );
+    let stored = summary("parked-1.ics").await;
+    assert!(
+        stored.contains("parked one split") && stored.contains("BEGIN:VALARM"),
+        "the first chunk did not store the event: {stored}"
+    );
+    clear().await;
+
+    // A PUT create held between its commit chunks: the event and its alarm
+    // task are the first chunk, the scheduling task the second.
+    let split = ForceCommitSplit::new(id);
+    let body = ical("parked-3", "parked three split", &alarmed);
+    let created_before = change_id().await;
+    let parked = HookParked::start(id, test_hooks::set_second_chunk_pause, async move {
+        parked_put(&client(), "parked-3.ics", body).await.status
+    })
+    .await;
+    let create_chunk = change_id().await;
+    assert_ne!(
+        create_chunk, created_before,
+        "the split create's first chunk did not commit"
+    );
+    assert_eq!(
+        alarm_tasks_for(test, id).await,
+        alarms + 1,
+        "the split create's first chunk scheduled no alarm"
+    );
+    plant().await;
+    let status = parked.finish().await;
+    drop(split);
+    assert_eq!(status, StatusCode::NO_CONTENT, "the split create's replay");
+    assert_eq!(
+        change_id().await,
+        create_chunk,
+        "a create chunk or the replay committed after the record"
+    );
+    assert_eq!(
+        itip_tasks_for(test, id).await,
+        tasks,
+        "the losing create chunk queued a scheduling task"
+    );
+    assert_eq!(alarm_tasks_for(test, id).await, alarms + 1);
+    assert!(summary("parked-3.ics").await.contains("parked three split"));
+    clear().await;
+
+    // The controls: the same writes succeed once the record is cleared.
+    put(
+        &dav,
+        "parked-1.ics",
+        // A changed trigger: the stored event already carries the lost
+        // alarm, and upstream writes an alarm task only when the next alarm
+        // differs from the stored event's, so the same alarm would stay
+        // unscheduled (the residual persists until the alarm changes).
+        ical(
+            "parked-1",
+            "parked one updated",
+            &alarmed.replace("TRIGGER:-PT15M", "TRIGGER:-PT30M"),
+        ),
+    )
+    .await
+    .with_status(StatusCode::NO_CONTENT);
+    assert_eq!(
+        itip_tasks_for(test, id).await,
+        tasks + 1,
+        "control: the update queued no scheduling task"
+    );
+    assert_eq!(
+        alarm_tasks_for(test, id).await,
+        alarms + 2,
+        "control: the update scheduled no alarm"
+    );
+    // Its CANCEL is queued behind the held consumer and runs below.
+    dav.request("DELETE", &format!("{HOME}parked-3.ics"), "")
+        .await
+        .with_status(StatusCode::NO_CONTENT);
+    drop(held);
+    // The alarm left on `parked-1` is due in 2099.
+    test.wait_for_tasks_skip_not_due().await;
+    assert!(summary("parked-1.ics").await.contains("parked one updated"));
+    dav.request("DELETE", &format!("{HOME}parked-2.ics"), "")
+        .await
+        .with_status(StatusCode::NO_CONTENT);
+
+    // Upstream's UID conflicts, for the owner and an ordinary delegate.
+    put(
+        &dav,
+        "parked-secret.ics",
+        ical("parked-secret", "parked secret", "CLASS:CONFIDENTIAL\r\n"),
+    )
+    .await
+    .with_status(StatusCode::CREATED);
+    dav.acl(
+        HOME,
+        "/dav/pal/plainmail62%40example.com/",
+        ["read", "write"],
+    )
+    .await
+    .with_status(StatusCode::OK);
+    for (who, client, uid, href) in [
+        ("owner", &dav, "parked-1", true),
+        ("delegate", &delegate_dav, "parked-1", true),
+        ("owner", &dav, "parked-secret", true),
+        ("delegate", &delegate_dav, "parked-secret", false),
+    ] {
+        let body = put(client, "parked-dup.ics", ical(uid, "parked duplicate", ""))
+            .await
+            .with_status(StatusCode::FORBIDDEN)
+            .body
+            .unwrap_or_default();
+        assert_eq!(
+            body.contains("no-uid-conflict") && body.contains(&format!("{uid}.ics")),
+            href,
+            "{who}'s conflict with {uid}: {body}"
+        );
+    }
+    // The event with a pending alarm task goes, so no 2099 task outlives it.
+    dav.request("DELETE", &format!("{HOME}parked-1.ics"), "")
+        .await
+        .with_status(StatusCode::NO_CONTENT);
+    assert_eq!(alarm_tasks_for(test, id).await, alarms);
+    test.wait_for_tasks_skip_not_due().await;
+    // The accounts' destruction removes their calendars, events and items.
+    (writer, delegate)
+}
+
+/// A PUT of `body` at `name` in `PARKED_WRITER`'s default calendar.
+async fn parked_put(
+    dav: &crate::utils::webdav::DummyWebDavClient,
+    name: &str,
+    body: String,
+) -> crate::utils::webdav::DavResponse {
+    dav.request_with_headers(
+        "PUT",
+        &format!("/dav/cal/plainmail61@example.com/default/{name}"),
+        [("content-type", "text/calendar")],
+        body,
+    )
+    .await
 }

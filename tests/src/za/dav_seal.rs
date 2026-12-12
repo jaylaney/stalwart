@@ -1262,22 +1262,45 @@ pub(super) const DEAD_CANARIES: &[&str] = &[
     "calendar-order",
 ];
 
-/// A PROPPATCH setting the sensitive custom property to `value`, with the
-/// Apple colour and order.
+/// A PROPPATCH setting an event's sensitive custom property to `value`.
+/// v1.2.3 parses the Apple colour and order as live calendar properties and
+/// refuses them on an event (409, which fails the whole PROPPATCH), so an
+/// event's patch carries the custom property only.
 pub(super) fn dead_proppatch(value: &str) -> String {
+    format!(
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
+            "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:X=\"urn:x-deadprop-ns-canary\">",
+            "<D:set><D:prop>",
+            "<X:deadprop-name-canary>{value}</X:deadprop-name-canary>",
+            "</D:prop></D:set></D:propertyupdate>"
+        ),
+        value = value
+    )
+}
+
+/// A calendar's PROPPATCH: the sensitive custom property set to `value`,
+/// with the Apple colour and order, which v1.2.3 stores as the caller's live
+/// calendar preferences (a key calendar's colour in its sealed bundle, the
+/// order visible like JMAP's `sortOrder`).
+pub(super) fn dead_calendar_proppatch(value: &str) -> String {
     format!(
         concat!(
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
             "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:X=\"urn:x-deadprop-ns-canary\" ",
             "xmlns:I=\"http://apple.com/ns/ical/\"><D:set><D:prop>",
             "<X:deadprop-name-canary>{value}</X:deadprop-name-canary>",
-            "<I:calendar-color>#C0FFEEFF</I:calendar-color>",
+            "<I:calendar-color>#C0FFEE</I:calendar-color>",
             "<I:calendar-order>3</I:calendar-order>",
             "</D:prop></D:set></D:propertyupdate>"
         ),
         value = value
     )
 }
+
+/// The colour `dead_calendar_proppatch` sets, as v1.2.3 renders it
+/// (`#RRGGBBFF`; it stores `#c0ffee`).
+const DEAD_COLOUR: &str = "#C0FFEEFF";
 
 /// A PROPFIND of the three dead properties.
 const DEAD_PROPFIND: &str = concat!(
@@ -1288,7 +1311,8 @@ const DEAD_PROPFIND: &str = concat!(
 );
 
 /// The dead properties of `path` as `client` reads them: the response
-/// body, which must hold every value.
+/// body, which must hold the custom value, and for a calendar (a path
+/// ending in `/`) the live colour and order of `dead_calendar_proppatch`.
 pub(super) async fn assert_dead_round_trip(client: &DummyWebDavClient, path: &str, value: &str) {
     let body = client
         .request_with_headers("PROPFIND", path, [("depth", "0")], DEAD_PROPFIND)
@@ -1300,11 +1324,15 @@ pub(super) async fn assert_dead_round_trip(client: &DummyWebDavClient, path: &st
         body.contains(value)
             && body.contains("deadprop-name-canary")
             && body.contains("urn:x-deadprop-ns-canary")
-            && body.contains("#C0FFEEFF")
-            && body.contains("calendar-order")
             && !body.contains(groupware::calendar::seal::container::CONTAINER_NAMESPACE),
         "{path}: {body}"
     );
+    if path.ends_with('/') {
+        assert!(
+            body.contains(DEAD_COLOUR) && body.contains(">3</"),
+            "{path}: {body}"
+        );
+    }
 }
 
 /// The canaries found in the raw stored container of a document: its keys
@@ -1482,12 +1510,22 @@ pub async fn test_dead_properties(test: &mut TestServer) {
         (&evt, "deadprop-value-canary"),
         (&cal_a, "deadprop-value-canary-cal"),
     ] {
+        let patch = if path.ends_with('/') {
+            dead_calendar_proppatch(value)
+        } else {
+            dead_proppatch(value)
+        };
         owner
-            .request("PROPPATCH", path, dead_proppatch(value))
+            .request("PROPPATCH", path, patch)
             .await
             .with_status(StatusCode::MULTI_STATUS);
         assert_dead_round_trip(&owner, path, value).await;
     }
+    // The live colour is in the key calendar's sealed bundle, never in the
+    // clear in its record.
+    let raw = raw_calendar(test, owner_id, "dead-a").await;
+    let raw = String::from_utf8_lossy(raw.as_bytes()).to_ascii_lowercase();
+    assert!(!raw.contains("c0ffee"), "the colour left in the clear");
     let evt_id = resource_id(test, owner_id, "dead-a/evt.ics").await;
     let cal_a_id = resource_id(test, owner_id, "dead-a").await;
     assert_dead_container_sealed(test, owner_id, evt_id, DEAD_CANARIES).await;

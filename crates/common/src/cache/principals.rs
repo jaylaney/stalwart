@@ -7,14 +7,20 @@
 use crate::{
     Server,
     auth::{
-        ACCOUNT_IS_KEY_ACCOUNT, ACCOUNT_IS_USER, AccountCache, AccountInfo, AccountStorage,
-        ChangedBy, DOMAIN_FLAG_RELAY, DOMAIN_FLAG_SUB_ADDRESSING, DomainCache, EmailAddress,
-        EmailAddressRef, EmailCache, MailingListCache, PermissionsGroup, RECOVERY_ADMIN_ID,
-        RoleCache, permissions::BuildPermissions, vault::is_vault_unusable,
+        ACCOUNT_IS_EQUIPMENT, ACCOUNT_IS_KEY_ACCOUNT, ACCOUNT_IS_ROOM, ACCOUNT_IS_USER,
+        ACCOUNT_TYPE_MASK, AccountCache, AccountInfo, AccountStorage, ChangedBy,
+        DOMAIN_FLAG_DKIM2_STRICT, DOMAIN_FLAG_DNS_MANAGED, DOMAIN_FLAG_RELAY,
+        DOMAIN_FLAG_SUB_ADDRESSING, DOMAIN_FLAG_SUB_ADDRESSING_LOCAL_LOOKUP, DomainCache,
+        EmailAddress, EmailAddressRef, EmailCache, MailingListCache, PermissionsGroup,
+        RECOVERY_ADMIN_ID, RoleCache, permissions::BuildPermissions, vault::is_vault_unusable,
     },
     config::smtp::auth::DkimSigners,
-    expr::{Bump, if_block::BootstrapExprExt},
-    network::mta::AddressResolver,
+    expr::{
+        Bump, ExpressionItem,
+        functions::{F_IS_LOCAL_ADDRESS, FUNCTIONS},
+        if_block::BootstrapExprExt,
+    },
+    network::{masked::MaskedAddress, mta::AddressResolver},
     storage::{
         ObjectQuota,
         encryption::{AccountEncryption, EncryptionKeys},
@@ -35,14 +41,14 @@ use registry::schema::{
 use compact_str::{CompactString, ToCompactString};
 use registry::{
     schema::{
-        enums::{DkimRotationStage, Locale, StorageQuota},
+        enums::{DkimRotationStage, Locale, ResourceKind, StorageQuota},
         prelude::{ObjectType, Property},
         structs::{
-            Account, DkimSignature, Domain, EncryptionAtRest, EncryptionSettings, MailingList,
-            PublicKey, Role, SubAddressing,
+            Account, DkimSignature, DnsManagement, Domain, EmailAlias, EncryptionAtRest,
+            EncryptionSettings, MailingList, MaskedEmail, PublicKey, Role, SubAddressing,
         },
     },
-    types::id::ObjectId,
+    types::{id::ObjectId, list::List},
 };
 use std::{
     borrow::Cow,
@@ -55,14 +61,7 @@ use store::{
 };
 use trc::{AddContext, CacheEvent};
 use types::id::Id;
-use utils::DomainPart;
-
-// SPDX-SnippetBegin
-// SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
-// SPDX-License-Identifier: LicenseRef-SEL
-#[cfg(feature = "enterprise")]
-use registry::schema::structs::MaskedEmail;
-// SPDX-SnippetEnd
+use utils::{DomainPart, map::vec_map::VecMap};
 
 impl Server {
     pub async fn domain(&self, domain: &str) -> trc::Result<Option<Arc<DomainCache>>> {
@@ -177,6 +176,12 @@ impl Server {
                 if domain.allow_relaying {
                     flags |= DOMAIN_FLAG_RELAY;
                 }
+                if !domain.dns_management.allows_subdomain_signing() {
+                    flags |= DOMAIN_FLAG_DKIM2_STRICT;
+                }
+                if matches!(domain.dns_management, DnsManagement::Automatic(_)) {
+                    flags |= DOMAIN_FLAG_DNS_MANAGED;
+                }
 
                 // SPDX-SnippetBegin
                 // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
@@ -200,6 +205,12 @@ impl Server {
                             &custom.ctx_custom_rule(),
                         );
                         if bp.errors.is_empty() {
+                            if custom.all_items().any(|item| {
+                                matches!(item, ExpressionItem::Function { id, .. }
+                                    if *id == FUNCTIONS.len() as u32 + F_IS_LOCAL_ADDRESS)
+                            }) {
+                                flags |= DOMAIN_FLAG_SUB_ADDRESSING_LOCAL_LOOKUP;
+                            }
                             Some(Box::new(custom))
                         } else {
                             bp.log_errors();
@@ -376,7 +387,13 @@ impl Server {
         let address = address.to_canonical_address();
         if let Some((local_part, domain)) = address.split_once('@') {
             if let Some(domain) = self.domain_inner(domain, quiet).await? {
-                self.rcpt_id_from_parts_inner(local_part, domain.id, quiet)
+                let local_part = if domain.flags & DOMAIN_FLAG_SUB_ADDRESSING_LOCAL_LOOKUP == 0 {
+                    self.za_resolve_sub_address(&domain, local_part, quiet)
+                        .await
+                } else {
+                    Cow::Borrowed(local_part)
+                };
+                self.rcpt_id_from_parts_inner(&local_part, domain.id, quiet)
                     .await
             } else {
                 Ok(None)
@@ -560,68 +577,46 @@ impl Server {
                         }
                     }
                     Account::Group(account) => {
-                        let domain = self
-                            .domain_by_id(account.domain_id.document_id())
-                            .await?
-                            .ok_or_else(|| {
-                                trc::AuthEvent::Error
-                                    .into_err()
-                                    .details("Domain not found for group account.")
-                                    .ctx(trc::Key::AccountId, account_id)
-                                    .ctx(trc::Key::Id, account.domain_id.document_id())
-                                    .caused_by(trc::location!())
-                            })?;
-                        let mut name =
-                            String::with_capacity(domain.names[0].len() + account.name.len() + 1);
-                        name.push_str(account.name.as_ref());
-                        name.push('@');
-                        name.push_str(domain.names[0].as_ref());
-
-                        let mut quota_objects: Option<ObjectQuota> = None;
-                        let mut quota_disk = 0;
-                        for (resource, limit) in account.quotas {
-                            if resource == StorageQuota::MaxDiskQuota {
-                                quota_disk = limit;
-                            } else {
-                                quota_objects
-                                    .get_or_insert_with(|| self.core.email.max_objects.clone())
-                                    .set(resource, limit as u32);
-                            }
-                        }
-
-                        AccountCache {
-                            id: account_id,
-                            name: name.into_boxed_str(),
-                            addresses: [EmailAddress {
-                                local_part: account.name.into(),
-                                domain_id: account.domain_id.document_id(),
-                            }]
-                            .into_iter()
-                            .chain(
-                                account
-                                    .aliases
-                                    .into_iter()
-                                    .filter(|alias| alias.enable)
-                                    .map(|alias| EmailAddress {
-                                        local_part: alias.name.into(),
-                                        domain_id: alias.domain_id.document_id(),
-                                    }),
-                            )
-                            .collect(),
-                            // SPDX-SnippetBegin
-                            // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
-                            // SPDX-License-Identifier: LicenseRef-SEL
-                            #[cfg(feature = "enterprise")]
-                            id_tenant: account.member_tenant_id.map(|id| id.document_id()),
-                            // SPDX-SnippetEnd
-                            id_member_of: Default::default(),
-                            quota_disk,
-                            description: account.description.map(Into::into),
-                            storage: AccountStorage::boxed(quota_objects, None),
-                            locale: account.locale,
-                            flags: 0,
-                            active_script: Default::default(),
-                        }
+                        self.build_shared_account_cache(
+                            account_id,
+                            SharedAccount {
+                                name: account.name,
+                                domain_id: account.domain_id,
+                                aliases: account.aliases,
+                                quotas: account.quotas,
+                                description: account.description,
+                                locale: account.locale,
+                                // SPDX-SnippetBegin
+                                // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                                // SPDX-License-Identifier: LicenseRef-SEL
+                                #[cfg(feature = "enterprise")]
+                                member_tenant_id: account.member_tenant_id,
+                                // SPDX-SnippetEnd
+                                flags: 0,
+                            },
+                        )
+                        .await?
+                    }
+                    Account::Resource(account) => {
+                        self.build_shared_account_cache(
+                            account_id,
+                            SharedAccount {
+                                name: account.name,
+                                domain_id: account.domain_id,
+                                aliases: account.aliases,
+                                quotas: account.quotas,
+                                description: account.description,
+                                locale: account.locale,
+                                // SPDX-SnippetBegin
+                                // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                                // SPDX-License-Identifier: LicenseRef-SEL
+                                #[cfg(feature = "enterprise")]
+                                member_tenant_id: account.member_tenant_id,
+                                // SPDX-SnippetEnd
+                                flags: AccountCache::resource_flags(account.kind),
+                            },
+                        )
+                        .await?
                     }
                 });
 
@@ -675,11 +670,9 @@ impl Server {
 
     /// iMIP PR review ruling P1: a scheduling address's class
     /// (`za::imip::ZaMailClass`), as quiet as `za_account_id_from_email`. It
-    /// mirrors `account_id_from_email_inner`'s sub-addressing step and its
-    /// catch-all step (the catch-all only when the address has no entry),
-    /// keeping what that function drops: a list, and a disabled address. A
-    /// change to either step there needs the same change here. The
-    /// enterprise build's masked addresses are not resolved.
+    /// follows SMTP's masked-address eligibility and resolves ordinary
+    /// registry entries, including lists and disabled addresses. The catch-all
+    /// applies when neither a masked record nor a direct entry is found.
     pub async fn za_mail_class(&self, address: &str) -> trc::Result<ZaMailClass> {
         let address = address.to_canonical_address();
         let Some((local_part, domain)) = address.split_once('@') else {
@@ -688,29 +681,118 @@ impl Server {
         let Some(domain) = self.domain_inner(domain, true).await? else {
             return Ok(ZaMailClass::NotLocal);
         };
-        let mut local_part = Cow::Borrowed(local_part);
-        if domain.flags & DOMAIN_FLAG_SUB_ADDRESSING != 0 {
-            if let Some(sub_addressing) = &domain.sub_addressing_custom {
-                let mut arena = Bump::new();
-                let resolver = AddressResolver(local_part.as_ref());
-                if let Some(result) = self
-                    .za_eval_if::<String, _>(sub_addressing, &resolver, &mut arena, 0)
-                    .await
-                {
-                    local_part = Cow::Owned(result);
-                }
-            } else if let Some((new_local_part, _)) = address.split_once('+') {
-                local_part = Cow::Borrowed(new_local_part);
-            }
+        if let Some(class) = self.za_mail_class_in_domain(local_part, &domain).await? {
+            return Ok(class);
         }
-        let entry = self
-            .rcpt_id_from_parts_inner(local_part.as_ref(), domain.id, true)
-            .await?;
-        let catch_all = match (&entry, &domain.catch_all) {
-            (None, Some(catch_all)) => Some(self.rcpt_id_from_email_inner(catch_all, true).await?),
-            _ => None,
+
+        // Resolve the configured destination once, using its domain's own
+        // mask and addressing rules.
+        let Some(catch_all) = &domain.catch_all else {
+            return Ok(ZaMailClass::Withheld);
         };
-        Ok(za_mail_class_of(entry, catch_all))
+        let catch_all = catch_all.to_canonical_address();
+        let Some((local_part, domain)) = catch_all.split_once('@') else {
+            return Ok(ZaMailClass::Withheld);
+        };
+        let Some(domain) = self.domain_inner(domain, true).await? else {
+            return Ok(ZaMailClass::Withheld);
+        };
+        Ok(self
+            .za_mail_class_in_domain(local_part, &domain)
+            .await?
+            .unwrap_or(ZaMailClass::Withheld))
+    }
+
+    async fn za_mail_class_in_domain(
+        &self,
+        local_part: &str,
+        domain: &DomainCache,
+    ) -> trc::Result<Option<ZaMailClass>> {
+        // As `rcpt_resolve`: sub-addressing first, whatever the domain's
+        // local-lookup flag.
+        let resolved = self.za_resolve_sub_address(domain, local_part, true).await;
+        if let Some(class) = self.za_masked_mail_class(resolved.as_ref(), domain).await? {
+            return Ok(Some(class));
+        }
+        Ok(self
+            .rcpt_id_from_parts_inner(resolved.as_ref(), domain.id, true)
+            .await?
+            .map(|entry| za_mail_class_of(Some(entry), None)))
+    }
+
+    async fn za_masked_mail_class(
+        &self,
+        local_part: &str,
+        domain: &DomainCache,
+    ) -> trc::Result<Option<ZaMailClass>> {
+        let Some(masked_id) = MaskedAddress::parse(local_part) else {
+            return Ok(None);
+        };
+        // A registry deserialization error can contain the stored value.
+        let quiet_error = |err: trc::Error| {
+            err.event_type()
+                .into_err()
+                .details("Masked recipient lookup failed")
+                .caused_by(trc::location!())
+        };
+        let Some(masked) = self
+            .registry()
+            .object::<MaskedEmail>(Id::new(masked_id))
+            .await
+            .map_err(quiet_error)?
+        else {
+            return Ok(None);
+        };
+        let owner_id = masked.account_id.document_id();
+        // `rcpt_resolve`'s eligibility: the exact address handed out, enabled
+        // and unexpired, of an account with an address in this domain.
+        let class = if MaskedAddress::is_deliverable(&masked, local_part, domain)
+            && let Some(account) = self.try_account(owner_id).await.map_err(quiet_error)?
+            && account
+                .addresses
+                .iter()
+                .any(|addr| addr.domain_id == domain.id)
+            && !self
+                .za_is_protected_account(owner_id)
+                .await
+                .map_err(quiet_error)?
+        {
+            ZaMailClass::Account(owner_id)
+        } else {
+            ZaMailClass::Withheld
+        };
+        Ok(Some(class))
+    }
+
+    /// Upstream's `resolve_sub_address`; on the quiet path a custom rule is
+    /// evaluated without the result trace that carries the local part.
+    async fn za_resolve_sub_address<'x>(
+        &self,
+        domain: &DomainCache,
+        local_part: &'x str,
+        quiet: bool,
+    ) -> Cow<'x, str> {
+        if !quiet {
+            self.resolve_sub_address(domain, local_part, 0).await
+        } else if domain.flags & DOMAIN_FLAG_SUB_ADDRESSING == 0 {
+            Cow::Borrowed(local_part)
+        } else if let Some(sub_addressing) = &domain.sub_addressing_custom {
+            let mut arena = Bump::new();
+            Box::pin(self.za_eval_if::<String, _>(
+                sub_addressing,
+                &AddressResolver(local_part),
+                &mut arena,
+                0,
+            ))
+            .await
+            .map_or(Cow::Borrowed(local_part), Cow::Owned)
+        } else {
+            Cow::Borrowed(
+                local_part
+                    .split_once('+')
+                    .map_or(local_part, |(base, _)| base),
+            )
+        }
     }
 
     /// Mail ruling R56: `domain(domain)` without the cache events that carry
@@ -743,6 +825,18 @@ impl Server {
         }
     }
 
+    /// Decision B5 (the 1.2.3 upgrade): whether `address` resolves to a
+    /// protected account (pending or enrolled), quietly.
+    pub async fn za_is_protected_rcpt(&self, address: &str) -> trc::Result<bool> {
+        match self
+            .account_id_from_email_inner(address, false, true)
+            .await?
+        {
+            Some(account_id) => self.za_is_protected_account(account_id).await,
+            None => Ok(false),
+        }
+    }
+
     // Zero-access fork: `quiet` skips the cache events that carry the
     // address's domain or local part.
     async fn account_id_from_email_inner(
@@ -754,56 +848,28 @@ impl Server {
         let address = address.to_canonical_address();
         if let Some((local_part, domain)) = address.split_once('@') {
             if let Some(domain) = self.domain_inner(domain, quiet).await? {
-                let mut local_part = Cow::Borrowed(local_part);
-                if resolve {
-                    if domain.flags & DOMAIN_FLAG_SUB_ADDRESSING != 0 {
-                        if let Some(sub_addressing) = &domain.sub_addressing_custom {
-                            // Custom sub-addressing resolution
-                            let mut arena = Bump::new();
-                            let resolver = AddressResolver(local_part.as_ref());
-                            // Zero-access fork: the quiet path skips the result trace.
-                            let result = if quiet {
-                                self.za_eval_if::<String, _>(
-                                    sub_addressing,
-                                    &resolver,
-                                    &mut arena,
-                                    0,
-                                )
-                                .await
-                            } else {
-                                self.eval_if::<String, _>(sub_addressing, &resolver, &mut arena, 0)
-                                    .await
-                            };
-                            if let Some(result) = result {
-                                local_part = Cow::Owned(result);
-                            }
-                        } else if let Some((new_local_part, _)) = address.split_once('+') {
-                            local_part = Cow::Borrowed(new_local_part);
-                        }
-                    }
-                    // SPDX-SnippetBegin
-                    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
-                    // SPDX-License-Identifier: LicenseRef-SEL
-
-                    #[cfg(feature = "enterprise")]
-                    if self.is_enterprise_edition()
-                        && let Cow::Borrowed(addr) = &local_part
-                        && let Some(masked_id) =
-                            crate::enterprise::masked::MaskedAddress::parse(addr)
+                let local_part = if resolve {
+                    let local_part = self
+                        .za_resolve_sub_address(&domain, local_part, quiet)
+                        .await;
+                    if let Some(masked_id) = MaskedAddress::parse(local_part.as_ref())
                         && let Some(masked_entry) = self
                             .registry()
                             .object::<MaskedEmail>(Id::new(masked_id))
                             .await
                             .caused_by(trc::location!())?
-                        && masked_entry.enable
-                        && masked_entry
-                            .expires_at
-                            .is_none_or(|at| at.timestamp() > now() as i64)
+                        && MaskedAddress::is_deliverable(
+                            &masked_entry,
+                            local_part.as_ref(),
+                            &domain,
+                        )
                     {
                         return Ok(Some(masked_entry.account_id.document_id()));
                     }
-                    // SPDX-SnippetEnd
-                }
+                    local_part
+                } else {
+                    Cow::Borrowed(local_part)
+                };
 
                 let mut result = self
                     .rcpt_id_from_parts_inner(local_part.as_ref(), domain.id, quiet)
@@ -1176,6 +1242,29 @@ impl AccountCache {
     }
 
     #[inline(always)]
+    pub fn is_group_account(&self) -> bool {
+        self.flags & ACCOUNT_TYPE_MASK == 0
+    }
+
+    #[inline(always)]
+    pub fn resource_kind(&self) -> Option<ResourceKind> {
+        if self.flags & ACCOUNT_IS_ROOM != 0 {
+            Some(ResourceKind::Room)
+        } else if self.flags & ACCOUNT_IS_EQUIPMENT != 0 {
+            Some(ResourceKind::Equipment)
+        } else {
+            None
+        }
+    }
+
+    pub fn resource_flags(kind: ResourceKind) -> u64 {
+        match kind {
+            ResourceKind::Room => ACCOUNT_IS_ROOM,
+            ResourceKind::Equipment => ACCOUNT_IS_EQUIPMENT,
+        }
+    }
+
+    #[inline(always)]
     pub fn disk_quota(&self) -> u64 {
         self.quota_disk
     }
@@ -1229,5 +1318,91 @@ impl Server {
             );
         }
         Ok(encryption)
+    }
+}
+
+struct SharedAccount {
+    name: String,
+    domain_id: Id,
+    aliases: List<EmailAlias>,
+    quotas: VecMap<StorageQuota, u64>,
+    description: Option<String>,
+    locale: Locale,
+    // SPDX-SnippetBegin
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-License-Identifier: LicenseRef-SEL
+    #[cfg(feature = "enterprise")]
+    member_tenant_id: Option<Id>,
+    // SPDX-SnippetEnd
+    flags: u64,
+}
+
+impl Server {
+    async fn build_shared_account_cache(
+        &self,
+        account_id: u32,
+        account: SharedAccount,
+    ) -> trc::Result<AccountCache> {
+        let domain = self
+            .domain_by_id(account.domain_id.document_id())
+            .await?
+            .ok_or_else(|| {
+                trc::AuthEvent::Error
+                    .into_err()
+                    .details("Domain not found for account.")
+                    .ctx(trc::Key::AccountId, account_id)
+                    .ctx(trc::Key::Id, account.domain_id.document_id())
+                    .caused_by(trc::location!())
+            })?;
+        let mut name = String::with_capacity(domain.names[0].len() + account.name.len() + 1);
+        name.push_str(account.name.as_ref());
+        name.push('@');
+        name.push_str(domain.names[0].as_ref());
+
+        let mut quota_objects: Option<ObjectQuota> = None;
+        let mut quota_disk = 0;
+        for (resource, limit) in account.quotas {
+            if resource == StorageQuota::MaxDiskQuota {
+                quota_disk = limit;
+            } else {
+                quota_objects
+                    .get_or_insert_with(|| self.core.email.max_objects.clone())
+                    .set(resource, limit as u32);
+            }
+        }
+
+        Ok(AccountCache {
+            id: account_id,
+            name: name.into_boxed_str(),
+            addresses: [EmailAddress {
+                local_part: account.name.into(),
+                domain_id: account.domain_id.document_id(),
+            }]
+            .into_iter()
+            .chain(
+                account
+                    .aliases
+                    .into_iter()
+                    .filter(|alias| alias.enable)
+                    .map(|alias| EmailAddress {
+                        local_part: alias.name.into(),
+                        domain_id: alias.domain_id.document_id(),
+                    }),
+            )
+            .collect(),
+            // SPDX-SnippetBegin
+            // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+            // SPDX-License-Identifier: LicenseRef-SEL
+            #[cfg(feature = "enterprise")]
+            id_tenant: account.member_tenant_id.map(|id| id.document_id()),
+            // SPDX-SnippetEnd
+            id_member_of: Default::default(),
+            quota_disk,
+            description: account.description.map(Into::into),
+            storage: AccountStorage::boxed(quota_objects, None),
+            locale: account.locale,
+            flags: account.flags,
+            active_script: Default::default(),
+        })
     }
 }

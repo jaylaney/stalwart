@@ -1622,4 +1622,84 @@ mod tests {
             Some(SealError::Aead)
         );
     }
+
+    /// Task 3 review C4: events sealed by the released fork
+    /// (fork-v0.4.0-beta.1, `adb417777`), captured by running the released
+    /// code under fixed keys (the master key `[0x49; 32]` of account 9, the
+    /// collection key `[3; 32]`; the nonces are random): in the owner's domain
+    /// with a format 2 `X-ZA-EXTRA` bundle (display name and token pairs) and
+    /// with a format 1 bundle (display name only), and in a shared domain,
+    /// whose `X-ZA-KEY` is a collection-key envelope. HEAD opens each to the
+    /// original event and pairs, and each bundle's plaintext is byte for byte
+    /// HEAD's archive of the same values.
+    #[test]
+    fn released_extra_bundles_open() {
+        use super::super::tree::WRAP_MK;
+        use crate::calendar::sharing::format::WRAP_CK;
+
+        let keys = SessionKeys::new(9, 1, Secret::from_bytes([0x49; 32]));
+        let owner = ZaKeyDomain::owner(&keys);
+        let shared = ck_domain(Some(keys.ewk().clone()), 1);
+        for (text, domain, in_shared, has_pairs) in [
+            (RELEASED_EVENT_V2, &owner, false, true),
+            (RELEASED_EVENT_V1, &owner, false, false),
+            (RELEASED_EVENT_CK, &shared, true, true),
+        ] {
+            let original = if in_shared { parented_event() } else { event() };
+            let mut stored = original.clone();
+            stored.meta.display_name = None;
+            stored.content.data.event = match Parser::new(text).entry() {
+                Entry::ICalendar(ical) => ical,
+                _ => panic!(),
+            };
+            assert!(is_sealed(&stored.content));
+
+            let root = &stored.content.data.event.components[0];
+            let n = root.entries.len();
+            let envelope = STANDARD
+                .decode(entry_text(&root.entries[n - 1]).unwrap())
+                .unwrap();
+            assert_eq!(envelope[1], if in_shared { WRAP_CK } else { WRAP_MK });
+            let dek = domain.open_event_key(&envelope, "ev-1").unwrap();
+            assert!(is_carrier(&root.entries[n - 2], EXTRA_PROP));
+            let (format, plain) = open_bytes_as(
+                &[FORMAT_V1, FORMAT_V2],
+                &dek,
+                &extra_aad(9, "ev-1"),
+                entry_text(&root.entries[n - 2]).unwrap(),
+            )
+            .unwrap();
+            let expected = if has_pairs {
+                assert_eq!(format, FORMAT_V2);
+                rkyv::to_bytes::<rkyv::rancor::Error>(&ExtraV2 {
+                    display_name: Some("display canary".into()),
+                    pairs: two_pairs().to_vec(),
+                })
+                .unwrap()
+            } else {
+                assert_eq!(format, FORMAT_V1);
+                rkyv::to_bytes::<rkyv::rancor::Error>(&Extra {
+                    display_name: Some("display canary".into()),
+                })
+                .unwrap()
+            };
+            assert_eq!(plain.as_slice(), expected.as_slice());
+
+            let pairs = unseal_event_in_domain(&mut stored, domain).unwrap();
+            assert_eq!(stored, original);
+            match pairs {
+                Some(pairs) => {
+                    assert!(has_pairs);
+                    assert_eq!(pairs.len(), 2);
+                    assert_eq!(pairs.get("a@example.com"), Some(&[1; TOKEN_LEN]));
+                    assert_eq!(pairs.get("b@example.com"), Some(&[2; TOKEN_LEN]));
+                }
+                None => assert!(!has_pairs),
+            }
+        }
+    }
+
+    const RELEASED_EVENT_V2: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nX-ZA-SEALED:AajIqBpbB/d6WPcaDXKo+5qfUkA5oQCewHbpP0kxJ3mMGtgB69pnO5ZZsK31W15\r\n FZAIWbN/Jz7WRigsNO0E+tZ6HaNJGUEsiJfUpsBX2bKBYXsc0GD/L+4FEo+vWKCAS+/umE+g6O\r\n fdbEQIGhU+d+oNKMWda0FOQFO0m6c2i3vyi4gJRE+REp1esOXBsjYkFfmp4r71+R4NIJv6s5bB\r\n UCwszyVvDPsk7POMviEVM+q0ZemdzK6NflQbXmjQo/e5OoQoq8bc2RffT0UCShUEAQhAa4as/p\r\n g0fKDBtVWt2+hh4m/x+Nm/6vuf/pc2GuW3hwogJF6erK3I/F4x5loSbppDsMvaqKkSgboVQXpL\r\n pi1i9NcU0/OJfUHdKHYyN0SGXvZgqm/GF8Px+\r\nX-ZA-EXTRA:AoFJ9xmQEK3rH7mKzlPGS69D+Ss/etydU9O+AFES4+Tz6O63unlqbNjjjTBNVauA\r\n r85kuejrOn2ofEayAcs1wPJCqafjtmevkvR+Fe/zee9CZLT0quTvO29IIry3Uj9AmKAhNBLPZB\r\n OKW5Rq2l+Lyt/+1SjXPz+sPZA76irLOoA9QQFuckNmdV1j3DQZI77wjAv8FHvyMw1uF0wKcBlQ\r\n svsafdo+soCx9b8Et+n0KLDE4tZch0lgovREVQbkMumqul9CEE9VM08S49rPUCOjQpIrVKC/gD\r\n TUU79XqR6ShbPLj8dB95wtse9gvsih/vZ70jPeNRTcREmC4hrERz3ygE0dz7UFlFy3qFcmi28u\r\n Lz2uzLGcmSeHJ7qwlONh8JM3oUMYHy+EqGCF\r\nX-ZA-KEY:AQF4DkHgQ1nKnYABuW8lTWyZpEGRGHczZ3+UzR70XZQ91PZatwb9V3p2BHbUAt/tio\r\n ttQHb8mrvVi1ibw1tcWZ/y23o95Ql3JYQ=\r\nBEGIN:VEVENT\r\nUID:ev-1\r\nDTSTAMP:20240101T000000Z\r\nDTSTART;TZID=UTC:20240102T090000\r\nDTEND;TZID=UTC:20240102T100000\r\nX-ZA-SEALED:AcY3+8+vHVMsl25kEcRN+zID2Co78aUm/1X0gTdHr/rs/ONm+kb9v8Kz1iNP5IA\r\n WZnOR9P+K458KxVX2PfXjAJGKA/ZeTLd2IvRIKCRYhqLgaK5b8yj81/yboUeVOqAjQd3hIJ9eV\r\n m5NR536Nkd9YVunRyt33qXQ7AcEc62m0Q4keIpSh1YYIAQeG5C5mpb32IezB8wL8ROspMuT/cV\r\n hLE1ejoAliuJqqCZLexQOgkLQHkiWQZBrSPf7S9Vzepx6q2dni6Lq/ZgpobZWgPVsSVsHTI5MN\r\n 6AydVsmYXioEzaZWiIYmINBaXaHunPDsaZmuVslWDk+q2bRuuVHsj2JSqA0dGKY4YbM/h0xt2s\r\n nx2xQvpfw0NV7ocUNRZ9MrUdCiOeNkq9rJ5cg\r\nBEGIN:VALARM\r\nACTION:EMAIL\r\nTRIGGER:-PT5M\r\nX-ZA-SEALED:AWDuyfMoZVWIQonj8cR++Mg14/VXl4iceBf/xAx45ibXDx+Qqb2el5b/WCYYfwV\r\n 7xgnUUV6dsnCr4PrhcBC+jd6ZiR/qzrKfV00lFYphyACDAws5uPf1kt+6GHfLs1bDFhf7Biibs\r\n S0UYVWv1BEMn0Xv5ws1sBecNztExaFQDsYB0bBR48Ij/hkvgDWcocUAu3m78TyP2qkzV/bv63H\r\n ps8E1tKnt0TEQOrqttjKNyZ2JXIsowMqlVs/hCCo8Jx77lLzqw13WzmYo9Q/+2WoLPUB+LjiHo\r\n 07HidVN184jkRff8NZdIcXdy01Lk8GB5UdUCoWpMQm1Rnz7y5Z304w/UL1/RWCLJwFZ3Lf29Dn\r\n W/WwGHD7eWbS3cFHT0apLFD/T7bjsUgF05yNT\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    const RELEASED_EVENT_V1: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nX-ZA-SEALED:AXxY8JT8gvG08rYopG3Q9WJfqXbd/Cjxvk5FrYgKNCQYHiXexuZRBIAnEfK1FZk\r\n TIxIfL8XCCiLbPjz1OGWCc4OXb+QXkCg+l2s9gilqWhkFQVbK7xxA3HBCCCNM+24Xp7Pf/QSRY\r\n ZyxzY8CPIQXlf7mdYBOhbvOnp7GXmMs4SRcYLE/2yQdPvkApFU7eUNfaMWrGsj9ODGZMs5xiOo\r\n 9AgkGbkxYeh9F+J6Wvyjha5jQgSSwoPeWJrdY93vsP2WRKUuNhDcN4LAx8ldjYnsSnIenzs1vi\r\n MbN9BU6Snjso/4AbFRn6EOYAcrT6NIJez5npXiSfrXwRnQsav3+Tt2PPkOAnbuINLp1he2iWdM\r\n 3GIqwL/gxquBnUzE9ufi4pTuoxOIfGwdhxe0b\r\nX-ZA-EXTRA:AXV9lVbbY75OLH01YiGMxCxz3W9AES6EAOe/oHfeL853NT6acH487gCbGKaHb3zf\r\n TajHSn+S8ATDvJpwT5u0deyou0o3BuZxwvumbxCk8UnwKoe7Rjr6sy1Eck0NOLy751b9HvcQNX\r\n ZvNgsPIujeAH5CPZLKZQf4pgyW3VoytZIU9uaerhsWz/F41I4o15EydAGc4fPT9vAa3AJ+6xrs\r\n 2LdkmiYOGraVKg/AD8YzMMaaXk83mjWwTsUt3FK+Jt34TXF0mkarcpWaoSPqs4M/OsecMMphcp\r\n HepMxDGZsZdW3SSthYuMmMXaOR5vdUsHuW4t7M5lncpK/eypH1kTSQUeNxn8/DnSfwrULCVgIf\r\n cBXnszT+EmFhcJquWpt5HnprrXKzAtw+dhYe\r\nX-ZA-KEY:AQHRMeWGNtp6+lbYXmcisS0p0CZrNxU1etx6+sCqVgEFWbdElcIkVj6puibSSLzCp5\r\n WxbYmV41vD+hY/CEC6ZgiNt6Us5F/q3TM=\r\nBEGIN:VEVENT\r\nUID:ev-1\r\nDTSTAMP:20240101T000000Z\r\nDTSTART;TZID=UTC:20240102T090000\r\nDTEND;TZID=UTC:20240102T100000\r\nX-ZA-SEALED:ASXUQYcUqKOkIr5Pq/fKPctZsCh9QwjwmTyXuEO1v5JiTfjPheR0T5ZehUtYa2y\r\n iak3QB3cWLszKSC23+7f0wdJ1LGu4PSTnVP5adKnuDjaysJ/5qEHj9ZKmzLNZJzfM1mnmRa/cP\r\n YRBvtoX98gEJmPvw3/ZFXHjmb+zgT9k+eSrQVT57JFLrdodaNEzgQYJNvFvPR0Ji1IvECnkTyZ\r\n 6GDHit5Zr4sb17/sErStpulIp53jKn8VyF1REY4JkTk9FC1VxzaumGTNNgvbX678QmfD+7T0iG\r\n KxaMm4g3n5mqjnb1Uotv9HmJq7J3qoSS/t6MbpymgFA+RDb7mxPCGfuWVEuTBjueKcKsE9Dr7s\r\n CSN5wDOSI4NaHExcCX0GwU0EAU/JFCtWSg7PU\r\nBEGIN:VALARM\r\nACTION:EMAIL\r\nTRIGGER:-PT5M\r\nX-ZA-SEALED:AZg5p93G9nSklvy/X8kA3NReFkhWSkLH3qBsONDiBBJ2AW9mEOafsgS4+GZQfVG\r\n eT5eOV0AkuyGeDfpgXXQe/O2ZHcC7xhqYvjxHMrOoktXbseNfGkT4dFbDH3Aj4ZnuCYzqVArtG\r\n 4PIHIjcjxgVMZEQimoyOM9Syae0QbDxJiK8v5MR4Yc9v1MUBz7HuZQMCe8L3g3YPCK5mXcfXbe\r\n Eb9pReUxgmF7RKy5rr29Kp64cQuI0i1ydwE5M/OdEMxGrk5MMw0kPd+hOFtgw45fDIYbOc6fH1\r\n xwxP5HJll2ucmiIPeHHkYYDCxtbO6uop1PM6GEDFpitIMZnisghtDX4IyHBZPHHhseD9+x9Zc6\r\n mLiXODQ52akC+fsfkoOET7j66Z3SK2Tr1eXBm\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    const RELEASED_EVENT_CK: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nX-ZA-SEALED:ATDpTap6CyzN6y6XBpKaJGZvv6lo6Ku7WY5V/xH73Z3oJvoIamFMvH5x39QiEnL\r\n ZhohLkfL1vY+tLFYsMep3g+WEEgTP8gyFRNS2b1Iq3a4rLjDxIggNKwHOytbN8RtzmZYSdni8+\r\n TXnnNn+QHYrMQRPWWKzo7lgNlx7SAQVZdWwh3poqbzazZwGBATVGqiChJKXuBU2h5jRPkYq76T\r\n u3pdsz1+8rC2K+T8hoGUYTfVlPLpesDh+u2hkGIMtq5EsmQhnuQ9TJMOTPZzCTwyuhkz7pQUsy\r\n xAJw/4YwltbdwJ7HAHEBWuQ9/EPBVR3eXENbkSk3bllNDE2VlGq1fvnHx7wqGKolE5oCyl+ORW\r\n Oz65f4WR1KQchLXSRewCS55TaZDXBUh9XKJw2\r\nX-ZA-EXTRA:AowSkw88K8vAPqXSOUI4ff20TB3f+b5qXtMFWR2Kns+HbkY5+dJxq7AMCQg30BcO\r\n prbRp9oqmzSx2gOxM2Gssu2yhN06gSV3jJ0qzpwA0Z/I2AUT/GcASUllBTamXjmLuZ0t7Gmx1N\r\n FI8cATJ4F+5HWPvwzs7L49HUnjJmlJqIKEjlYr8EcxDwI0ybRoiJbs13SI4CT2RZKryGgxzo7R\r\n m4T430UVwba4HNhsyNZI+8PDV68eg6+70XXU9Fp0yazXbg/eOsyaTAZ4BdC5rfgHm7UAZjx1BY\r\n N73GhDIg0j6UrhPTUQGjQhxLZhgPSGSFaxUE0IBrL0vqYm1d6ZzC6iaNcAU4szQmD2uuw0LwHl\r\n kCWsLgOx/x7RRBjjGRgkF9AXw6dPYOSY34xO\r\nX-ZA-KEY:AQMAAAAqAAAAAViRSUn6OZmy3MYGmTLoa5HKkWR/ySA6bepxmpXz3f0XOM6qo7osTe\r\n ru3KxklQ/+cozOyyRYP3tShjl0aGGT8b4vg4uFOOeHrQ==\r\nBEGIN:VEVENT\r\nUID:ev-1\r\nDTSTAMP:20240101T000000Z\r\nDTSTART;TZID=UTC:20240102T090000\r\nDTEND;TZID=UTC:20240102T100000\r\nX-ZA-SEALED:AVtumKtZic32DLLTbfbO+ObxsDtQDk/sVMNLoutWCNMzouAF3jRVNVWAbDXHE5/\r\n Y/N+XIiOc4oALdjZ3rJjbfKzrHxxI53GpwYb7t8RlqgqhmQgWmAl07GcrgUac7U9PnIzhZo9gj\r\n takPDXB/wwUlHN+KT3DcyGjkTMpjXwM7CJYrKPZQDQIHvKDXGUlc+zQXKmoQdnTJTw+hUny0Dc\r\n bmtoF4TBJMHLgIwxSKF+e77XTQ1JULiVuJ5CrhRy1ENjP7GkzvYARzi9hGnyv/JU8HQEjRH7Uz\r\n C+v7OkN9+9jmMwrLy/R0zdBmonEa2HJk214dQ/JF6ZDBhrElYwVR8WKgpTGMSOUt8J62MVsZ01\r\n XopjZvScxv6z6ZveLtFIbmkv9fdRnq9QTUO3K\r\nBEGIN:VALARM\r\nACTION:EMAIL\r\nTRIGGER:-PT5M\r\nX-ZA-SEALED:ATvbe2CwhOmf8poNwRD8uImro8OE7OsQhemhWmcnU72DHwC5Yd4KQEe+5cI1A0P\r\n HO4Nc/wEhwUekLkqu7IGSLY232h/jfxP2CWQVSRFLuW6PNFiufQZkjrOfVOybfJ0uOGhncka8o\r\n xmjtoQZSf9VdN3TDErv1eBWY13OERzipQOZMKhqzMgRyn3DY1lUo+pBrG/peguKtVMbNbBSl26\r\n +64kv02cruXmZzzhFJdF3px/89hiEayG2k0nE3E6DiNy+B8fBeYXnXBtHmFAwIXl2aOqcNIFN5\r\n Gbh/gePEecIoCkoAc62M1JlpLCkFIQ0AlHDyTxzW1p+sBfcbq7v52JmSZBPHgDGiV9hJJpk5qD\r\n RFgLMc9MIoU1i0u/ueS1GDYXI+SrpQDGdBlP6\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
 }

@@ -498,7 +498,9 @@ async fn case_thread_get_on_other_node(test: &TestServer, key: &Account) {
 async fn case_empty_account_after_mailbox_change(test: &TestServer, key: &Account) {
     println!("empty account with a trailing mailbox container record");
     let account_id = key.id().document_id();
-    assert_eq!(query(key, false).await.0, State::Initial);
+    let (bootstrap_state, initial_ids) = query(key, false).await;
+    let initial_item_state = exact(&bootstrap_state);
+    assert!(initial_ids.is_empty());
     let reply = key
         .jmap_method_call(
             "Mailbox/set",
@@ -506,29 +508,53 @@ async fn case_empty_account_after_mailbox_change(test: &TestServer, key: &Accoun
         )
         .await;
     let made = response(&reply, "Mailbox/set");
-    assert!(made["created"]["c"]["id"].is_string(), "{made}");
+    let mailbox_id = id(&made["created"]["c"]["id"]).document_id();
     let cache = test.server.get_cached_messages(account_id).await.unwrap();
-    assert_eq!(cache.emails.change_id, 0);
-    assert!(cache.last_change_id > 0);
+    assert_eq!(cache.emails.change_id, initial_item_state);
+    assert!(cache.last_change_id > initial_item_state);
     let log = range(test, key, SyncCollection::Email, 0, cache.last_change_id).await;
+    assert!(log.records.iter().any(|(id, entries)| {
+        *id == initial_item_state && entries.contains(&Change::InsertContainer(u64::from(INBOX_ID)))
+    }));
+    let (last_id, last_entries) = log.records.last().unwrap();
+    assert_eq!(*last_id, cache.last_change_id);
+    assert!(last_entries.contains(&Change::InsertContainer(u64::from(mailbox_id))));
     assert!(
         log.records
             .iter()
             .all(|(_, entries)| entries.iter().all(|change| !change.is_item_change()))
     );
 
-    for (method, args, list) in [
-        ("Email/get", json!({"accountId": key.id_string()}), "list"),
-        ("Email/query", query_args(key, false), "ids"),
+    for (method, args, list, (field, expected)) in [
+        (
+            "Email/get",
+            json!({"accountId": key.id_string()}),
+            "list",
+            ("state", bootstrap_state.clone()),
+        ),
+        (
+            "Email/query",
+            query_args(key, false),
+            "ids",
+            ("queryState", bootstrap_state.clone()),
+        ),
         (
             "Email/changes",
             json!({"accountId": key.id_string(), "sinceState": "n"}),
             "created",
+            ("newState", bootstrap_state),
         ),
-        ("Thread/get", json!({"accountId": key.id_string()}), "list"),
+        (
+            "Thread/get",
+            json!({"accountId": key.id_string()}),
+            "list",
+            ("state", State::new_exact(cache.last_change_id)),
+        ),
     ] {
         let reply = key.jmap_method_call(method, args).await;
-        assert_eq!(response(&reply, method)[list], json!([]));
+        let result = response(&reply, method);
+        assert_eq!(result[list], json!([]));
+        assert_eq!(state(result, field), expected, "{method}");
     }
     let reply = key
         .jmap_method_call("Mailbox/get", json!({"accountId": key.id_string()}))
@@ -754,6 +780,10 @@ async fn case_publication_counts_and_modseq(test: &TestServer, key: &Account) {
     let w_uid = row(witness);
     let d_uid = row(d.document_id());
     let witness_modseq = raw_end + 1;
+    // v1.2.3 serves only messages the session has announced (a delivery
+    // enters the selected view at its EXISTS, after the command that synced
+    // it), for every account: NOOP announces the witness first.
+    imap.send_ok("NOOP").await;
     imap.send(&format!("UID FETCH {w_uid} (UID FLAGS MODSEQ)"))
         .await;
     let original = imap.assert_read(Type::Tagged, ResponseType::Ok).await;

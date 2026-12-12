@@ -49,7 +49,10 @@ use registry::{
 };
 use serde_json::json;
 use smtp::queue::Status;
-use std::time::{Duration, Instant};
+use std::{
+    str::FromStr,
+    time::{Duration, Instant},
+};
 use store::write::{BatchBuilder, now};
 use types::{
     blob::{BlobClass, BlobId},
@@ -64,6 +67,9 @@ const PLAIN: &str = "plainmail1@example.com";
 const MIXED_KEY: &str = "keymail28@example.com";
 /// Its ordinary account, whose messages share the group's batch.
 const MIXED_PLAIN: &str = "plainmail23@example.com";
+/// `managed_rules_delivery`'s key account and its ordinary twin.
+const RULES_KEY: &str = "keymail76@example.com";
+const RULES_PLAIN: &str = "plainmail63@example.com";
 const SENDER: &str = "sender@example.com";
 /// The module's local delivery schedule: retries one second apart, so a
 /// temporary failure is retried while the test waits.
@@ -100,8 +106,9 @@ pub async fn test(test: &mut TestServer) {
         .create_user_account(MIXED_PLAIN, STRONG, "Plain mail", &[], user_permissions())
         .await;
     grouped_ingest_mixed_key_and_plain(test, &mixed_key, &mixed_plain).await;
+    let rules_key = managed_rules_delivery(test).await;
 
-    for account in [&key, &plain, &pending, &mixed_key, &mixed_plain] {
+    for account in [&key, &plain, &pending, &mixed_key, &mixed_plain, &rules_key] {
         test.destroy_all_mailboxes(account).await;
     }
     admin
@@ -339,8 +346,11 @@ async fn delivery_is_sealed_under_pk(test: &TestServer, id: u32) {
     assert_received_as(&raw, &message);
     let raw_headers = meta.raw_headers().unwrap();
     let meta = meta.unarchive().unwrap();
+    // v1.2.3 heads the delivered message with its Return-Path, then
+    // Delivered-To, for every account.
     assert!(
-        raw_headers.starts_with(format!("Delivered-To: {KEY}\r\n").as_bytes()),
+        raw_headers
+            .starts_with(format!("Return-Path: <{SENDER}>\r\nDelivered-To: {KEY}\r\n").as_bytes()),
         "{}",
         String::from_utf8_lossy(&raw_headers)
     );
@@ -628,6 +638,7 @@ async fn restore_is_refused(test: &TestServer, key_id: u32) {
         created_at: UTCDateTime::now(),
         archived_until: UTCDateTime::from_timestamp((now() + 3600) as i64),
         account_id: Id::from(key_id),
+        name: None,
         status: TaskStatus::now(),
     }));
     test.server.store().write_batch(&mut batch).await.unwrap();
@@ -794,4 +805,382 @@ async fn grouped_ingest_mixed_key_and_plain(test: &TestServer, key: &Account, pl
         !test.server.za_has_spam_samples(key_id).await.unwrap(),
         "the group trained a sample of the key account"
     );
+}
+
+/// The permissions of `managed_rules_delivery`'s accounts: the user role's,
+/// the managed rule and sender list objects, and forwarding (`redirect`).
+fn rule_permissions() -> Vec<registry::schema::enums::Permission> {
+    use registry::schema::enums::Permission;
+    let mut permissions = user_permissions();
+    permissions.extend([
+        Permission::SysMailRuleGet,
+        Permission::SysMailRuleCreate,
+        Permission::SysMailRuleUpdate,
+        Permission::SysMailRuleDestroy,
+        Permission::SysMailRuleQuery,
+        Permission::SysSafeSenderGet,
+        Permission::SysSafeSenderCreate,
+        Permission::SysSafeSenderDestroy,
+        Permission::SysSafeSenderQuery,
+        Permission::SysBlockedSenderGet,
+        Permission::SysBlockedSenderCreate,
+        Permission::SysBlockedSenderDestroy,
+        Permission::SysBlockedSenderQuery,
+        Permission::JmapSieveScriptCreate,
+        Permission::JmapSieveScriptUpdate,
+    ]);
+    permissions
+}
+
+/// One managed rule: `subject` contained in the Subject, then `actions`.
+fn subject_rule(
+    name: &str,
+    position: u64,
+    subject: &str,
+    actions: serde_json::Value,
+) -> serde_json::Value {
+    json!({
+        "name": name,
+        "isEnabled": true,
+        "position": position,
+        "conditions": {
+            "matchAll": { "0": { "@type": "Subject", "operator": "contains", "values": { subject: true } } }
+        },
+        "actions": actions,
+    })
+}
+
+/// `message_with` from `from`.
+fn message_from(from: &str, subject: &str, body: &str) -> String {
+    message_with(subject, body).replace(
+        "From: Sender <sender@example.org>",
+        &format!("From: <{from}>"),
+    )
+}
+
+/// The mailbox ids of every message of `account_id` whose subject holds
+/// `subject`, opened with `password` for a key account.
+async fn filed(
+    test: &TestServer,
+    account_id: u32,
+    sealed: bool,
+    subject: &str,
+) -> Vec<(u32, Vec<u32>, Vec<u8>)> {
+    let cache = test.server.get_cached_messages(account_id).await.unwrap();
+    let mut found = Vec::new();
+    for item in cache.emails.iter() {
+        let raw = if sealed {
+            assert_sealed(test, account_id, item.document_id(), WRAP_PK).await;
+            open_message(test, account_id, STRONG, item.document_id())
+                .await
+                .1
+        } else {
+            let row = stored_metadata(test, account_id, item.document_id()).await;
+            assert!(!row_is_stub(&row), "an ordinary message is not sealed");
+            stored_blob(test, &row.unarchive().unwrap().blob_hash()).await
+        };
+        if contains(&raw, &format!("Subject: {subject}")) {
+            let mut mailboxes = item
+                .mailboxes()
+                .iter()
+                .map(|m| m.mailbox_id)
+                .collect::<Vec<_>>();
+            mailboxes.sort_unstable();
+            found.push((item.document_id(), mailboxes, raw));
+        }
+    }
+    found
+}
+
+/// Design, "Delivery, rules and blobs" (the 1.2.3 upgrade): upstream's
+/// managed mail rules and safe/blocked sender lists run at logged-out
+/// delivery for a key account as for an ordinary one. A transaction to
+/// both is filed by each account's rule, a rule whose mailbox was destroyed
+/// falls back to the Inbox, a blocked sender lands in Junk, a message from
+/// the safe sender (not authenticated, so its entry adds nothing) lands in
+/// the Inbox, and a redirect reaches the ordinary target in the clear, the
+/// key account's copies sealed and byte-identical to the message as
+/// received. A key-only message filed by a rule leaves no copy of its
+/// content, the subject the rule matched included, anywhere in the store
+/// or its blobs once the queue is done and the blobs purged (rule and
+/// script state, errors, samples and search included); no event carries
+/// the content of it or of the key account's redirect, fallback and
+/// blocked-sender deliveries. The scan is validated by the ordinary copy
+/// of a mixed message, which it finds, and by a marker planted in a rule's
+/// name, which it finds in the stored rule state.
+async fn managed_rules_delivery(test: &mut TestServer) -> Account {
+    println!("managed_rules_delivery");
+    let admin = test.account("admin@example.com").clone();
+    let key = admin
+        .create_key_user_account(RULES_KEY, STRONG, "Rules key", &[], rule_permissions())
+        .await;
+    test.insert_account(key.clone());
+    let plain = admin
+        .create_user_account(RULES_PLAIN, STRONG, "Rules plain", &[], rule_permissions())
+        .await;
+    let key_id = key.id().document_id();
+    let plain_id = plain.id().document_id();
+    const PLANTED: &str = "planted-rule-marker";
+
+    // Each account's rules and sender lists.
+    let mut rules_mailbox = Vec::new();
+    for account in [&key, &plain] {
+        let client = account.jmap_client().await;
+        let rules = client
+            .mailbox_create("Rules", None::<String>, jmap_client::mailbox::Role::None)
+            .await
+            .unwrap()
+            .take_id();
+        let gone = client
+            .mailbox_create("Gone", None::<String>, jmap_client::mailbox::Role::None)
+            .await
+            .unwrap()
+            .take_id();
+        let mut objects = vec![
+            subject_rule(
+                "za-file",
+                0,
+                "rule-file",
+                json!({ "moveTo": { rules.as_str(): true }, "stopProcessing": true }),
+            ),
+            subject_rule(
+                "za-gone",
+                1,
+                "rule-gone",
+                json!({ "moveTo": { gone.as_str(): true } }),
+            ),
+        ];
+        if account.name() == RULES_KEY {
+            objects.push(subject_rule(
+                &format!("za-redirect {PLANTED}"),
+                2,
+                "rule-redirect",
+                json!({ "redirect": { "addresses": { RULES_PLAIN: true }, "keepCopy": true } }),
+            ));
+        }
+        let created = account
+            .registry_create_many(ObjectType::MailRule, objects.clone())
+            .await;
+        for i in 0..objects.len() {
+            created.created(i as u32);
+        }
+        account
+            .registry_create_many(
+                ObjectType::BlockedSender,
+                [json!({ "address": "blocked-sender@example.org" })],
+            )
+            .await
+            .created(0);
+        account
+            .registry_create_many(
+                ObjectType::SafeSender,
+                [json!({ "address": "safe-sender@example.org" })],
+            )
+            .await
+            .created(0);
+        client.mailbox_destroy(&gone, true).await.unwrap();
+        rules_mailbox.push(Id::from_str(&rules).unwrap().document_id());
+    }
+
+    // Mixed transactions, logged out: filed, fallen back, blocked.
+    let mixed = [
+        (
+            "rule-file mixed",
+            message_with("rule-file mixed", "rule-mixed-canary file"),
+        ),
+        (
+            "rule-gone mixed",
+            message_with("rule-gone mixed", "rule-mixed-canary gone"),
+        ),
+        (
+            "blocked mixed",
+            message_from(
+                "blocked-sender@example.org",
+                "blocked mixed",
+                "rule-mixed-canary blocked",
+            ),
+        ),
+    ];
+    for (_, message) in &mixed {
+        SmtpConnection::connect()
+            .await
+            .ingest(SENDER, &[RULES_KEY, RULES_PLAIN], message)
+            .await;
+        wait_for_delivery(test).await;
+    }
+    for (n, (account_id, sealed)) in [(key_id, true), (plain_id, false)].into_iter().enumerate() {
+        for ((subject, message), mailbox) in mixed.iter().zip([rules_mailbox[n], INBOX_ID, JUNK_ID])
+        {
+            let found = filed(test, account_id, sealed, subject).await;
+            assert_eq!(found.len(), 1, "{account_id}: {subject} delivered once");
+            assert_eq!(
+                found[0].1,
+                vec![mailbox],
+                "{account_id}: {subject}'s mailbox"
+            );
+            assert_received_as(&found[0].2, message);
+        }
+    }
+
+    // The safe sender, to both: not authenticated, so upstream's entry
+    // (which only adds `$notjunk` to an authenticated sender's message)
+    // changes nothing, and each account files it in its Inbox.
+    let safe = message_from(
+        "safe-sender@example.org",
+        "safe mixed",
+        "rule-mixed-canary safe",
+    );
+    SmtpConnection::connect()
+        .await
+        .ingest(SENDER, &[RULES_KEY, RULES_PLAIN], &safe)
+        .await;
+    wait_for_delivery(test).await;
+    for (account_id, sealed) in [(key_id, true), (plain_id, false)] {
+        let found = filed(test, account_id, sealed, "safe mixed").await;
+        assert_eq!(found.len(), 1, "{account_id}: the safe sender's message");
+        assert_eq!(found[0].1, vec![INBOX_ID], "{account_id}: its mailbox");
+        assert_received_as(&found[0].2, &safe);
+    }
+
+    // The key account's own deliveries, traced from here: no event carries
+    // the content of any of them.
+    const KEY_ONLY: &str = "rule-keyonly-canary";
+    const KEY_ONLY_SUBJECT: &str = "rule-keyonly-subject-canary";
+    let traced = super::Traced::start(trc::EventType::variants());
+
+    // A redirect: the key account keeps its sealed copy, the ordinary
+    // target receives the message in the clear.
+    let redirect = message_with(
+        "rule-redirect key-redirect-subject-canary",
+        "rule-redirect-canary",
+    );
+    deliver(test, SENDER, RULES_KEY, &redirect).await;
+    let kept = filed(test, key_id, true, "rule-redirect key").await;
+    assert_eq!(kept.len(), 1, "the key account keeps its copy");
+    assert_eq!(kept[0].1, vec![INBOX_ID]);
+    assert_received_as(&kept[0].2, &redirect);
+    let redirected = filed(test, plain_id, false, "rule-redirect key").await;
+    assert_eq!(
+        redirected.len(),
+        1,
+        "the redirect reaches the ordinary target once"
+    );
+    assert!(contains(&redirected[0].2, "rule-redirect-canary"));
+
+    // The fallback and the blocked sender, key-only.
+    let gone = message_with("rule-gone key-gone-subject-canary", "key-gone-canary");
+    deliver(test, SENDER, RULES_KEY, &gone).await;
+    let found = filed(test, key_id, true, "rule-gone key-gone-subject-canary").await;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].1, vec![INBOX_ID], "the key-only fallback");
+    let blocked = message_from(
+        "blocked-sender@example.org",
+        "blocked key-blocked-subject-canary",
+        "key-blocked-canary",
+    );
+    deliver(test, SENDER, RULES_KEY, &blocked).await;
+    let found = filed(test, key_id, true, "blocked key-blocked-subject-canary").await;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].1, vec![JUNK_ID], "the key-only blocked sender");
+
+    // A key-only message filed by a rule, a canary of its own in the subject
+    // after the rule's keyword.
+    let samples = spam_samples(test).await;
+    let key_only = message_with(
+        &format!("rule-file {KEY_ONLY_SUBJECT}"),
+        &format!("{KEY_ONLY} body"),
+    );
+    deliver(test, SENDER, RULES_KEY, &key_only).await;
+    let events = traced.finish().await;
+    let found = filed(test, key_id, true, &format!("rule-file {KEY_ONLY_SUBJECT}")).await;
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0].1,
+        vec![rules_mailbox[0]],
+        "the key-only message is filed"
+    );
+    assert_received_as(&found[0].2, &key_only);
+    for event in &events {
+        for canary in [
+            KEY_ONLY,
+            KEY_ONLY_SUBJECT,
+            "key-redirect-subject-canary",
+            "rule-redirect-canary",
+            "key-gone-subject-canary",
+            "key-gone-canary",
+            "key-blocked-subject-canary",
+            "key-blocked-canary",
+        ] {
+            assert!(
+                !event.text.contains(canary),
+                "{:?} carries a key-only delivery's content ({canary})",
+                event.typ
+            );
+        }
+    }
+    assert_eq!(
+        spam_samples(test).await,
+        samples,
+        "no sample for the key-only message"
+    );
+
+    // The queue is done, its copies purged: the key-only content is nowhere
+    // in the store or the blobs; the scan finds the ordinary copy of a mixed
+    // message and the marker planted in a rule's name.
+    assert!(
+        test.read_queued_messages().await.is_empty(),
+        "no queue retention once delivery completes"
+    );
+    crate::za::leak::purge_blobs(test).await;
+    let hits = crate::za::leak::secret_hits(
+        test,
+        &[
+            KEY_ONLY.as_bytes(),
+            b"rule-mixed-canary",
+            PLANTED.as_bytes(),
+            KEY_ONLY_SUBJECT.as_bytes(),
+        ],
+    )
+    .await;
+    let found = |i: usize| hits.iter().filter(|(_, _, n)| *n == i).count();
+    assert_eq!(
+        found(0),
+        0,
+        "the key-only message's content is stored somewhere: {:?}",
+        hits.iter()
+            .filter(|(_, _, n)| *n == 0)
+            .map(|(subspace, _, _)| subspace)
+            .collect::<Vec<_>>()
+    );
+    assert!(found(1) > 0, "control: the scan finds the ordinary copy");
+    assert!(
+        found(2) > 0,
+        "control: the scan finds the planted rule marker"
+    );
+    assert_eq!(
+        found(3),
+        0,
+        "the subject the key-only message's rule matched is stored somewhere: {:?}",
+        hits.iter()
+            .filter(|(_, _, n)| *n == 3)
+            .map(|(subspace, _, _)| subspace)
+            .collect::<Vec<_>>()
+    );
+
+    for account in [&key, &plain] {
+        for object in [
+            ObjectType::MailRule,
+            ObjectType::BlockedSender,
+            ObjectType::SafeSender,
+        ] {
+            account.registry_destroy_all(object).await;
+        }
+    }
+    // The managed Sieve script (document 0) outlives its last rule, so the
+    // ordinary account goes; the key account goes with the suite's key
+    // accounts.
+    test.destroy_all_mailboxes(&plain).await;
+    admin.destroy_account(plain).await;
+    test.wait_for_tasks().await;
+    key
 }

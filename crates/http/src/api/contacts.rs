@@ -770,7 +770,7 @@ async fn za_redeliver_entry(
             // iMIP spec 5.5: redelivery is a key-recipient mechanism.
             true,
             policy,
-            lease.as_ref().map(|lease| lease.lease()),
+            lease.as_ref().map(|lease| lease.lease().into()),
             None,
         )
         .await

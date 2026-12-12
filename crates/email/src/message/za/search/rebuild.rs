@@ -10,6 +10,7 @@ use common::{
     za::search::{
         ZaSearchConfig,
         cache::LoadedIndex,
+        error::LossClass,
         load::{ContentLoss, MapLoss},
         seal::za_search_key,
         trace::{ZA_SEARCH_LOST, ZA_SEARCH_REBUILD},
@@ -24,8 +25,8 @@ use store::{
     za_search::{
         Checkpoint, ZaSearchKey,
         manifest::{
-            ContentCursor, ContentTo, Inventory, Manifest, ManifestFill, ManifestValue,
-            ManifestWrite, RebuildCursor, ReconciliationMarker, manifest_assertion,
+            ContentCursor, ContentTo, Inventory, Manifest, ManifestError, ManifestFill,
+            ManifestValue, ManifestWrite, RebuildCursor, ReconciliationMarker, manifest_assertion,
         },
         thread::RevisionRow,
     },
@@ -220,6 +221,15 @@ pub(super) async fn observe_present(
     Ok((state == durable_state().await?).then_some(Present { state, documents }))
 }
 
+fn stale_inventory(raw: Option<&[u8]>, key: &ZaSearchKey) -> trc::Result<Manifest> {
+    raw.and_then(|bytes| ManifestValue::decode_stale(bytes, key).ok())
+        .ok_or_else(|| {
+            StoreEvent::UnexpectedError
+                .into_err()
+                .details("Search recovery has no stale manifest input")
+        })
+}
+
 fn rebuild_manifest(old: Option<&Manifest>, state: u64, highest: Option<u32>) -> Manifest {
     let revision = old.map_or(1, |manifest| manifest.revision + 1);
     let indexed_to = Checkpoint {
@@ -379,6 +389,13 @@ impl ZaSearchRebuild for Server {
                         .into_err()
                         .details("Search recovery has no failed thread input"));
                 }
+                // An index of an earlier manifest version: rebuilt whole at a
+                // fresh epoch, its inventory re-authenticated for the unlink.
+                Some(Err(ManifestError::StaleVersion(_)))
+                    if loss.class() == LossClass::ManifestStaleVersion =>
+                {
+                    Some(stale_inventory(raw, &key)?)
+                }
                 _ => None,
             };
             let mut batch = principal_batch(account_id, raw);
@@ -477,7 +494,7 @@ impl ZaSearchRebuild for Server {
             Source = source
         );
         #[cfg(feature = "test_mode")]
-        if loss.raw().is_none() {
+        if loss.raw().is_none() || loss.class() == LossClass::ManifestStaleVersion {
             common::za::test_hooks::search_rebuild_create_pause_point(account_id).await;
         }
         match self.commit_batch(batch).await {

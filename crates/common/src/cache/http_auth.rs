@@ -34,7 +34,7 @@ pub struct HttpAuthKeyHasher(u64);
 #[derive(Debug, Default)]
 pub struct GrantRevocations(AtomicU64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RevocationEpoch(u64);
 
 impl HttpAuthEntries {
@@ -93,6 +93,26 @@ impl HttpAuthEntries {
 
     fn clear(&self) {
         self.entries.clear();
+    }
+}
+
+impl HttpAuthEntries {
+    /// Zero-access fork (task 5 fix wave, review R2): stages the HTTP half
+    /// of a keyed fill that holds no grant scope, without the grant fence
+    /// of `GrantRevocations::insert`; the fill's per-account epoch fences
+    /// it instead.
+    #[inline]
+    pub fn za_stage(&self, lookup: &str, entry: HttpAuthCache) {
+        self.insert(self.key(lookup), entry);
+    }
+}
+
+impl RevocationEpoch {
+    /// Zero-access fork (upgrade design, Task 5 wave B): the epoch's value,
+    /// part of a keyed HTTP fill's lookup key.
+    #[inline]
+    pub fn za_value(self) -> u64 {
+        self.0
     }
 }
 

@@ -460,16 +460,19 @@ pub async fn test_data_check(test: &mut TestServer) {
         .default_calendar_name
         .clone()
         .expect("test server configures a default calendar");
-    let default_display = format!(
-        "{} ({})",
-        test.server
-            .core
-            .groupware
-            .default_calendar_display_name
-            .as_deref()
-            .unwrap_or(default_name.as_str()),
-        "key6@example.com"
-    );
+    // `create_default_calendar`'s display name (v1.2.3: the template with
+    // `{account}` replaced).
+    let default_display = test
+        .server
+        .core
+        .groupware
+        .default_calendar_display_name
+        .as_deref()
+        .unwrap_or(default_name.as_str())
+        .replace(
+            common::config::groupware::DISPLAY_NAME_ACCOUNT,
+            "key6@example.com",
+        );
 
     // 1. Renamed default calendar: user data, refused.
     insert_default_calendar(

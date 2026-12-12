@@ -11,16 +11,18 @@ use crate::registry::{
         account::account_set,
         action::action_set,
         bootstrap::bootstrap_set,
+        calendar_settings::calendar_settings_set,
         cluster::{validate_coordinator, validate_in_memory_store},
         dkim::validate_dkim_signature,
         domain::{validate_dns_server, validate_domain},
         external_public_key::ExternalPublicKeyManagement,
         index_queue::index_queue_status_set,
         map_bootstrap_error,
+        masked_email::validate_masked_email,
         oauth_client::validate_oauth_client_object,
         principal::{
-            AccountUpdate, schedule_account_destruction, validate_account, validate_account_access,
-            validate_role,
+            AccountUpdate, ResourceDelegates, apply_resource_delegates,
+            schedule_account_destruction, validate_account, validate_account_access, validate_role,
         },
         public_key::PublicKeyManagement,
         queued_message::queued_message_set,
@@ -29,7 +31,10 @@ use crate::registry::{
         spam_sample::spam_sample_set,
         symmetric_key::validate_symmetric_key,
         task::task_set,
-        tls::{validate_acme_directory, validate_acme_provider, validate_certificate},
+        tls::{
+            validate_acme_directory, validate_acme_provider, validate_certificate,
+            validate_listener_tls, validate_tls_settings,
+        },
     },
 };
 use common::{
@@ -39,27 +44,28 @@ use common::{
     expr::if_block::BootstrapExprExt,
     manager::{app_client::validate_url_prefix, application::WebApplicationManager},
 };
+use email::sieve::rules::SenderListKind;
 use http_proto::HttpSessionData;
 use jmap_proto::{
     error::set::{SetError, SetErrorType},
     method::set::{SetRequest, SetResponse},
     object::registry::Registry,
     references::resolve::ResolveCreatedReference,
-    request::{IntoValid, MaybeInvalid},
+    request::MaybeInvalid,
 };
 use jmap_tools::{JsonPointer, JsonPointerItem, Key};
 use registry::{
     jmap::{JmapValue, JsonPointerPatch, MaybeUnpatched, RegistryValue},
     schema::{
-        enums::Permission,
+        enums::{DnsRecordType, Permission},
         prelude::{OBJ_FILTER_ACCOUNT, OBJ_SINGLETON, Object, ObjectInner, ObjectType, Property},
         structs::{
-            Account, Certificate, DkimSignature, DnsServer, Domain, ExternalPublicKey, KeySource,
-            PublicKey, Role, SymmetricKey, Task, TaskExternalPublicKeyMaintenance, TaskStatus,
-            UserAccount,
+            Account, Certificate, Directory, DkimSignature, DnsManagement, DnsServer, Domain,
+            ExternalPublicKey, KeySource, MtaRoute, PublicKey, Role, SymmetricKey, Task,
+            TaskDnsManagement, TaskExternalPublicKeyMaintenance, TaskStatus, UserAccount,
         },
     },
-    types::id::ObjectId,
+    types::{id::ObjectId, map::Map},
 };
 use services::task_manager::reconcile::schedule_replacing;
 use services::task_manager::tasks::rebuild_shares::RevokeAccountGrants;
@@ -72,7 +78,7 @@ use store::{
     write::BatchBuilder,
 };
 use trc::AddContext;
-use types::id::Id;
+use types::{collection::Collection, field::PrincipalField, id::Id};
 use utils::{map::vec_map::VecMap, outbound::OutboundPolicy};
 // SPDX-SnippetBegin
 // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
@@ -85,7 +91,7 @@ use crate::registry::mapping::{
 #[cfg(feature = "enterprise")]
 use registry::schema::{
     prelude::OBJ_FILTER_TENANT,
-    structs::{Directory, Permissions, Tenant},
+    structs::{Permissions, Tenant},
 };
 // SPDX-SnippetEnd
 
@@ -195,6 +201,8 @@ async fn registry_object_set(
 
     // Process modifications
     let mut cache_invalidator = CacheInvalidationBuilder::default();
+    let mut resource_delegates = Vec::new();
+    let mut republish_mx = false;
     'outer: for (modification, mut value, mut new_object) in modifications {
         // Initial validations
         let is_create = matches!(modification, Modification::Create { .. });
@@ -291,6 +299,17 @@ async fn registry_object_set(
             }
         }
 
+        let masked_owner = masked_email_owner(match &modification {
+            Modification::Create { .. } => &new_object,
+            Modification::Update { object, .. } => object,
+        });
+        if let Some(owner_id) = masked_owner
+            && server.za_is_protected_account(owner_id).await?
+        {
+            set.failed(modification, masked_email_forbidden());
+            continue;
+        }
+
         // Validate objects
         let mut tasks = Vec::new();
         // SPDX-SnippetBegin
@@ -375,22 +394,11 @@ async fn registry_object_set(
                 }
             }
             ObjectInner::Role(role) => {
-                validate_role(access_token, role, modification.as_role()).await?
+                validate_role(server, access_token, role, modification.as_role()).await?
             }
-            // SPDX-SnippetBegin
-            // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
-            // SPDX-License-Identifier: LicenseRef-SEL
-            #[cfg(feature = "enterprise")]
             ObjectInner::MaskedEmail(masked_email) => {
-                crate::registry::mapping::masked_email::validate_masked_email(
-                    &set,
-                    masked_email,
-                    is_create,
-                    unpatched_properties,
-                )
-                .await?
+                validate_masked_email(&set, masked_email, is_create, unpatched_properties).await?
             }
-            // SPDX-SnippetEnd
             ObjectInner::PublicKey(key) => {
                 server
                     .validate_public_key(set.account_id, key, modification.as_public_key())
@@ -455,6 +463,10 @@ async fn registry_object_set(
                     .with_description("Only a superuser can save a trusted directory"))
             }
             // SPDX-SnippetEnd
+            ObjectInner::Directory(directory) => match directory.as_ref() {
+                Directory::Ldap(ldap) => validate_tls_settings(&ldap.tls_settings).await,
+                _ => Ok(ObjectResponse::default()),
+            },
             ObjectInner::DnsServer(dns) => {
                 validate_dns_server(&set, dns, modification.as_dns_server(), outbound_policy)
                     .await?
@@ -488,6 +500,11 @@ async fn registry_object_set(
             ObjectInner::Certificate(cert) => {
                 validate_certificate(cert, modification.as_certificate()).await?
             }
+            ObjectInner::NetworkListener(listener) => validate_listener_tls(listener).await,
+            ObjectInner::MtaRoute(route) => match route.as_ref() {
+                MtaRoute::Relay(relay) => validate_tls_settings(&relay.tls_settings).await,
+                _ => Ok(ObjectResponse::default()),
+            },
             ObjectInner::SieveUserScript(script) => {
                 validate_sieve_script(
                     set.server,
@@ -536,40 +553,28 @@ async fn registry_object_set(
         }
 
         // Save object
-        let result = match &modification {
+        let write = match &modification {
             Modification::Create { client_id, object } => {
                 if let Some(object) = object {
                     if object.inner != new_object.inner {
-                        server
-                            .registry()
-                            .write(RegistryWrite::update(Id::singleton(), &new_object, object))
-                            .await?
+                        RegistryWrite::update(Id::singleton(), &new_object, object)
                     } else {
                         set.response.created(client_id.to_string(), Id::singleton());
                         continue;
                     }
                 } else {
-                    server
-                        .registry()
-                        .write(RegistryWrite::Insert {
-                            object: &new_object,
-                            id: response.id,
-                        })
-                        .await?
+                    RegistryWrite::Insert {
+                        object: &new_object,
+                        id: response.id,
+                    }
                 }
             }
             Modification::Update { id, object } => {
                 if object.inner != new_object.inner {
                     if !(is_singleton && object.revision == 0) {
-                        server
-                            .registry()
-                            .write(RegistryWrite::update(*id, &new_object, object))
-                            .await?
+                        RegistryWrite::update(*id, &new_object, object)
                     } else {
-                        server
-                            .registry()
-                            .write(RegistryWrite::insert(&new_object))
-                            .await?
+                        RegistryWrite::insert(&new_object)
                     }
                 } else {
                     set.response.updated.append(*id, None);
@@ -577,10 +582,28 @@ async fn registry_object_set(
                 }
             }
         };
+        let result = match save_registry_object(server, write, masked_owner).await? {
+            Ok(result) => result,
+            Err(err) => {
+                set.failed(modification, err);
+                continue;
+            }
+        };
 
         let object_id = match (modification, result) {
             (Modification::Update { id, object }, RegistryWriteResult::Success(_)) => {
                 cache_invalidator.process_update(id, &object, &new_object);
+                if let (ObjectInner::SystemSettings(old), ObjectInner::SystemSettings(new)) =
+                    (&object.inner, &new_object.inner)
+                    && old.mail_exchangers != new.mail_exchangers
+                {
+                    republish_mx = true;
+                }
+                if let ObjectInner::Account(updated) = &new_object.inner
+                    && let Some(delegates) = ResourceDelegates::reconcile(id, updated)
+                {
+                    resource_delegates.push(delegates);
+                }
                 if let (ObjectInner::Application(previous), ObjectInner::Application(updated)) =
                     (&object.inner, &new_object.inner)
                     && previous.resource_url != updated.resource_url
@@ -600,6 +623,11 @@ async fn registry_object_set(
             }
             (Modification::Create { client_id, .. }, RegistryWriteResult::Success(id)) => {
                 cache_invalidator.process_create(&new_object);
+                if let ObjectInner::Account(created) = &new_object.inner
+                    && let Some(delegates) = ResourceDelegates::reconcile(id, created)
+                {
+                    resource_delegates.push(delegates);
+                }
                 response.object.insert(Property::Id, RegistryValue::Id(id));
                 set.response
                     .created
@@ -637,18 +665,11 @@ async fn registry_object_set(
         }
     }
 
-    // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
-    // SPDX-License-Identifier: LicenseRef-SEL
-    #[cfg(feature = "enterprise")]
     const ACCOUNT_ORPHAN_TYPES: &[ObjectType] = &[
         ObjectType::PublicKey,
         ObjectType::MaskedEmail,
         ObjectType::OAuthGrant,
     ];
-    // SPDX-SnippetEnd
-    #[cfg(not(feature = "enterprise"))]
-    const ACCOUNT_ORPHAN_TYPES: &[ObjectType] = &[ObjectType::PublicKey, ObjectType::OAuthGrant];
 
     // Process destroy
     for id in set.destroy.drain(..) {
@@ -680,19 +701,33 @@ async fn registry_object_set(
                 continue;
             }
 
-            match server
-                .registry()
-                .write(RegistryWrite::Delete {
-                    object_id,
-                    object: Some(&object),
-                    allowed_orphan_types: if object_type == ObjectType::Account {
-                        ACCOUNT_ORPHAN_TYPES
-                    } else {
-                        &[]
-                    },
-                })
-                .await?
+            let masked_owner = masked_email_owner(&object);
+            if let Some(owner_id) = masked_owner
+                && server.za_is_protected_account(owner_id).await?
             {
+                set.response
+                    .not_destroyed
+                    .append(id, masked_email_forbidden());
+                continue;
+            }
+
+            let write = RegistryWrite::Delete {
+                object_id,
+                object: Some(&object),
+                allowed_orphan_types: if object_type == ObjectType::Account {
+                    ACCOUNT_ORPHAN_TYPES
+                } else {
+                    &[]
+                },
+            };
+            let result = match save_registry_object(server, write, masked_owner).await? {
+                Ok(result) => result,
+                Err(err) => {
+                    set.response.not_destroyed.append(id, err);
+                    continue;
+                }
+            };
+            match result {
                 RegistryWriteResult::Success(_) => {
                     if let ObjectInner::Account(account) = &object.inner {
                         for sharee_id in server
@@ -729,7 +764,98 @@ async fn registry_object_set(
     // Finalize cache invalidation
     server.invalidate_caches(cache_invalidator).await?;
 
+    if republish_mx && let Err(err) = schedule_mx_republish(server).await {
+        trc::error!(err.details("Failed to schedule MX DNS republish"));
+    }
+
+    for delegates in &resource_delegates {
+        if let Err(err) = apply_resource_delegates(server, access_token, delegates).await {
+            trc::error!(
+                err.account_id(delegates.resource_id())
+                    .details("Failed to apply resource delegates")
+                    .caused_by(trc::location!())
+            );
+        }
+    }
+
     Ok(set.into_response())
+}
+
+fn masked_email_owner(object: &Object) -> Option<u32> {
+    match &object.inner {
+        ObjectInner::MaskedEmail(masked) => Some(masked.account_id.document_id()),
+        _ => None,
+    }
+}
+
+fn masked_email_forbidden() -> SetError<Property> {
+    SetError::forbidden()
+        .with_description("Masked addresses are unavailable for zero-access accounts.")
+}
+
+async fn save_registry_object(
+    server: &Server,
+    write: RegistryWrite<'_>,
+    masked_owner: Option<u32>,
+) -> trc::Result<Result<RegistryWriteResult, SetError<Property>>> {
+    let registry = server.registry();
+    let Some(owner_id) = masked_owner else {
+        return registry.write(write).await.map(Ok);
+    };
+
+    let vault_absence = (
+        owner_id,
+        Collection::Principal,
+        0,
+        PrincipalField::ZeroAccessVault.into(),
+    );
+    #[cfg(feature = "test_mode")]
+    common::za::test_hooks::masked_registry_commit_pause_point(owner_id).await;
+    match registry.write_fenced(write, &vault_absence).await {
+        Err(err)
+            if err.is_assertion_failure() && server.za_is_protected_account(owner_id).await? =>
+        {
+            Ok(Err(masked_email_forbidden()))
+        }
+        result => result.map(Ok),
+    }
+}
+
+async fn schedule_mx_republish(server: &Server) -> trc::Result<()> {
+    let domains = server
+        .registry()
+        .list::<Domain>()
+        .await
+        .caused_by(trc::location!())?;
+    let mut batch = BatchBuilder::new();
+    for domain in domains {
+        let DnsManagement::Automatic(props) = &domain.object.dns_management else {
+            continue;
+        };
+        let update_records = [DnsRecordType::Mx, DnsRecordType::Spf, DnsRecordType::Tlsa]
+            .into_iter()
+            .filter(|record| props.publish_records.contains(record))
+            .collect::<Vec<_>>();
+        if update_records.is_empty() {
+            continue;
+        }
+        schedule_replacing(
+            server,
+            &mut batch,
+            Task::DnsManagement(TaskDnsManagement {
+                domain_id: domain.id.id(),
+                update_records: Map::new(update_records),
+                on_success_renew_certificate: false,
+                status: TaskStatus::now(),
+            }),
+        )
+        .await?;
+        batch.commit_point();
+    }
+    if !batch.is_empty() {
+        server.commit_batch(batch).await?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -781,7 +907,7 @@ impl RegistrySet for Server {
         let create = request.unwrap_create();
 
         // Initial destroy validation for singletons
-        let mut destroy = request.unwrap_destroy().into_valid().collect::<Vec<_>>();
+        let mut destroy = response.collect_will_destroy(request.unwrap_destroy());
         if is_singleton && !destroy.is_empty() {
             response.not_destroyed.extend(
                 destroy
@@ -793,8 +919,15 @@ impl RegistrySet for Server {
         // Update validation for willDestroy
         let update = request
             .unwrap_update()
-            .into_valid()
+            .into_iter()
             .filter_map(|(id, value)| {
+                let id = match id {
+                    MaybeInvalid::Value(id) => id,
+                    invalid => {
+                        response.not_updated.append(invalid, SetError::not_found());
+                        return None;
+                    }
+                };
                 if is_singleton {
                     if id.is_singleton() {
                         Some((id, value))
@@ -884,6 +1017,7 @@ impl RegistrySet for Server {
             | ObjectType::TaskManager
             | ObjectType::TlsReportSettings
             | ObjectType::WebDav
+            | ObjectType::Exchange
             | ObjectType::DsnReportSettings
             | ObjectType::AcmeProvider
             | ObjectType::AllowedIp
@@ -925,7 +1059,8 @@ impl RegistrySet for Server {
             | ObjectType::OAuthClient
             | ObjectType::OAuthGrant
             | ObjectType::Role
-            | ObjectType::Domain => registry_object_set(set).await,
+            | ObjectType::Domain
+            | ObjectType::MaskedEmail => registry_object_set(set).await,
             // SPDX-SnippetBegin
             // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
             // SPDX-License-Identifier: LicenseRef-SEL
@@ -936,8 +1071,7 @@ impl RegistrySet for Server {
             | ObjectType::MetricsStore
             | ObjectType::SpamAi
             | ObjectType::TracingStore
-            | ObjectType::Tenant
-            | ObjectType::MaskedEmail => registry_object_set(set).await,
+            | ObjectType::Tenant => registry_object_set(set).await,
             // SPDX-SnippetEnd
             ObjectType::ArfExternalReport
             | ObjectType::DmarcExternalReport
@@ -957,10 +1091,15 @@ impl RegistrySet for Server {
                 spam_sample_set(set).await.map(|set| set.into_response())
             }
 
+            ObjectType::CalendarSettings => calendar_settings_set(set)
+                .await
+                .map(|set| set.into_response()),
+
             ObjectType::AccountSettings
             | ObjectType::ApiKey
             | ObjectType::AccountPassword
-            | ObjectType::AppPassword => account_set(set).await.map(|set| set.into_response()),
+            | ObjectType::AppPassword
+            | ObjectType::Passkey => account_set(set).await.map(|set| set.into_response()),
 
             ObjectType::QueuedMessage => {
                 queued_message_set(set).await.map(|set| set.into_response())
@@ -971,6 +1110,22 @@ impl RegistrySet for Server {
                 .map(|set| set.into_response()),
 
             ObjectType::Task => task_set(set).await.map(|set| set.into_response()),
+
+            ObjectType::MailRule => super::mapping::mail_rule::mail_rule_set(set)
+                .await
+                .map(|set| set.into_response()),
+
+            ObjectType::BlockedSender => {
+                super::mapping::sender_list::sender_list_set(set, SenderListKind::Blocked)
+                    .await
+                    .map(|set| set.into_response())
+            }
+
+            ObjectType::SafeSender => {
+                super::mapping::sender_list::sender_list_set(set, SenderListKind::Safe)
+                    .await
+                    .map(|set| set.into_response())
+            }
 
             ObjectType::Action => action_set(set).await.map(|set| set.into_response()),
 
@@ -1078,7 +1233,7 @@ impl Modification {
             Modification::Update { object, .. } => match &object.inner {
                 ObjectInner::Account(account) => match account.as_ref() {
                     Account::User(account) => Some(account),
-                    Account::Group(_) => None,
+                    Account::Group(_) | Account::Resource(_) => None,
                 },
                 _ => None,
             },

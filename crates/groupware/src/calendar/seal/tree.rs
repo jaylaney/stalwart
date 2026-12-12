@@ -791,4 +791,54 @@ mod tests {
             Err(SealError::Aead)
         );
     }
+
+    const RELEASED_DEK: [u8; 32] = [0x6B; 32];
+
+    /// The 1.2.3 upgrade's persisted-encoding check of the calcard archived
+    /// entry and parameter types inside a sealed bundle: the Apple event as the
+    /// released fork (fork-v0.4.0-beta.1, `adb417777`) sealed it (captured by
+    /// running the released code; the nonces are random) unseals at HEAD to the
+    /// original tree, and each bundle's plaintext (the `Removals` archive) is
+    /// byte for byte what HEAD archives for the same removals.
+    #[test]
+    fn released_sealed_tree_unseals() {
+        let dek = Secret::from_bytes(RELEASED_DEK);
+        let released = parse(RELEASED_SEALED_APPLE);
+        let mut fresh = parse(APPLE);
+        seal_tree(&mut fresh, &dek, 7, "uid-1");
+        let mut bundles = 0;
+        for (index, (old, new)) in released
+            .components
+            .iter()
+            .zip(fresh.components.iter())
+            .enumerate()
+        {
+            let carrier = |component: &ICalendarComponent| {
+                component
+                    .entries
+                    .last()
+                    .filter(|entry| is_carrier(entry, SEALED_PROP))
+                    .and_then(entry_text)
+                    .map(str::to_string)
+            };
+            let (Some(old), Some(new)) = (carrier(old), carrier(new)) else {
+                assert_eq!(carrier(old).is_some(), carrier(new).is_some(), "{index}");
+                continue;
+            };
+            let aad = tree_aad(7, "uid-1", index);
+            let old = open_bytes(&dek, &aad, &old).unwrap();
+            let new = open_bytes(&dek, &aad, &new).unwrap();
+            assert_eq!(old.as_slice(), new.as_slice(), "component {index}");
+            let removals = decode_archive::<Removals>(&old).unwrap();
+            assert!(!removals.entries.is_empty() || !removals.params.is_empty());
+            bundles += 1;
+        }
+        assert!(bundles >= 2, "the event and its alarm carry bundles");
+        let mut unsealed = released.clone();
+        unseal_tree(&mut unsealed, &dek, 7, "uid-1").unwrap();
+        assert_eq!(unsealed, parse(APPLE));
+        assert_eq!(unsealed.to_string(), parse(APPLE).to_string());
+    }
+
+    const RELEASED_SEALED_APPLE: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Apple Inc.//macOS 14.0//EN\r\nCALSCALE:GREGORIAN\r\nBEGIN:VTIMEZONE\r\nTZID:Europe/Berlin\r\nBEGIN:DAYLIGHT\r\nTZOFFSETFROM:+0100\r\nRRULE:FREQ=YEARLY;BYDAY=-1SU;BYMONTH=3\r\nDTSTART:19810329T020000\r\nTZOFFSETTO:+0200\r\nX-ZA-SEALED:ASOI8uNK0Wk5KTKin4Ao7YcLc8O+gkQIGrRv546C6bhDvIsLcdParpIMygXVY0W\r\n cGdvzqIJnEX7h5fNW6J5Y2FUWhpXsztT1vP84rt+DOHL8zSVQEUAFI4FOSctlWNYWy2MzHpFL4\r\n jxow5EzkSiht15Eakps6yXq63nygK1D1tYZwKEcu5H4eKRIc28jpB30EAG8LNthMVU2yg7JnGu\r\n JVrXvy/0Fmme1U7wjctcqvaqmvyxxkHkWbGnt76jPbgD4MI7X34UHd8Jaw9KYlJvTYxyJyIpQf\r\n ysrHET1FLDe9n1tbc3Apju7eoSfnyaR9pOVX4dWg9VFaAMlmhOZ6AjD9HszO4iDwk7qJdxwGR4\r\n AwsAGtPa60xh6S5XetHd4VTw2HFp1ASttohdv\r\nEND:DAYLIGHT\r\nBEGIN:STANDARD\r\nTZOFFSETFROM:+0200\r\nRRULE:FREQ=YEARLY;BYDAY=-1SU;BYMONTH=10\r\nDTSTART:19961027T030000\r\nTZOFFSETTO:+0100\r\nX-ZA-SEALED:AQlUR7x91sEpvkVP0V16PhjczEGaOwVsbU3IvHNJjpMkzsxKYs4GIwWGGc8UJQC\r\n KqN0Bk0cGAQ70/X4mhoiAk4IHeypagNKc3swg7AJy3RQE2imx1mowpeFULrpPEM/BrZo0Q6HyC\r\n f1om9SiaI9R0pIY97WpuzxNBZ7HDgkNEtUGpXRZawAnkth2nx1q4tyDenhDuUcHRuVmx+PBBis\r\n 8qgYhpxL9beqLmq2UVJXwxqvTypASsFA59iztD+OtXuBcg7LDdKypqdweehbDJGczUrTIL585f\r\n BKOCVYQxFildWux9hLEj4W2eO8IYOnEb6gidrzRVf5nUECkPdHju5hsBgbn5M9tIxM4+1HEFJx\r\n w3g8wiL3XS7tUK4c6RON/xIz/KrW4R5Hn6DZC\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nCREATED:20240101T100000Z\r\nUID:1A2B3C4D-APPLE\r\nDTEND;TZID=Europe/Berlin:20240115T110000\r\nTRANSP:OPAQUE\r\nLAST-MODIFIED:20240101T100000Z\r\nDTSTAMP:20240101T100000Z\r\nDTSTART;TZID=Europe/Berlin:20240115T100000\r\nSEQUENCE:1\r\nX-ZA-SEALED:AblIkNLFDbZUEkN/bJFcuMFpAwS2YFLj61pYqtTqyIL802EPRV6SWFhAVe4C8gQ\r\n iRaGwk7uJ+tgTveztK/D1Vj2lb7BlWSoLSfaRK2s4qqFFoIyS5TGPhamglmP+h0TjNOtYr0zSq\r\n U4MEc2WAX+dcdvVwVudd69Xw+B/UoORSYRRdWKprDNAdkwwlsokZ7R31AUnG+PblP3NxqA+yVS\r\n 104FOrqcZ4pZEmDay6iyLTadZTzkdlzROEsLlRa1vwbV1I9kZ8WyzQk1OA3iyjrUqXuZ/3EDyX\r\n 8lf3K2X7rKX5ohrN1J4imuB0NqJ4q3uwAoJbJsRXTTHMlv4nHNDk9MkXo8NKX0PmZJd43AoELy\r\n xLcNnVb+qcMKHznRGw/jAfq4GzIf2Cwl0o/6jxE4TYh68Js23mmhPCV76QxzJ6CPtlGyoM5KqH\r\n fsi59yPcoqTAzcbkcQN7dlCXDwbpEwP4WMXTs7SQLIOOo3x0pBCOrVRaHtPB2hp8R+CpTrXReb\r\n OeDzn9Sykwsq2hJNf80BUrCREXRLj5fE1nSll/e1X99ciilbwe4XXiTdP5NPbnJ71k6kg9MZxw\r\n sXuT9yvOOPK04duR4wfBDl6oht9V3qPYMkONyosuMd8meGzKZ8WxMix/p1H0omWxhwDzBfS9A5\r\n KwrR2gzQx8rxRyxbwgBM/VZ4jWSMQBbbbvBR8zaMnzvojz1ByXhpNZXgcE6SwrGCZ+uSwfHkqh\r\n RMUsSGl/TuS/GA4PNhmScwn80YucIbWSoa/Yi3aI3ymzeqGG4Fm7taEnKRRbg+lxy421Stlrgz\r\n WDWGSLk+iKgGVEXgpWe/d3hFRe6SfrcziWaouQbdRD39CgEh1W/UjykKvUp1INqWRpb3n5yzWu\r\n DY7iKT67asf2ca8Ykth8bNvW3kwXBHZx/svgU1SfyOGTWuVTgdQSln+YwwhihqqYHPVU+OeUdC\r\n BRWdQ4v6L9NMdUdVXRk1loduFOIRiiH/lBgiEzHZPLiJOTeTubAagyOKY49cPxmuYWh7EtW1gY\r\n mFEI6/DLgBRG0GJj1LSYYYDoO7NKjA1Ywji2gnmJEDjVxiBDpgLeM4=\r\nBEGIN:VALARM\r\nUID:9F8E7D6C\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\nX-ZA-SEALED:AaXk6drQ7EJpJaquZ/AFYi1oA6CNyzmWQountCZ43ib6DFitI7Tfuu2pi6JNK+p\r\n sZqHjjkH1Yv5m0wy/+Xh6YsninYmqYs4/VDyS4Ux0J9ngVOOu3K2h5uExXf8MfuXRHmsfY6oPG\r\n FKG2Lra0AXGp4uJ6hansfqQZlAOj8vwJDyHA1P3gG6r+DCa4KkdssRcFmSP2UANYVjzZYJBZpr\r\n wpX42M5epZCsyjuiPhXboaPqHLnO0IXdidp9ok/Bke1+aXC60pUxT04FFiApvFtMOkKbe4niI4\r\n +Zo4AFOArNdx3QOSraMf2IROO7xKlsOAwK2Z0huU6Wyben/laospc1mp7OVoyj1yDBs6YZyW4g\r\n l102b3kg7KLHjIe1pxlrfRywlmx9owN7w4aAJ\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
 }
