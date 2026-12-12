@@ -240,6 +240,10 @@ class FreshServer(runner.ProductServer):
 
 
 class Gate:
+    # The domain of the queue matrix's `operator` account; a caller that reuses the checks
+    # with accounts of its own domain overrides it.
+    operator_domain = DOMAIN
+
     def __init__(self, server, log):
         self.server = server
         self.log = log
@@ -852,7 +856,7 @@ class Gate:
 
     def check_queue_matrix(self):
         domain = self.domain_id
-        operator = f"operator@{DOMAIN}"
+        operator = f"operator@{self.operator_domain}"
         password = secrets.token_urlsafe(32)
         self.server.redactor.credentials(operator, password)
         self.server.create("Account", {
