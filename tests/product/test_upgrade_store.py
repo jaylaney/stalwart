@@ -27,6 +27,7 @@ import unittest
 
 import upgrade_matrix
 import upgrade_store
+import upgrade_vacation
 from upgrade_store import GateError, HarnessError
 
 NOW = datetime.datetime(2026, 12, 12, 8, 0, 0, tzinfo=datetime.timezone.utc)
@@ -1189,6 +1190,209 @@ class MaskedPermissionTests(unittest.TestCase):
         server = RoleServer({name: True for name in upgrade_matrix.MASKED_PERMISSIONS})
         upgrade_matrix.require_masked_permissions(server)
         self.assertEqual(upgrade_matrix.missing_masked_permissions(server), [])
+
+
+# Part C: the delayed vacation conversion, the negative seed, rollback and its remedy.
+
+def settings(subject="Away", enabled=True):
+    return {"isEnabled": enabled, "fromDate": None, "toDate": "2030-01-01T00:00:00Z",
+            "subject": subject, "textBody": "Away text.", "htmlBody": None}
+
+
+def reply_row(phase, kind, replies, deliveries=2, enabled=True, responder="v-on"):
+    return {"phase": phase, "responder": responder, "enabled": enabled, "sender": kind,
+            "deliveries": deliveries, "replies": replies}
+
+
+class SuppressionTests(unittest.TestCase):
+    """CHANGELOG-fork.md (vacation, last paragraph) and Task 7's suppression record: an answered
+    sender gets at most one more reply per rewrite (the lazy recompile, the conversion), a
+    fresh sender exactly one, repeats none; a disabled responder never answers."""
+
+    def test_the_allowance_passes(self):
+        upgrade_vacation.suppression_verdict([
+            reply_row("writer", "answered", 1), reply_row("recompile", "answered", 1, 3),
+            reply_row("converted", "answered", 1), reply_row("converted", "answered", 0),
+            reply_row("converted", "fresh", 1),
+            reply_row("converted", "answered", 0, 1, enabled=False, responder="v-off")])
+
+    def test_a_second_reply_to_an_answered_sender_fails(self):
+        for phase in ("recompile", "converted"):
+            with self.subTest(phase=phase), self.assertRaises(GateError):
+                upgrade_vacation.suppression_verdict([reply_row(phase, "answered", 2, 3)])
+        with self.assertRaises(GateError):
+            upgrade_vacation.suppression_verdict([reply_row("writer", "answered", 2)])
+
+    def test_a_fresh_sender_answered_twice_or_not_at_all_fails(self):
+        for replies in (0, 2):
+            with self.subTest(replies=replies), self.assertRaises(GateError):
+                upgrade_vacation.suppression_verdict([reply_row("converted", "fresh", replies)])
+
+    def test_a_disabled_responder_that_answers_fails(self):
+        with self.assertRaises(GateError):
+            upgrade_vacation.suppression_verdict([
+                reply_row("converted", "fresh", 1, 1, enabled=False, responder="v-off")])
+
+    def test_a_single_delivery_cannot_show_suppression(self):
+        with self.assertRaises(GateError):
+            upgrade_vacation.suppression_verdict([reply_row("converted", "fresh", 1, 1)])
+
+
+CLEAN_CHECK = "legacy vacation check: accounts 9 candidates 4 converted 0 conflicts 0\n"
+
+
+class ConversionOutputTests(unittest.TestCase):
+    """The conversion prints counts, account and script ids and one of the twelve fixed
+    kinds, nothing else (CHANGELOG-fork.md, vacation step 1; Task 7's output rule)."""
+
+    def test_receipts_and_summary_parse(self):
+        text = ("WARN something else\n"
+                "legacy vacation conflict: account 12 script 3 kind source_mismatch\n"
+                "legacy vacation conflict: account 14 script 2 kind included_legacy\n"
+                "legacy vacation check: accounts 9 candidates 4 converted 0 conflicts 2\n")
+        summary, conflicts = upgrade_vacation.parse_conversion(text, "check")
+        self.assertEqual(summary, {"accounts": 9, "candidates": 4, "converted": 0,
+                                   "conflicts": 2})
+        self.assertEqual(conflicts, [(12, 3, "source_mismatch"), (14, 2, "included_legacy")])
+
+    def test_a_conflict_line_carrying_more_than_ids_and_a_kind_fails(self):
+        summary = "legacy vacation check: accounts 9 candidates 4 converted 0 conflicts 1\n"
+        for line in ("legacy vacation conflict: account 12 script 3 kind source_mismatch "
+                     "subject Away\n",
+                     "legacy vacation conflict: account 12 script 3 kind source_mismatch "
+                     "from answered@vacation-remote.test\n",
+                     "legacy vacation conflict: account 12 script 3 kind invented_kind\n",
+                     "legacy vacation conflict: account 12 kind source_mismatch\n",
+                     "legacy vacation note: account 12 holds a subject\n"):
+            with self.subTest(line=line), self.assertRaises(GateError):
+                upgrade_vacation.parse_conversion(line + summary, "check")
+
+    def test_a_receipt_embedded_in_another_line_fails(self):
+        text = ("2026-12-12T08:00:00Z ERROR legacy vacation conflict: account 12 script 3 "
+                "kind source_mismatch\n" + CLEAN_CHECK)
+        with self.assertRaises(GateError):
+            upgrade_vacation.parse_conversion(text, "check")
+
+    def test_a_count_that_does_not_match_its_receipts_fails(self):
+        text = ("legacy vacation conflict: account 12 script 3 kind source_mismatch\n"
+                + CLEAN_CHECK)
+        with self.assertRaises(GateError):
+            upgrade_vacation.parse_conversion(text, "check")
+
+    def test_a_missing_or_other_mode_summary_fails(self):
+        for text, mode in (("", "check"), (CLEAN_CHECK, "apply"), (CLEAN_CHECK * 2, "check")):
+            with self.subTest(mode=mode), self.assertRaises(GateError):
+                upgrade_vacation.parse_conversion(text, mode)
+
+
+class LegacyFieldTests(unittest.TestCase):
+    """The five settings and isEnabled read back after the conversion as the writer recorded
+    them (CHANGELOG-fork.md, vacation step 3)."""
+
+    def test_equal_settings_pass(self):
+        recorded = {"v-on": settings(), "v-off": settings("Off", enabled=False)}
+        upgrade_vacation.legacy_fields_verdict(recorded, json.loads(json.dumps(recorded)))
+
+    def test_a_lost_legacy_field_fails(self):
+        recorded = {"v-on": settings(), "v-off": settings("Off", enabled=False)}
+        changes = (("v-on", "subject", None), ("v-on", "toDate", None),
+                   ("v-off", "isEnabled", True), ("v-off", "textBody", ""))
+        for label, field, value in changes:
+            observed = json.loads(json.dumps(recorded))
+            observed[label][field] = value
+            with self.subTest(field=field), self.assertRaises(GateError):
+                upgrade_vacation.legacy_fields_verdict(recorded, observed)
+        observed = json.loads(json.dumps(recorded))
+        del observed["v-off"]["htmlBody"]
+        with self.assertRaises(GateError):
+            upgrade_vacation.legacy_fields_verdict(recorded, observed)
+        with self.assertRaises(GateError):
+            upgrade_vacation.legacy_fields_verdict(recorded, {"v-on": settings()})
+
+
+def negative_case():
+    summary = {"accounts": 9, "candidates": 4, "converted": 0, "conflicts": 3}
+    conflicts = [(20, 3, "included_managed"), (21, 2, "source_mismatch"),
+                 (22, 2, "included_legacy")]
+    expected = {20: "included_managed", 21: "source_mismatch", 22: "included_legacy"}
+    state = {label: {"scripts": [[2, "vacation", False, "b" + label]], "converted": False}
+             for label in ("n-include-managed", "n-edited", "n-key-included", "n-control")}
+    return summary, conflicts, expected, state
+
+
+class NegativeSeedTests(unittest.TestCase):
+    """A store holding any conflict is refused whole: every account, the clean control
+    included, stays unconverted and unchanged (CHANGELOG-fork.md, vacation step 3)."""
+
+    def test_a_refused_store_passes(self):
+        summary, conflicts, expected, state = negative_case()
+        upgrade_vacation.negative_verdict(summary, conflicts, expected, state,
+                                          json.loads(json.dumps(state)))
+
+    def test_a_negative_seed_that_converts_any_account_fails(self):
+        summary, conflicts, expected, state = negative_case()
+        with self.assertRaises(GateError):
+            upgrade_vacation.negative_verdict(dict(summary, converted=1), conflicts, expected,
+                                              state, state)
+        after = json.loads(json.dumps(state))
+        after["n-control"] = {"scripts": [[0, "managed", True, "bm"]], "converted": True}
+        with self.assertRaises(GateError):
+            upgrade_vacation.negative_verdict(summary, conflicts, expected, state, after)
+
+    def test_a_missing_or_other_conflict_fails(self):
+        summary, conflicts, expected, state = negative_case()
+        with self.assertRaises(GateError):
+            upgrade_vacation.negative_verdict(dict(summary, conflicts=2), conflicts[:2],
+                                              expected, state, state)
+        changed = conflicts[:2] + [(22, 2, "unsafe_include")]
+        with self.assertRaises(GateError):
+            upgrade_vacation.negative_verdict(summary, changed, expected, state, state)
+
+
+def rollback_case():
+    expected = {"logins": ["o1@upgrade-store.test", "k1@upgrade-store.test"],
+                "mail": {"o1": ["a", "b"]}, "keyed": {"k1": "c"}, "calendar": {"uid": "u1"},
+                "vacation": {"v-on": settings()},
+                "scripts": {"v-on": [[2, "vacation", True, "b1"]]}}
+    rehearsal = {"change": {"mail": "x", "vacation": "v-on"},
+                 "seen": {"mail": True, "vacation": True}}
+    restored = dict(json.loads(json.dumps(expected)), started=True)
+    return expected, rehearsal, restored
+
+
+class RollbackTests(unittest.TestCase):
+    """Rollback restores the untouched snapshot with the old binary: old logins, stable ids,
+    contents, active selection and vacation settings, and no candidate-only change; a start
+    alone proves nothing (the plan's Copy D)."""
+
+    def test_a_restored_snapshot_passes(self):
+        upgrade_vacation.rollback_verdict(*rollback_case())
+
+    def test_a_rollback_with_the_candidate_only_change_present_fails(self):
+        expected, rehearsal, restored = rollback_case()
+        restored["mail"]["o1"].append("x")
+        with self.assertRaises(GateError):
+            upgrade_vacation.rollback_verdict(expected, rehearsal, restored)
+        expected, rehearsal, restored = rollback_case()
+        restored["vacation"]["v-on"]["subject"] = "Candidate change"
+        with self.assertRaises(GateError):
+            upgrade_vacation.rollback_verdict(expected, rehearsal, restored)
+
+    def test_a_rollback_check_that_passes_on_a_bare_start_fails(self):
+        expected, rehearsal, _ = rollback_case()
+        with self.assertRaises(GateError):
+            upgrade_vacation.rollback_verdict(expected, rehearsal, {"started": True})
+        for section in ("logins", "mail", "keyed", "calendar", "vacation", "scripts"):
+            _, _, restored = rollback_case()
+            del restored[section]
+            with self.subTest(section=section), self.assertRaises(GateError):
+                upgrade_vacation.rollback_verdict(expected, rehearsal, restored)
+
+    def test_a_change_never_seen_on_the_rehearsal_copy_fails(self):
+        expected, rehearsal, restored = rollback_case()
+        rehearsal["seen"]["mail"] = False
+        with self.assertRaises(GateError):
+            upgrade_vacation.rollback_verdict(expected, rehearsal, restored)
 
 
 if __name__ == "__main__":
