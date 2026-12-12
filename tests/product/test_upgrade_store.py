@@ -535,6 +535,16 @@ class FixtureTests(unittest.TestCase):
         with self.assertRaises(GateError):
             upgrade_store.validate_fixture(record)
 
+    def test_a_diagnostic_run_records_a_matching_probe(self):
+        record = fixture_record()
+        record["o1"]["probe_old"] = ["m1"]
+        record["diagnostic_probe"] = True
+        upgrade_store.validate_fixture(record)
+        self.assertEqual(upgrade_store.verdict(record, failed=False),
+                         (upgrade_store.DIAGNOSTIC_EXIT, "DIAGNOSTIC"))
+        self.assertEqual(upgrade_store.verdict(fixture_record(), failed=False), (0, "PASSED"))
+        self.assertEqual(upgrade_store.verdict(record, failed=True), (1, "FAILED"))
+
 
 class QuiesceTests(unittest.TestCase):
     NOW = "2026-12-12T08:00:00Z"

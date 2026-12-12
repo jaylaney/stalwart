@@ -77,6 +77,9 @@ QUEUE_BUDGET = 10000
 INSPECTOR_FORMAT = "upgrade-store-inspector 1"
 TERMINAL_TASK = ("Retry", "Failed", "Stalled")
 DEFAULT_TIMEOUT = 4 * 60 * 60
+# A diagnostic run (--diagnostic-probe) completes every check except the probe's
+# discrimination, so it never passes: it ends with its own status.
+DIAGNOSTIC_EXIT = 3
 STOP_TIMEOUT = 60
 
 
@@ -756,8 +759,8 @@ def validate_fixture(record):
         values = need(record, section, "")
         for key in keys:
             need(values, key, f"{section}.")
-    expect(record["o1"]["probe_old"] == [], "the writer's probe matched; it does not "
-           "discriminate old terms from new ones")
+    expect(record["o1"]["probe_old"] == [] or record.get("diagnostic_probe") is True,
+           "the writer's probe matched; it does not discriminate old terms from new ones")
     keys = need(record, "keys", "")
     for target in KEY_ACCOUNTS:
         entry = need(keys, target, "keys.")
@@ -765,6 +768,15 @@ def validate_fixture(record):
             need(entry, key, f"keys.{target}.")
     expect(need(record, "roles", ""), "the seed's record holds no default role")
     need(record, "base", "")
+
+
+def verdict(record, failed):
+    """The run's exit status and outcome word: a diagnostic run is never a pass."""
+    if failed:
+        return 1, "FAILED"
+    if record.get("diagnostic_probe") is True:
+        return DIAGNOSTIC_EXIT, "DIAGNOSTIC"
+    return 0, "PASSED"
 
 
 def quiesced(queued, indexes, tasks, now):
@@ -1013,8 +1025,11 @@ class Run:
                 self.step(f"lane {lane}", self.lane, lane)
                 self.check_seed(f"after lane {lane}")
             failed = False
-            self.log(f"PASSED: seed and lanes {', '.join(self.args.lanes)} "
-                     f"({self.record.get('evidence')} evidence)")
+            word = verdict(self.record, failed=False)[1]
+            self.log(f"{word}: seed and lanes {', '.join(self.args.lanes)} "
+                     f"({self.record.get('evidence')} evidence)"
+                     + (": the domain-label probe was recorded, not required to discriminate; "
+                        "this is not a gate result" if word == "DIAGNOSTIC" else ""))
         except HarnessError as error:
             self.log("HARNESS ERROR: " + str(error))
         except (GateError, fresh_store.GateTimeout) as error:
@@ -1033,7 +1048,7 @@ class Run:
             self.retain(logs)
             os.close(logs)
             self.cleanup()
-        return 1 if failed else 0
+        return verdict(self.record, failed)[0]
 
     # Preparation.
     def prepare(self):
@@ -1049,6 +1064,7 @@ class Run:
         pinned = bool(args.old_sha256 and args.candidate_sha256 and args.candidate_source)
         self.record.update(writer=writer, candidate=candidate,
                            evidence="pinned-digest" if pinned else "development",
+                           diagnostic_probe=bool(args.diagnostic_probe),
                            lanes=list(args.lanes), hold=args.hold, page_size=args.page_size)
         self.log(f"writer: fork {writer['fork']} on upstream {writer['upstream']}, source "
                  f"{writer['source']}, sha256 {writer['sha256']}")
@@ -1147,6 +1163,8 @@ class Run:
     def lane(self, name):
         lane_root = self.work / "lanes" / name
         copy_lane(self.seed_root, self.seed_root, lane_root, self.sealed)
+        self.log(f"{name}: copied the sealed seed; the copy's tree sha256 is {self.sealed}, its "
+                 "configuration points into the lane and it shares no file with the seed")
         log_dir = self.work / "server-logs"
         server = LaneServer(self.args.candidate_binary, lane_root, self.record,
                             self.admin, self.redactor, log_dir, name)
@@ -1325,15 +1343,18 @@ def seed_search_fixture(run):
     decoys = mail.query("admin", O1, DECOY)
     expect(probe is not None and full is not None and decoys is not None,
            "O1's ordinary query was unavailable")
-    expect(probe[0] == [], "the writer's index already matches the domain label; the probe "
-           "does not discriminate and the gate must pick another label")
+    if probe[0] and run.args.diagnostic_probe:
+        run.log("DIAGNOSTIC: the writer's index already matches the domain label; recorded")
+    else:
+        expect(probe[0] == [], "the writer's index already matches the domain label; the "
+               "probe does not discriminate and the gate must pick another label")
     expect(len(full[0]) == 1 and len(decoys[0]) == 1,
            "the writer's full-address or decoy query did not find exactly one message")
     o1.update(needle=full[0][0], decoy=decoys[0][0], probe_old=probe[0])
     o1["needle_uid"], o1["decoy_uid"], o1["imap_probe_old"] = imap_uids(run, O1)
     run.record["o1"] = o1
-    run.log(f"O1 under the writer: probe empty, full address finds {o1['needle']}, "
-            f"IMAP UID {o1['needle_uid']}")
+    run.log(f"O1 under the writer: probe {o1['probe_old'] or 'empty'}, full address finds "
+            f"{o1['needle']}, IMAP UID {o1['needle_uid']} (IMAP probe {o1['imap_probe_old']})")
     keyed = {}
     for target in KEY_ACCOUNTS:
         (ids, query_state), unavailable = mail.served(target, target, FULL, 300,
@@ -1401,6 +1422,11 @@ SEED_STEPS = [("the shared base: ordinary, key owner, key grantee and a share",
 def baseline_probe(lane):
     probe = lane.mail.query("admin", O1, PROBE)
     expect(probe is not None, "O1's baseline query was unavailable")
+    if probe[0] and lane.args.diagnostic_probe:
+        lane.record.setdefault("diagnostic", {})[f"{lane.name} baseline probe"] = probe[0]
+        lane.log(f"{lane.name}: DIAGNOSTIC: the candidate's baseline probe returned {probe[0]} "
+                 "before any reindex; recorded")
+        return
     if probe[0]:
         raise HarnessError("baseline invalid: the candidate matched the domain label before "
                            "any reindex; the gate stops")
@@ -1634,6 +1660,10 @@ def main(argv=None):
     parser.add_argument("--candidate-sha256")
     parser.add_argument("--candidate-source")
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
+    parser.add_argument("--diagnostic-probe", action="store_true",
+                        help="Record the domain-label probe instead of requiring it to be "
+                             "empty before the reindex; the run then ends DIAGNOSTIC (status "
+                             f"{DIAGNOSTIC_EXIT}), never PASSED")
     args = parser.parse_args(argv)
     for name in ("hold", "page_size", "task_bound", "drain_bound", "drain_rounds",
                  "rebuild_bound", "timeout"):
