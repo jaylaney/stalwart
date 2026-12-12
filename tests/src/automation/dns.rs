@@ -101,7 +101,7 @@ pub async fn test(test: &TestServer) {
         .registry_create_object(AcmeProvider {
             description: "Pebble ACME provider".to_string(),
             directory: "https://localhost:14000/dir".to_string(),
-            contact: Map::new(vec!["mailto:hello@example.org".to_string()]),
+            contact: Map::new(vec!["hello@example.org".to_string()]),
             challenge_type: AcmeChallengeType::TlsAlpn01,
             ..Default::default()
         })
