@@ -5,9 +5,17 @@ edition = "2024"
 publish = false
 
 # A read-only offline inspector of a stopped RocksDB store, for the two-binary upgrade
-# harness (tests/product/upgrade_store.py). It is not part of the product build.
+# harness (tests/product/upgrade_store.py): the search index's field 152 and links, the token
+# record's grants (field 153) and the leak scan. It is not part of the product build.
 [dependencies]
 rocksdb = { version = "0.25", features = ["multi-threaded-cf"] }
+# The server's value encodings, as `crates/store` reads them; LZ4 with checked decoding,
+# since the scan reads every value whatever it holds.
+zstd = { version = "0.14", default-features = false }
+lz4_flex = { version = "0.14", default-features = false, features = ["alloc", "safe-decode", "checked-decode"] }
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
+rkyv.workspace = true
+vault = { path = "../../crates/vault" }
 
 [lints]
 workspace = true
