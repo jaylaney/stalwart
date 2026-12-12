@@ -1147,5 +1147,49 @@ class PasskeyHelperControlTests(unittest.TestCase):
                 upgrade_matrix.helper_controls(FakeServer(), Path(raw), failing=succeeding)
 
 
+class RoleServer(FakeServer):
+    """A registry that answers only the default-role reads, and records every call."""
+    imap_port, smtp_port = 1, 2
+
+    def __init__(self, enabled):
+        self.enabled = enabled
+        self.calls = []
+
+    def jmap(self, method, arguments):
+        self.calls.append(method)
+        if method == "x:Authentication/get":
+            return {"list": [{"id": "singleton", "defaultUserRoleIds": {"b": True}}]}
+        if method == "x:Role/get":
+            return {"list": [{"id": "b", "enabledPermissions": dict(self.enabled)}]}
+        raise AssertionError(f"unexpected call {method}")
+
+
+class MaskedPermissionTests(unittest.TestCase):
+    """The operator's masked-address step (CHANGELOG-fork.md, Default roles): without it the
+    matrix fails at the masked-address positive control, naming the missing permissions."""
+
+    def test_the_matrix_without_the_step_fails_naming_the_permissions(self):
+        server = RoleServer({"authenticate": True, "sysMaskedEmailGet": True})
+        with tempfile.TemporaryDirectory() as raw:
+            helper = Path(raw) / "helper"
+            helper.write_text("#!/bin/sh\nexit 3\n")
+            helper.chmod(0o700)
+            matrix = upgrade_matrix.Matrix(server, helper, raw, lambda line: None,
+                                           lambda label, kind: "", 3, 4)
+            with self.assertRaises(GateError) as caught:
+                matrix.passkeys_and_masked()
+        message = str(caught.exception)
+        for name in upgrade_matrix.MASKED_PERMISSIONS[1:]:
+            self.assertIn(name, message)
+        self.assertNotIn("sysMaskedEmailGet", message)
+        self.assertEqual(server.calls, ["x:Authentication/get", "x:Role/get"])
+        self.assertEqual(matrix.rows, [])
+
+    def test_the_step_satisfies_the_check(self):
+        server = RoleServer({name: True for name in upgrade_matrix.MASKED_PERMISSIONS})
+        upgrade_matrix.require_masked_permissions(server)
+        self.assertEqual(upgrade_matrix.missing_masked_permissions(server), [])
+
+
 if __name__ == "__main__":
     unittest.main()

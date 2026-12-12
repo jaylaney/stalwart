@@ -698,6 +698,42 @@ def proppatch_mixed(namespace):
             "<D:displayname>Inbox</D:displayname></D:prop></D:set></D:propertyupdate>")
 
 
+# The masked-address permissions a `0.4.0-beta.1` store's roles never held (enterprise-only
+# before upstream 1.1.1) and the role update does not add; the operator adds them to the
+# default user role after the role-update start (CHANGELOG-fork.md, Default roles).
+MASKED_PERMISSIONS = ("sysMaskedEmailGet", "sysMaskedEmailCreate", "sysMaskedEmailUpdate",
+                      "sysMaskedEmailDestroy", "sysMaskedEmailQuery")
+
+
+def default_user_roles(server):
+    """The default user roles, as the administrator reads them: [(id, enabled names)]."""
+    found = server.jmap("x:Authentication/get", {"ids": ["singleton"]}).get("list")
+    expect(isinstance(found, list) and len(found) == 1,
+           "x:Authentication/get did not return the singleton")
+    ids = found[0].get("defaultUserRoleIds") or {}
+    ids = sorted(ids) if isinstance(ids, dict) else list(ids)
+    expect(ids, "the registry names no default user role")
+    roles = server.jmap("x:Role/get", {"ids": ids}).get("list")
+    expect(isinstance(roles, list) and sorted(role.get("id") for role in roles) == ids,
+           "x:Role/get did not return the default user roles")
+    return [(role["id"], dict(role.get("enabledPermissions") or {})) for role in roles]
+
+
+def missing_masked_permissions(server):
+    """The masked-address permissions some default user role lacks."""
+    missing = set()
+    for _, enabled in default_user_roles(server):
+        missing |= {name for name in MASKED_PERMISSIONS if not enabled.get(name)}
+    return [name for name in MASKED_PERMISSIONS if name in missing]
+
+
+def require_masked_permissions(server):
+    """The masked-address positive control needs the operator's step first."""
+    missing = missing_masked_permissions(server)
+    expect(not missing, "the masked-address positive control cannot be served: the default "
+           f"user role lacks {', '.join(missing)} (CHANGELOG-fork.md, Default roles)")
+
+
 class MatrixGate(fresh_store.Gate):
     """Task 9's mail boundary checks, reused with the matrix's own accounts and domain."""
 
@@ -847,6 +883,8 @@ class Matrix:
         return self.rows
 
     def passkeys_and_masked(self):
+        require_masked_permissions(self.server)
+        self.log("matrix: the default user role holds the five masked-address permissions")
         for label in helper_controls(self.server, self.scratch):
             self.log(f"matrix: {label}")
         labels = passkeys.run_passkey_masked_controls(self.server, self.helper)

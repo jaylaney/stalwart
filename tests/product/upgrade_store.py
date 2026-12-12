@@ -1861,11 +1861,42 @@ def lane_untouched(lane):
              "version 1 links")
 
 
+def grant_masked_permissions(lane):
+    """The operator's step after the role-update start (CHANGELOG-fork.md, Default roles):
+    the role update does not add the five masked-address permissions, which a
+    `0.4.0-beta.1` store's roles never held, so the administrator adds them to the default
+    user roles through the registry."""
+    server = lane.server
+    missing = upgrade_matrix.missing_masked_permissions(server)
+    lane.log(f"{lane.name}: after the role update the default user role lacks "
+             f"{', '.join(missing) or 'none'} of the masked-address permissions")
+    expect(missing == list(upgrade_matrix.MASKED_PERMISSIONS),
+           f"{lane.name}: the default user role held masked-address permissions before the "
+           "operator's step")
+    for role_id, enabled in upgrade_matrix.default_user_roles(server):
+        enabled.update({name: True for name in upgrade_matrix.MASKED_PERMISSIONS})
+        lane.run.step(f"{lane.name}: add the masked-address permissions to role {role_id}",
+                      server.update, "Role", role_id, {"enabledPermissions": enabled})
+    expect(not upgrade_matrix.missing_masked_permissions(server),
+           f"{lane.name}: the masked-address permissions did not read back")
+    roles = default_roles(server)
+    gained = check_role_update(lane.run.lane_roles or lane.record["roles"], roles, updated=True)
+    expect(set(gained) == set(upgrade_matrix.MASKED_PERMISSIONS),
+           f"{lane.name}: the operator's step changed more than the five permissions")
+    lane.run.lane_roles = roles
+    lane.record.setdefault("observations", {})[f"{lane.name} masked-address permissions"] = {
+        "added": list(upgrade_matrix.MASKED_PERMISSIONS)}
+    lane.log(f"{lane.name}: the administrator added the five masked-address permissions to "
+             "the default user role (x:Role/set); they read back")
+
+
 def lane_cutover(lane):
     # Production order: the conversion and the role update on the first start, with mail
-    # traffic held; then the operator's reindex before any keyed login.
+    # traffic held; the operator's masked-address step; then the operator's reindex before
+    # any keyed login.
     lane.start(STALWART_CONVERT_LEGACY_VACATION="apply",
                STALWART_UPDATE_ROLE_PERMISSIONS="true")
+    grant_masked_permissions(lane)
     reindex(lane, (O1, K1, K2))
     positive_control(lane)
     lane.stop()
@@ -2678,6 +2709,7 @@ def lane_production(lane):
     vacation_check_copy(lane)
     lane.start(STALWART_CONVERT_LEGACY_VACATION="apply",
                STALWART_UPDATE_ROLE_PERMISSIONS="true")
+    grant_masked_permissions(lane)
     reindex(lane, (O1, *KEY_ACCOUNTS, *PRODUCTION_ACCOUNTS))
     positive_control(lane)
     lane.stop()
@@ -2717,13 +2749,15 @@ LANES["production"] = lane_production
 
 def lane_matrix(lane):
     """Part B2: the final-product control matrix on a copy of its own, after the production
-    order (the role update, the vacation apply and the operator's reindex), then both leak
+    order (the role update, the vacation apply, the operator's masked-address step and
+    reindex), then both leak
     passes over the stopped copy with the matrix's planted markers."""
     run = lane.run
     # The passkey fixtures' relying party is https://localhost (Task 2).
     lane.server.public_origin = upgrade_passkey_masked.PUBLIC_ORIGIN
     lane.start(STALWART_CONVERT_LEGACY_VACATION="apply",
                STALWART_UPDATE_ROLE_PERMISSIONS="true")
+    grant_masked_permissions(lane)
     reindex(lane, (O1, *KEY_ACCOUNTS, *PRODUCTION_ACCOUNTS))
     ports = {"pop3": runner.port(), "manageSieve": runner.port()}
     for protocol, port in ports.items():
