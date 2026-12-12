@@ -51,9 +51,12 @@ pub enum VerifiedCredential {
 
 /// Keys attached for one HTTP request (spec 5, "in-flight copies"; the HTTP
 /// key cache keeps them between requests under its idle and age limits,
-/// `ZA_KEY_IDLE_SECS` and `ZA_KEY_MAX_AGE_SECS`), or for the life of an
-/// authenticated IMAP or POP3 connection (mail spec 3.3, which amends
-/// release 1's "only HTTP requests carry keys"). WebSocket, EventSource,
+/// `ZA_KEY_IDLE_SECS` and `ZA_KEY_MAX_AGE_SECS`), or for an authenticated
+/// IMAP or POP3 connection (mail spec 3.3, which amends release 1's "only
+/// HTTP requests carry keys") until it ends: from the 1.2.3 upgrade the
+/// connection ends, its keys dropped, at the first renewal that finds the
+/// credential that verified it no longer valid (`za_renewal_check`), so an
+/// idle connection keeps them until its next command. WebSocket, EventSource,
 /// ManageSieve and SMTP sessions never hold them. Cloned by `Arc`; the
 /// secrets are zeroed when the last reference drops.
 pub struct SessionKeys {

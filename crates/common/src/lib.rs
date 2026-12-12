@@ -497,13 +497,15 @@ impl Caches {
         lookup.resident
     }
 
-    /// The fill resident under the presented credential, if any.
+    /// The fill resident under the presented credential, if any. Tests only (`test_mode`).
+    #[cfg(feature = "test_mode")]
     pub fn za_resident_fill(&self, scheme: &str, token: &str) -> Option<vault::cache::ZaFill> {
         self.za_resident(&self.za_http_fingerprint(scheme, token))
             .and_then(|resident| resident.fill)
     }
 
-    /// The lookup key of the HTTP half paired with the resident fill.
+    /// The lookup key of the HTTP half paired with the resident fill. Tests only (`test_mode`).
+    #[cfg(feature = "test_mode")]
     pub fn za_keyed_lookup(&self, scheme: &str, token: &str) -> Option<String> {
         let fp = self.za_http_fingerprint(scheme, token);
         self.za_resident(&fp)
@@ -511,7 +513,8 @@ impl Caches {
             .map(|fill| self.za_fill_lookup(&fp, &fill))
     }
 
-    /// The HTTP half paired with the presented credential's resident fill.
+    /// The HTTP half paired with the presented credential's resident fill. Tests only (`test_mode`).
+    #[cfg(feature = "test_mode")]
     pub fn za_keyed_half(&self, scheme: &str, token: &str) -> Option<HttpAuthCache> {
         self.za_keyed_lookup(scheme, token)
             .and_then(|lookup| self.http_auth.get(&lookup))
