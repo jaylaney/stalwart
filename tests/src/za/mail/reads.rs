@@ -2560,6 +2560,10 @@ async fn range_and_queued_blob_permissions(
             .await;
     }
     wait_for_delivery(test).await;
+    // The superuser-class control reads the queue's own copy, still
+    // unpurged: plaintext in the SMTP queue until the blob purge is the
+    // design's recorded queue residual. For the key recipient it is not the
+    // sealed stored copy.
     for (_, queue_blob, hash, raw) in queue_reads {
         assert_denied_read(
             &blob_get(admin, &admin.basic_auth(), &queue_blob, &[]).await,

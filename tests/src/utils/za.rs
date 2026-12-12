@@ -304,6 +304,47 @@ pub async fn za_setup_token(admin: &Account, account: &str) -> String {
         .str(200, "token")
 }
 
+/// Fixture setup, as the store writer: an issuance stopped between its
+/// pending record's write and its marker (`setup-token`'s step 2), so the
+/// account holds a pending vault record while its cached key flag, read
+/// from the marker, still says ordinary. Its credentials (a password)
+/// still sign in on upstream's path. `za_is_protected_account` answers
+/// `true` for it. Undo with `clear_planted_vault`.
+pub async fn plant_markerless_pending(test: &TestServer, account_id: u32) {
+    let record = VaultRecord::pending(vec![0x6d; 32], i64::MAX);
+    test.server
+        .za_vault_write(account_id, &record, None)
+        .await
+        .unwrap();
+    assert!(
+        !test
+            .server
+            .account(account_id)
+            .await
+            .unwrap()
+            .is_key_account(),
+        "the planted record changed the cached classification"
+    );
+    assert!(
+        test.server
+            .za_is_protected_account(account_id)
+            .await
+            .unwrap(),
+        "the planted record does not make the account protected"
+    );
+}
+
+/// Removes the record `plant_markerless_pending` wrote.
+pub async fn clear_planted_vault(test: &TestServer, account_id: u32) {
+    let mut batch = BatchBuilder::new();
+    batch
+        .with_account_id(account_id)
+        .with_collection(Collection::Principal)
+        .with_document(0)
+        .clear(PrincipalField::ZeroAccessVault);
+    test.server.store().write_batch(&mut batch).await.unwrap();
+}
+
 /// Completes setup and returns the recovery key.
 pub async fn za_setup(username: &str, token: &str, password: &str) -> String {
     za_post(

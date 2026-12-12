@@ -892,6 +892,10 @@ class Gate:
             self.server.update("QueuedMessage", object_id,
                                {"nextRetry": "2020-01-01T00:00:00Z"})
         self.wait_for_drain()
+        # The post-delivery control reads the queue's own copy of the message, still
+        # unpurged (plaintext in the SMTP queue is the design's recorded queue residual,
+        # held until the blob purge), through its superuser-class id; for the key
+        # recipient it is not the sealed stored copy.
         for name, (_, blob, raw) in reads.items():
             self.expect_denied(self.download(self.server.admin, self.server.account_id, blob),
                                (404,), raw, f"the queue grant after {name}'s delivery")

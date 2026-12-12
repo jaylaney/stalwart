@@ -259,6 +259,23 @@ pub async fn test(account: &Account, key_mode: bool) {
         .filter(|event| event.typ == EventType::Imap(ImapEvent::RawOutput))
         .collect::<Vec<_>>();
     assert!(!outputs.is_empty(), "no raw output traced");
+    // Each FETCH session flushed its answer in two writes at least (the
+    // large literal is above the flush threshold), so each traced two raw
+    // output events or more, in both modes.
+    let mut per_session = std::collections::HashMap::<String, usize>::new();
+    for event in &outputs {
+        let span = event
+            .keys
+            .iter()
+            .find(|(key, _)| *key == Key::SpanId)
+            .map(|(_, value)| format!("{value:?}"))
+            .expect("a raw output event names its session");
+        *per_session.entry(span).or_default() += 1;
+    }
+    assert!(
+        per_session.values().filter(|count| **count >= 2).count() >= 2,
+        "each FETCH session traces two raw outputs or more: {per_session:?}"
+    );
     if key_mode {
         for event in &outputs {
             assert_eq!(

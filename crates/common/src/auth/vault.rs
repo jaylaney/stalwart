@@ -528,12 +528,7 @@ impl Server {
     /// Authoritative admission for ordinary features that must also stop
     /// during setup, before the pending vault has its account marker.
     pub async fn za_is_protected_account(&self, account_id: u32) -> trc::Result<bool> {
-        if self
-            .store()
-            .get_value_fresh::<RawValue>(vault_key(account_id))
-            .await?
-            .is_some()
-        {
+        if self.za_has_vault_record(account_id).await? {
             return Ok(true);
         }
         Ok(self
@@ -545,6 +540,20 @@ impl Server {
                 user.password_credential()
                     .is_some_and(|c| c.secret == ZA_MARKER)
             }))
+    }
+
+    /// Whether `account_id` holds a vault record, pending or active: one
+    /// fresh point read of the record's key, its value not decoded. With the
+    /// cached key flag (the marker) it classifies an account as protected
+    /// where the flag alone misses one: a pending record whose marker is not
+    /// written yet (or was never written, an issuance that stopped between
+    /// the two), or a cache that has not seen the marker.
+    pub async fn za_has_vault_record(&self, account_id: u32) -> trc::Result<bool> {
+        Ok(self
+            .store()
+            .get_value_fresh::<RawValue>(vault_key(account_id))
+            .await?
+            .is_some())
     }
 
     /// Read the authoritative Account revision and redact any deserialization

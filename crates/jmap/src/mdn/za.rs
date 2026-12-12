@@ -32,10 +32,15 @@ pub(crate) async fn za_mdn_refuse_caller(
     }
 }
 
-pub(crate) async fn za_mdn_refuse_account(server: &Server, account_id: Id) -> trc::Result<()> {
-    if server
-        .za_is_protected_account(account_id.document_id())
-        .await?
+/// The request account's check is skipped when it is the caller's own: the
+/// caller check has just answered the same predicate for the same id.
+pub(crate) async fn za_mdn_refuse_account(
+    server: &Server,
+    access_token: &AccessToken,
+    account_id: Id,
+) -> trc::Result<()> {
+    let account_id = account_id.document_id();
+    if account_id != access_token.account_id() && server.za_is_protected_account(account_id).await?
     {
         Err(forbidden())
     } else {

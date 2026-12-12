@@ -1042,7 +1042,7 @@ impl RequestHandler for Server {
                 resolve_account_id(&mut req.account_id, method_name.obj, access_token)?;
                 crate::mdn::za::za_mdn_refuse_caller(self, access_token).await?;
                 access_token.assert_is_member(req.account_id)?;
-                crate::mdn::za::za_mdn_refuse_account(self, req.account_id).await?;
+                crate::mdn::za::za_mdn_refuse_account(self, access_token, req.account_id).await?;
                 access_token.enforce_permission(Permission::EmailSend)?;
                 access_token.enforce_permission(Permission::JmapEmailUpdate)?;
                 if !using.contains(Capability::Mail) {
@@ -1059,7 +1059,7 @@ impl RequestHandler for Server {
                 resolve_account_id(&mut req.account_id, method_name.obj, access_token)?;
                 crate::mdn::za::za_mdn_refuse_caller(self, access_token).await?;
                 access_token.assert_has_access(req.account_id, Collection::Email)?;
-                crate::mdn::za::za_mdn_refuse_account(self, req.account_id).await?;
+                crate::mdn::za::za_mdn_refuse_account(self, access_token, req.account_id).await?;
 
                 self.mdn_parse(*req, access_token).await?.into()
             }

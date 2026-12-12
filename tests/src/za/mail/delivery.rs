@@ -896,15 +896,18 @@ async fn filed(
 /// managed mail rules and safe/blocked sender lists run at logged-out
 /// delivery for a key account as for an ordinary one. A transaction to
 /// both is filed by each account's rule, a rule whose mailbox was destroyed
-/// falls back to the Inbox, a blocked sender lands in Junk and a redirect
-/// reaches the ordinary target in the clear, the key account's copies
-/// sealed and byte-identical to the message as received. A key-only
-/// message leaves no copy of its content anywhere in the store or its
-/// blobs once the queue is done and the blobs purged (rule and script
-/// state, errors, samples and search included), and no event carries it;
-/// the scan is validated by the ordinary copy of a mixed message, which it
-/// finds, and by a marker planted in a rule's name, which it finds in the
-/// stored rule state.
+/// falls back to the Inbox, a blocked sender lands in Junk, a message from
+/// the safe sender (not authenticated, so its entry adds nothing) lands in
+/// the Inbox, and a redirect reaches the ordinary target in the clear, the
+/// key account's copies sealed and byte-identical to the message as
+/// received. A key-only message filed by a rule leaves no copy of its
+/// content, the subject the rule matched included, anywhere in the store
+/// or its blobs once the queue is done and the blobs purged (rule and
+/// script state, errors, samples and search included); no event carries
+/// the content of it or of the key account's redirect, fallback and
+/// blocked-sender deliveries. The scan is validated by the ordinary copy
+/// of a mixed message, which it finds, and by a marker planted in a rule's
+/// name, which it finds in the stored rule state.
 async fn managed_rules_delivery(test: &mut TestServer) -> Account {
     println!("managed_rules_delivery");
     let admin = test.account("admin@example.com").clone();
@@ -1019,9 +1022,38 @@ async fn managed_rules_delivery(test: &mut TestServer) -> Account {
         }
     }
 
+    // The safe sender, to both: not authenticated, so upstream's entry
+    // (which only adds `$notjunk` to an authenticated sender's message)
+    // changes nothing, and each account files it in its Inbox.
+    let safe = message_from(
+        "safe-sender@example.org",
+        "safe mixed",
+        "rule-mixed-canary safe",
+    );
+    SmtpConnection::connect()
+        .await
+        .ingest(SENDER, &[RULES_KEY, RULES_PLAIN], &safe)
+        .await;
+    wait_for_delivery(test).await;
+    for (account_id, sealed) in [(key_id, true), (plain_id, false)] {
+        let found = filed(test, account_id, sealed, "safe mixed").await;
+        assert_eq!(found.len(), 1, "{account_id}: the safe sender's message");
+        assert_eq!(found[0].1, vec![INBOX_ID], "{account_id}: its mailbox");
+        assert_received_as(&found[0].2, &safe);
+    }
+
+    // The key account's own deliveries, traced from here: no event carries
+    // the content of any of them.
+    const KEY_ONLY: &str = "rule-keyonly-canary";
+    const KEY_ONLY_SUBJECT: &str = "rule-keyonly-subject-canary";
+    let traced = super::Traced::start(trc::EventType::variants());
+
     // A redirect: the key account keeps its sealed copy, the ordinary
     // target receives the message in the clear.
-    let redirect = message_with("rule-redirect key", "rule-redirect-canary");
+    let redirect = message_with(
+        "rule-redirect key-redirect-subject-canary",
+        "rule-redirect-canary",
+    );
     deliver(test, SENDER, RULES_KEY, &redirect).await;
     let kept = filed(test, key_id, true, "rule-redirect key").await;
     assert_eq!(kept.len(), 1, "the key account keeps its copy");
@@ -1035,14 +1067,32 @@ async fn managed_rules_delivery(test: &mut TestServer) -> Account {
     );
     assert!(contains(&redirected[0].2, "rule-redirect-canary"));
 
-    // A key-only message filed by a rule: no event carries its content.
-    const KEY_ONLY: &str = "rule-keyonly-canary";
+    // The fallback and the blocked sender, key-only.
+    let gone = message_with("rule-gone key-gone-subject-canary", "key-gone-canary");
+    deliver(test, SENDER, RULES_KEY, &gone).await;
+    let found = filed(test, key_id, true, "rule-gone key-gone-subject-canary").await;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].1, vec![INBOX_ID], "the key-only fallback");
+    let blocked = message_from(
+        "blocked-sender@example.org",
+        "blocked key-blocked-subject-canary",
+        "key-blocked-canary",
+    );
+    deliver(test, SENDER, RULES_KEY, &blocked).await;
+    let found = filed(test, key_id, true, "blocked key-blocked-subject-canary").await;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].1, vec![JUNK_ID], "the key-only blocked sender");
+
+    // A key-only message filed by a rule, a canary of its own in the subject
+    // after the rule's keyword.
     let samples = spam_samples(test).await;
-    let traced = super::Traced::start(trc::EventType::variants());
-    let key_only = message_with("rule-file keyonly", &format!("{KEY_ONLY} body"));
+    let key_only = message_with(
+        &format!("rule-file {KEY_ONLY_SUBJECT}"),
+        &format!("{KEY_ONLY} body"),
+    );
     deliver(test, SENDER, RULES_KEY, &key_only).await;
     let events = traced.finish().await;
-    let found = filed(test, key_id, true, "rule-file keyonly").await;
+    let found = filed(test, key_id, true, &format!("rule-file {KEY_ONLY_SUBJECT}")).await;
     assert_eq!(found.len(), 1);
     assert_eq!(
         found[0].1,
@@ -1051,11 +1101,22 @@ async fn managed_rules_delivery(test: &mut TestServer) -> Account {
     );
     assert_received_as(&found[0].2, &key_only);
     for event in &events {
-        assert!(
-            !event.text.contains(KEY_ONLY) && !event.text.contains("rule-file keyonly"),
-            "{:?} carries the key-only message's content",
-            event.typ
-        );
+        for canary in [
+            KEY_ONLY,
+            KEY_ONLY_SUBJECT,
+            "key-redirect-subject-canary",
+            "rule-redirect-canary",
+            "key-gone-subject-canary",
+            "key-gone-canary",
+            "key-blocked-subject-canary",
+            "key-blocked-canary",
+        ] {
+            assert!(
+                !event.text.contains(canary),
+                "{:?} carries a key-only delivery's content ({canary})",
+                event.typ
+            );
+        }
     }
     assert_eq!(
         spam_samples(test).await,
@@ -1077,6 +1138,7 @@ async fn managed_rules_delivery(test: &mut TestServer) -> Account {
             KEY_ONLY.as_bytes(),
             b"rule-mixed-canary",
             PLANTED.as_bytes(),
+            KEY_ONLY_SUBJECT.as_bytes(),
         ],
     )
     .await;
@@ -1094,6 +1156,15 @@ async fn managed_rules_delivery(test: &mut TestServer) -> Account {
     assert!(
         found(2) > 0,
         "control: the scan finds the planted rule marker"
+    );
+    assert_eq!(
+        found(3),
+        0,
+        "the subject the key-only message's rule matched is stored somewhere: {:?}",
+        hits.iter()
+            .filter(|(_, _, n)| *n == 3)
+            .map(|(subspace, _, _)| subspace)
+            .collect::<Vec<_>>()
     );
 
     for account in [&key, &plain] {

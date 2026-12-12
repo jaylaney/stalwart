@@ -5,7 +5,7 @@
  */
 
 use crate::{
-    api::session::{JmapAccount, za_hidden_capability},
+    api::session::{JmapAccount, za_hidden_capability, za_mdn_account_protected, za_mdn_protected},
     principal::{PrincipalRef, directory_query},
 };
 use common::{
@@ -112,12 +112,15 @@ impl PrincipalGet for Server {
             access_token.has_permission(Permission::JmapPrincipalGetAvailability);
         let mut accounts = AccountObjects::default();
         // Task 6: no object metadata on any account object a key account
-        // reads (`za_hidden_capability`).
+        // reads; the 1.2.3 upgrade: no MDN on any a protected caller reads
+        // (`za_hidden_capability`).
         let za_caller_is_key = self
             .account(access_token.account_id())
             .await
             .caused_by(trc::location!())?
             .is_key_account();
+        let za_caller_protected =
+            za_mdn_protected(self, za_caller_is_key, access_token.account_id()).await?;
         let mut response = GetResponse {
             account_id: request.account_id.into(),
             state: State::Initial.into(),
@@ -174,6 +177,14 @@ impl PrincipalGet for Server {
                         if access_token.is_member(document_id)
                             || access_token.is_shared(document_id)
                         {
+                            let za_mdn_hidden = za_caller_protected
+                                || za_mdn_account_protected(
+                                    self,
+                                    access_token,
+                                    &principal,
+                                    accounts.offers_mdn(self, access_token, document_id)?,
+                                )
+                                .await?;
                             Value::Object(Map::from(vec![(
                                 Key::Property(PrincipalProperty::IdValue(id)),
                                 accounts.account(
@@ -181,8 +192,7 @@ impl PrincipalGet for Server {
                                     access_token,
                                     id,
                                     principal.name(),
-                                    is_key,
-                                    za_caller_is_key,
+                                    (is_key, za_caller_is_key, za_mdn_hidden),
                                 )?,
                             )]))
                         } else {
@@ -239,7 +249,7 @@ impl PrincipalGet for Server {
                                 ),
                             ])),
                         )])
-                        .filter(|(key, _)| za_shown_capability(is_key, false, key)),
+                        .filter(|(key, _)| za_shown_capability(is_key, false, is_key, key)),
                     )),
                     _ => Value::Null,
                 };
@@ -334,24 +344,15 @@ impl AccountObjects {
         access_token: &AccessToken,
         id: Id,
         name: &str,
-        is_key: bool,
-        caller_is_key: bool,
+        (is_key, caller_is_key, mdn_hidden): (bool, bool, bool),
     ) -> trc::Result<PrincipalObject> {
         let account_id = id.document_id();
-        let template = if access_token.is_member(account_id) {
-            &mut self.member_capabilities
-        } else {
-            &mut self.shared_capabilities
-        };
-        let template = match template {
-            Some(template) => template,
-            None => template.insert(Self::capabilities(server, access_token, account_id)?),
-        };
+        let template = self.template(server, access_token, account_id)?;
         let mut capabilities = PrincipalMap::with_capacity(template.len() + 1);
         capabilities.extend(
             template
                 .iter()
-                .filter(|(key, _)| za_shown_capability(is_key, caller_is_key, key))
+                .filter(|(key, _)| za_shown_capability(is_key, caller_is_key, mdn_hidden, key))
                 .map(|(key, value)| (key.clone(), value.clone())),
         );
         capabilities.insert_unchecked(
@@ -383,6 +384,40 @@ impl AccountObjects {
                 Value::Object(capabilities),
             ),
         ])))
+    }
+
+    /// The capabilities upstream offers on `account_id`'s object, built once
+    /// for member accounts and once for shared ones.
+    fn template(
+        &mut self,
+        server: &Server,
+        access_token: &AccessToken,
+        account_id: u32,
+    ) -> trc::Result<&PrincipalMap> {
+        let template = if access_token.is_member(account_id) {
+            &mut self.member_capabilities
+        } else {
+            &mut self.shared_capabilities
+        };
+        Ok(match template {
+            Some(template) => template,
+            None => template.insert(Self::capabilities(server, access_token, account_id)?),
+        })
+    }
+
+    /// The 1.2.3 upgrade: whether upstream offers MDN on `account_id`'s
+    /// object (`za_mdn_account_protected` reads the vault only then).
+    fn offers_mdn(
+        &mut self,
+        server: &Server,
+        access_token: &AccessToken,
+        account_id: u32,
+    ) -> trc::Result<bool> {
+        Ok(self
+            .template(server, access_token, account_id)?
+            .contains_key(&Key::Property(PrincipalProperty::Capability(
+                Capability::Mdn,
+            ))))
     }
 
     fn capabilities(
@@ -479,15 +514,17 @@ impl VisibleMailingList {
 
 /// Spec 6.10: a key principal's calendar capability block is shown with
 /// `mayGetAvailability` false; Task 6: an account object advertises no object
-/// metadata to or for a key account (`za_hidden_capability`).
+/// metadata to or for a key account; the 1.2.3 upgrade: no MDN where
+/// `mdn_hidden` (`za_hidden_capability`).
 fn za_shown_capability(
     is_key: bool,
     caller_is_key: bool,
+    mdn_hidden: bool,
     key: &Key<'_, PrincipalProperty>,
 ) -> bool {
     !matches!(
         key,
         Key::Property(PrincipalProperty::Capability(capability))
-            if za_hidden_capability(is_key, caller_is_key, *capability)
+            if za_hidden_capability(is_key, caller_is_key, mdn_hidden, *capability)
     )
 }

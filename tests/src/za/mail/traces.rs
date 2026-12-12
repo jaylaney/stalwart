@@ -28,7 +28,9 @@ use crate::{
         pop3::{Pop3Connection, ResponseType as Pop3Reply},
         server::TestServer,
         smtp::SmtpConnection,
-        za::{Conn, wait_for_delivery},
+        za::{
+            Conn, clear_planted_vault, plant_markerless_pending, wait_for_delivery, za_setup_token,
+        },
     },
     za::{
         STRONG,
@@ -408,50 +410,150 @@ if header :contains "message-id" ".ereject@" {
 }
 "#;
 const EREJECT_CANARY: &str = "ereject-canary";
+/// The same with a plain `reject` (RFC 5429 section 2.2), its own canary.
+const REJECT_SCRIPT: &str = r#"require ["reject", "variables"];
+if header :contains "message-id" ".plainreject@" {
+    reject "no: ${header.subject}";
+}
+"#;
+const REJECT_CANARY: &str = "reject-mdn-canary";
+/// A pending recipient issued its setup token through the endpoint.
+const PENDING_ISSUED: &str = "keymail77@example.com";
+/// A pending recipient whose issuance stopped before its marker.
+const PENDING_MARKERLESS: &str = "plainmail65@example.com";
+
+/// The recipients of `ereject_reason_is_redacted`.
+#[derive(Clone, Copy, PartialEq)]
+enum Recipient {
+    Key,
+    /// Passwordless, its script installed by the administrator, then its
+    /// token issued: its marker makes it a key account to every cached
+    /// check, so its transaction is masked as a key recipient's.
+    PendingIssued,
+    /// An ordinary account with a password and its script, then its stopped
+    /// issuance's record (`plant_markerless_pending`): cached as ordinary,
+    /// protected only by the fresh predicate B5 reads.
+    PendingMarkerless,
+    Plain,
+}
+
+/// Submits a message from `PLAIN` to `rcpt` with `subject`, its
+/// Message-ID ending in `.{tag}@example.com`, and waits for delivery; the
+/// events of that window.
+async fn submit_traced(
+    test: &TestServer,
+    plain: &Account,
+    rcpt: &str,
+    subject: &str,
+    tag: &str,
+) -> Vec<TracedEvent> {
+    let message = format!(
+        "From: <{PLAIN}>\r\n\
+         To: <{rcpt}>\r\n\
+         Subject: {subject}\r\n\
+         Message-ID: <{:016x}.{tag}@example.com>\r\n\
+         \r\n\
+         {tag} body\r\n",
+        store::rand::random::<u64>()
+    );
+    let traced = Traced::start(traced_types());
+    let mut conn = Conn::open_smtp(SUBMISSION_PORT).await;
+    conn.send("EHLO submit.test\r\n").await;
+    conn.until(&["250 "]).await;
+    conn.exchange(&format!("AUTH PLAIN {}\r\n", sasl_plain(plain)), "235")
+        .await;
+    conn.exchange(&format!("MAIL FROM:<{PLAIN}>\r\n"), "250")
+        .await;
+    conn.exchange(&format!("RCPT TO:<{rcpt}>\r\n"), "250").await;
+    conn.exchange("DATA\r\n", "354").await;
+    conn.exchange(&format!("{message}\r\n.\r\n"), "250").await;
+    conn.exchange("QUIT\r\n", "221").await;
+    wait_for_delivery(test).await;
+    traced.finish().await
+}
+
+/// Whether the sender's message `id` holds `needle`.
+async fn holds(test: &TestServer, account_id: u32, id: u32, needle: &str) -> bool {
+    let row = super::stored_metadata(test, account_id, id).await;
+    let blob = super::stored_blob(test, &row.unarchive().unwrap().blob_hash()).await;
+    blob.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
 
 /// Decision B5 (the 1.2.3 upgrade): an `ereject` reason quotes what the
-/// recipient's script chose, here the subject. For a key recipient both
-/// traces of the refusal, the delivery error (`MessageIngest(Error)`, its
-/// `Reason`) and the bounce's `Delivery(DsnPermFail)` (its `Details`), are
-/// redacted, and no event carries the subject; the authenticated sender
-/// still reads the reason in its bounce. The ordinary recipient's traces
-/// are the control: both carry the reason.
+/// recipient's script chose, here the subject. For a protected recipient,
+/// enrolled or pending, both traces of the refusal, the delivery error
+/// (`MessageIngest(Error)`, its `Reason`) and the bounce's
+/// `Delivery(DsnPermFail)` (its `Details`), are redacted; the authenticated
+/// sender still reads the reason in its bounce. For the key recipient and
+/// the pending one issued its token through the endpoint no event carries
+/// the subject. The pending recipient whose issuance stopped before its
+/// marker reads as ordinary to every cached check, so its transaction's own
+/// traces (the SMTP session's raw input among them) carry the subject as an
+/// ordinary recipient's do; for it no event carries the reason. The
+/// ordinary recipient's traces are the control: both carry the reason.
+///
+/// A plain `reject` (X1) raises no delivery error: delivery answers `Ok`
+/// and queues an MDN holding the reason to the sender, so no
+/// `MessageIngest(Error)` or `DsnPermFail` is traced; for a key recipient
+/// no event carries its canary, and the sender's MDN does.
 async fn ereject_reason_is_redacted(test: &TestServer, key: &Account, plain: &Account) {
     println!("ereject_reason_is_redacted");
+    let admin = test.account("admin@example.com");
     let plain_id = plain.id().document_id();
-    for account in [key, plain] {
-        let client = account.jmap_client().await;
-        let script_id = client
-            .sieve_script_create("za-traces-ereject", EREJECT_SCRIPT, true)
-            .await
-            .unwrap()
-            .take_id();
+
+    let issued = admin
+        .create_passwordless_user_account(
+            PENDING_ISSUED,
+            STRONG,
+            "Pending ereject",
+            &[],
+            user_permissions(),
+        )
+        .await;
+    let mut client = admin.jmap_client().await;
+    client.set_default_account_id(issued.id_string());
+    client
+        .sieve_script_create("za-traces-ereject", EREJECT_SCRIPT, true)
+        .await
+        .unwrap();
+    za_setup_token(admin, PENDING_ISSUED).await;
+    let markerless = admin
+        .create_user_account(
+            PENDING_MARKERLESS,
+            STRONG,
+            "Pending ereject markerless",
+            &[],
+            user_permissions(),
+        )
+        .await;
+    markerless
+        .jmap_client()
+        .await
+        .sieve_script_create("za-traces-ereject", EREJECT_SCRIPT, true)
+        .await
+        .unwrap();
+    plant_markerless_pending(test, markerless.id().document_id()).await;
+
+    for (account, recipient) in [
+        (key, Recipient::Key),
+        (&issued, Recipient::PendingIssued),
+        (&markerless, Recipient::PendingMarkerless),
+        (plain, Recipient::Plain),
+    ] {
+        // The pending recipients' scripts are installed above.
+        let own_script = if matches!(recipient, Recipient::Key | Recipient::Plain) {
+            let client = account.jmap_client().await;
+            let script_id = client
+                .sieve_script_create("za-traces-ereject", EREJECT_SCRIPT, true)
+                .await
+                .unwrap()
+                .take_id();
+            Some((client, script_id))
+        } else {
+            None
+        };
         let sender_before = message_ids(test, plain_id).await;
-        let message = format!(
-            "From: <{PLAIN}>\r\n\
-             To: <{}>\r\n\
-             Subject: {EREJECT_CANARY}\r\n\
-             Message-ID: <{:016x}.ereject@example.com>\r\n\
-             \r\n\
-             ereject body\r\n",
-            account.name(),
-            store::rand::random::<u64>()
-        );
-        let traced = Traced::start(traced_types());
-        let mut conn = Conn::open_smtp(SUBMISSION_PORT).await;
-        conn.send("EHLO submit.test\r\n").await;
-        conn.until(&["250 "]).await;
-        conn.exchange(&format!("AUTH PLAIN {}\r\n", sasl_plain(plain)), "235")
-            .await;
-        conn.exchange(&format!("MAIL FROM:<{PLAIN}>\r\n"), "250")
-            .await;
-        conn.exchange(&format!("RCPT TO:<{}>\r\n", account.name()), "250")
-            .await;
-        conn.exchange("DATA\r\n", "354").await;
-        conn.exchange(&format!("{message}\r\n.\r\n"), "250").await;
-        conn.exchange("QUIT\r\n", "221").await;
-        wait_for_delivery(test).await;
-        let events = traced.finish().await;
+        let events = submit_traced(test, plain, account.name(), EREJECT_CANARY, "ereject").await;
         let reasons = values(
             &events,
             EventType::MessageIngest(MessageIngestEvent::Error),
@@ -462,34 +564,92 @@ async fn ereject_reason_is_redacted(test: &TestServer, key: &Account, plain: &Ac
             EventType::Delivery(trc::DeliveryEvent::DsnPermFail),
             Key::Details,
         );
-        if account.name() == KEY {
-            assert_all_redacted(&reasons, "a key recipient's ereject reason");
-            assert_all_redacted(&dsn, "a key recipient's bounce trace");
-            for event in &events {
-                assert!(
-                    !content(event).contains(EREJECT_CANARY),
-                    "{:?} carries the key recipient's ereject reason: {}",
-                    event.typ,
-                    event.text
-                );
+        let name = account.name();
+        match recipient {
+            Recipient::Key | Recipient::PendingIssued => {
+                assert_all_redacted(&reasons, &format!("{name}'s ereject reason"));
+                assert_all_redacted(&dsn, &format!("{name}'s bounce trace"));
+                for event in &events {
+                    assert!(
+                        !content(event).contains(EREJECT_CANARY),
+                        "{:?} carries {name}'s ereject reason: {}",
+                        event.typ,
+                        event.text
+                    );
+                }
             }
-        } else {
-            assert_any_contains(&reasons, EREJECT_CANARY, "control: the ereject reason");
-            assert_any_contains(&dsn, EREJECT_CANARY, "control: the bounce trace");
+            Recipient::PendingMarkerless => {
+                assert_all_redacted(&reasons, &format!("{name}'s ereject reason"));
+                assert_all_redacted(&dsn, &format!("{name}'s bounce trace"));
+                let reason = format!("no: {EREJECT_CANARY}");
+                for event in &events {
+                    assert!(
+                        !content(event).contains(&reason),
+                        "{:?} carries {name}'s ereject reason: {}",
+                        event.typ,
+                        event.text
+                    );
+                }
+            }
+            Recipient::Plain => {
+                assert_any_contains(&reasons, EREJECT_CANARY, "control: the ereject reason");
+                assert_any_contains(&dsn, EREJECT_CANARY, "control: the bounce trace");
+            }
         }
-        // The sender reads the reason in its bounce, for either recipient.
+        // The sender reads the reason in its bounce, for every recipient.
         let bounce = new_message(test, plain_id, &sender_before).await;
-        let row = super::stored_metadata(test, plain_id, bounce).await;
-        let blob = super::stored_blob(test, &row.unarchive().unwrap().blob_hash()).await;
         assert!(
-            blob.windows(EREJECT_CANARY.len())
-                .any(|w| w == EREJECT_CANARY.as_bytes()),
-            "{}: the sender's bounce carries the reason",
-            account.name()
+            holds(test, plain_id, bounce, EREJECT_CANARY).await,
+            "{name}: the sender's bounce carries the reason"
         );
-        client.sieve_script_deactivate().await.unwrap();
-        client.sieve_script_destroy(&script_id).await.unwrap();
+        if let Some((client, script_id)) = own_script {
+            client.sieve_script_deactivate().await.unwrap();
+            client.sieve_script_destroy(&script_id).await.unwrap();
+        }
     }
+    clear_planted_vault(test, markerless.id().document_id()).await;
+    admin.destroy_account(markerless).await;
+    admin.destroy_account(issued).await;
+
+    // A plain `reject` for the key recipient.
+    let client = key.jmap_client().await;
+    let script_id = client
+        .sieve_script_create("za-traces-reject", REJECT_SCRIPT, true)
+        .await
+        .unwrap()
+        .take_id();
+    let sender_before = message_ids(test, plain_id).await;
+    let events = submit_traced(test, plain, key.name(), REJECT_CANARY, "plainreject").await;
+    assert!(
+        values(
+            &events,
+            EventType::MessageIngest(MessageIngestEvent::Error),
+            Key::Reason
+        )
+        .is_empty()
+            && values(
+                &events,
+                EventType::Delivery(trc::DeliveryEvent::DsnPermFail),
+                Key::Details
+            )
+            .is_empty(),
+        "a plain reject raises no delivery error or bounce trace"
+    );
+    for event in &events {
+        assert!(
+            !content(event).contains(REJECT_CANARY),
+            "{:?} carries the key recipient's reject reason: {}",
+            event.typ,
+            event.text
+        );
+    }
+    let mdn = new_message(test, plain_id, &sender_before).await;
+    assert!(
+        holds(test, plain_id, mdn, REJECT_CANARY).await,
+        "control: the sender's MDN carries the rejected message's reason"
+    );
+    client.sieve_script_deactivate().await.unwrap();
+    client.sieve_script_destroy(&script_id).await.unwrap();
 }
 
 /// Ruling 135 (M14, mutation a057; mail spec 10, ruling R59): a key

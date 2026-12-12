@@ -6675,6 +6675,36 @@ async fn mdn_send_as(
         .await
 }
 
+/// The account object `caller`'s `Principal/get` lists for principal `id`.
+async fn principal_account(caller: &Account, id: &str) -> serde_json::Value {
+    let response = caller
+        .jmap_get(MethodObject::Principal, [PrincipalProperty::Accounts], [id])
+        .await;
+    let list = response.list();
+    assert_eq!(list.len(), 1, "Principal/get of {id}: {response:?}");
+    list[0]["accounts"][id].clone()
+}
+
+/// The ids of a JSON array (`null` is empty), sorted.
+fn sorted_ids(ids: &serde_json::Value) -> Vec<String> {
+    let mut ids = ids
+        .as_array()
+        .map(|ids| {
+            ids.iter()
+                .map(|id| id.as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    ids.sort();
+    ids
+}
+
+fn sorted<const N: usize>(ids: [&String; N]) -> Vec<String> {
+    let mut ids = ids.into_iter().cloned().collect::<Vec<_>>();
+    ids.sort();
+    ids
+}
+
 /// The method error of a single-call response: its type and call id.
 fn method_error(response: &JmapResponse) -> (String, String) {
     let call = &response.0["methodResponses"][0];
@@ -6688,10 +6718,17 @@ fn method_error(response: &JmapResponse) -> (String, String) {
 /// Design, MDN row (the 1.2.3 upgrade): `MDN/send` and `MDN/parse` answer
 /// `forbidden` with the call's id when the caller or the request account is
 /// protected (pending or enrolled), a keyed session targeting an ordinary
-/// shared account included; no key account offers or maps
-/// `urn:ietf:params:jmap:mdn`. For an ordinary caller and account, a mixed
-/// `MDN/parse` lists a protected blob id in `notFound` beside an
-/// inaccessible one and parses the rest, and a mixed `MDN/send` answers
+/// shared account included; no protected caller's session or
+/// `Principal/get` offers or maps `urn:ietf:params:jmap:mdn`, and no
+/// protected account's object offers it. The pending caller is an ordinary
+/// account with a password whose issuance stopped before its marker
+/// (`plant_markerless_pending`), the state the cached key flag misses; the
+/// pending account the administrator targets was issued its token through
+/// the endpoint. For an ordinary caller and account, a mixed `MDN/parse`
+/// lists a protected blob id in `notFound` and parses the rest, its list
+/// ordered so that sources of accounts with different answers follow each
+/// other, and an ordinary caller without `Impersonate` gets upstream's
+/// `notFound` for another account's message; a mixed `MDN/send` answers
 /// `notSent` with `notFound` ("Email not found.") for the missing source,
 /// skips its `$mdnsent` update and sends the ordinary receipt once.
 pub async fn protected_mdn(test: &TestServer) {
@@ -6782,6 +6819,45 @@ pub async fn protected_mdn(test: &TestServer) {
         .unwrap()
         .take_blob_id();
 
+    // An ordinary caller with a password and without `Impersonate`, and a
+    // pending caller with a password (its stopped issuance's record planted
+    // after its upload). Each uploads a blob of its own.
+    let plain = admin
+        .create_user_account(
+            "mdn-plain@example.com",
+            STRONG,
+            "MDN plain",
+            &[],
+            user_permissions(),
+        )
+        .await;
+    let pending_caller = admin
+        .create_user_account(
+            "mdn-pending-caller@example.com",
+            STRONG,
+            "MDN pending caller",
+            &[],
+            user_permissions(),
+        )
+        .await;
+    let plain_id = plain.id_string().to_string();
+    let pending_caller_id = pending_caller.id_string().to_string();
+    let plain_blob = plain
+        .jmap_client()
+        .await
+        .upload(None, b"za-mdn plain upload".to_vec(), None)
+        .await
+        .unwrap()
+        .take_blob_id();
+    let pending_blob = pending_caller
+        .jmap_client()
+        .await
+        .upload(None, b"za-mdn pending upload".to_vec(), None)
+        .await
+        .unwrap()
+        .take_blob_id();
+    crate::utils::za::plant_markerless_pending(test, pending_caller.id().document_id()).await;
+
     // A protected caller: john, on its own account and on the admin's
     // shared one; then the admin on john's and on the pending account.
     for (caller, account_id, what) in [
@@ -6800,6 +6876,16 @@ pub async fn protected_mdn(test: &TestServer) {
             admin,
             pending_id.as_str(),
             "an ordinary caller on a pending account",
+        ),
+        (
+            &pending_caller,
+            pending_caller_id.as_str(),
+            "a pending caller on its own account",
+        ),
+        (
+            admin,
+            pending_caller_id.as_str(),
+            "an ordinary caller on a markerless pending account",
         ),
     ] {
         let parse = mdn_parse_as(caller, account_id, &[john_blob.as_str()]).await;
@@ -6854,6 +6940,68 @@ pub async fn protected_mdn(test: &TestServer) {
         "control: the admin's primary MDN account"
     );
 
+    // The pending caller's session and `Principal/get` offer no MDN on any
+    // account object and map none; nor does the administrator's
+    // `Principal/get` of the pending account. The ordinary caller's own
+    // are the controls: upstream offers MDN on them.
+    let session = pending_caller.jmap_session_object().await.into_inner();
+    let accounts = session["accounts"].as_object().unwrap();
+    assert!(
+        accounts.contains_key(pending_caller_id.as_str()),
+        "the pending caller's session lists its account: {session}"
+    );
+    for (account_id, account) in accounts {
+        assert!(
+            account["accountCapabilities"]
+                .get("urn:ietf:params:jmap:mdn")
+                .is_none(),
+            "the pending caller's session offers MDN for {account_id}: {session}"
+        );
+    }
+    assert!(
+        session["primaryAccounts"]
+            .get("urn:ietf:params:jmap:mdn")
+            .is_none(),
+        "the pending caller's session maps MDN to a primary account: {session}"
+    );
+    for (caller, what) in [
+        (&pending_caller, "the pending caller's own Principal/get"),
+        (
+            admin,
+            "the administrator's Principal/get of the pending caller",
+        ),
+    ] {
+        let account = principal_account(caller, &pending_caller_id).await;
+        assert!(
+            account["accountCapabilities"].is_object(),
+            "{what} lists the account: {account}"
+        );
+        assert!(
+            account["accountCapabilities"]
+                .get("urn:ietf:params:jmap:mdn")
+                .is_none(),
+            "{what} offers MDN: {account}"
+        );
+    }
+    let session = plain.jmap_session_object().await.into_inner();
+    assert!(
+        session["accounts"][plain_id.as_str()]["accountCapabilities"]
+            .get("urn:ietf:params:jmap:mdn")
+            .is_some(),
+        "control: the ordinary caller's account offers MDN: {session}"
+    );
+    assert_eq!(
+        session["primaryAccounts"]["urn:ietf:params:jmap:mdn"], plain_id,
+        "control: the ordinary caller's primary MDN account"
+    );
+    let account = principal_account(&plain, &plain_id).await;
+    assert!(
+        account["accountCapabilities"]
+            .get("urn:ietf:params:jmap:mdn")
+            .is_some(),
+        "control: the ordinary caller's Principal/get offers MDN: {account}"
+    );
+
     // An ordinary mixed MDN/send: the missing source is not sent and keeps
     // no update; the other receipt goes out once.
     let missing = Id::from_parts(0, 4_000_000).to_string();
@@ -6900,8 +7048,12 @@ pub async fn protected_mdn(test: &TestServer) {
     }
     assert_eq!(receipts.len(), 1, "the ordinary receipt is delivered once");
 
-    // An ordinary mixed MDN/parse: the receipt parses; john's sealed blob
-    // and an inaccessible id are not found.
+    // An ordinary mixed MDN/parse: the receipt parses; john's sealed blob,
+    // the pending caller's upload and a reserved id naming john's account
+    // are not found. The administrator holds `Impersonate`, so upstream
+    // would open each of them: the classification answers for them. The
+    // list alternates answers (the administrator's, john's, then the pending
+    // caller's after john's memo entry).
     let receipt_blob = admin_client
         .email_get(&receipts[0], Some([Property::BlobId]))
         .await
@@ -6910,8 +7062,8 @@ pub async fn protected_mdn(test: &TestServer) {
         .blob_id()
         .unwrap()
         .to_string();
-    let inaccessible = BlobId::new(
-        BlobHash::generate(b"za-mdn inaccessible"),
+    let reserved = BlobId::new(
+        BlobHash::generate(b"za-mdn reserved"),
         BlobClass::Reserved {
             account_id: john.id().document_id(),
             expires: u64::MAX - 1,
@@ -6924,7 +7076,8 @@ pub async fn protected_mdn(test: &TestServer) {
         &[
             receipt_blob.as_str(),
             john_blob.as_str(),
-            inaccessible.as_str(),
+            pending_blob.as_str(),
+            reserved.as_str(),
         ],
     )
     .await;
@@ -6934,16 +7087,48 @@ pub async fn protected_mdn(test: &TestServer) {
         result[1]["parsed"][receipt_blob.as_str()].is_object(),
         "the ordinary receipt parses: {parse:?}"
     );
-    let mut not_found = result[1]["notFound"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|id| id.as_str().unwrap().to_string())
-        .collect::<Vec<_>>();
-    not_found.sort();
-    let mut expected = vec![john_blob.clone(), inaccessible.clone()];
-    expected.sort();
-    assert_eq!(not_found, expected, "{parse:?}");
+    assert_eq!(
+        sorted_ids(&result[1]["notFound"]),
+        sorted([&john_blob, &pending_blob, &reserved]),
+        "{parse:?}"
+    );
+    assert_eq!(
+        sorted_ids(&result[1]["notParsable"]),
+        Vec::<String>::new(),
+        "{parse:?}"
+    );
+
+    // An ordinary caller without `Impersonate`: its own upload is read and
+    // is not an MDN; john's sealed blob is not found by the classification,
+    // and the administrator's message by upstream's access check.
+    let parse = mdn_parse_as(
+        &plain,
+        &plain_id,
+        &[
+            plain_blob.as_str(),
+            john_blob.as_str(),
+            receipt_blob.as_str(),
+        ],
+    )
+    .await;
+    let result = &parse.0["methodResponses"][0];
+    assert_eq!(result[0], "MDN/parse", "{parse:?}");
+    assert_eq!(
+        sorted_ids(&result[1]["notParsable"]),
+        sorted([&plain_blob]),
+        "{parse:?}"
+    );
+    assert_eq!(
+        sorted_ids(&result[1]["notFound"]),
+        sorted([&john_blob, &receipt_blob]),
+        "{parse:?}"
+    );
+    assert!(
+        result[1]["parsed"]
+            .as_object()
+            .is_none_or(|parsed| parsed.is_empty()),
+        "{parse:?}"
+    );
 
     // Cleanup
     admin
@@ -6953,6 +7138,9 @@ pub async fn protected_mdn(test: &TestServer) {
         )
         .await;
     admin.destroy_account(pending).await;
+    crate::utils::za::clear_planted_vault(test, pending_caller.id().document_id()).await;
+    admin.destroy_account(pending_caller).await;
+    admin.destroy_account(plain).await;
     test.destroy_all_mailboxes(admin).await;
     test.blob_expire_all().await;
     test.assert_is_empty().await;
