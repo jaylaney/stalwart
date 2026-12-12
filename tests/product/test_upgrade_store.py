@@ -25,6 +25,7 @@ import textwrap
 import time
 import unittest
 
+import upgrade_matrix
 import upgrade_store
 from upgrade_store import GateError, HarnessError
 
@@ -951,6 +952,199 @@ class ProductionRecordTests(unittest.TestCase):
         for found in ({owner: [2, 3]}, {owner: [3, 4]}, {}, {owner + 1: [3]}):
             with self.subTest(found=found), self.assertRaises(GateError):
                 upgrade_store.expect_token_grants(record, found, {"inside"}, "t")
+
+
+RAW_REPORT = textwrap.dedent("""\
+    upgrade-store-raw-scan 1
+    kind name=sst files=3 bytes=4096 frames=12 lz4=30 unscanned=0
+    kind name=wal files=1 bytes=2048 frames=2 lz4=0 unscanned=0
+    kind name=other files=4 bytes=100 frames=0 lz4=0 unscanned=0
+    hit label=control-mail kind=sst files=1
+    hit label=control-event kind=wal files=1
+    end files=8 bytes=6244 unscanned=0
+    """)
+
+
+class RawPassTests(unittest.TestCase):
+    """The raw pass over every file of the stopped store: its report and its gate."""
+
+    def test_a_clean_raw_pass_passes(self):
+        report = upgrade_store.parse_raw_report(RAW_REPORT)
+        summary = upgrade_store.raw_verdict(report, LEAK_MARKERS)
+        self.assertEqual(summary["controls"], {"control-mail": 1, "control-event": 1})
+        self.assertEqual(summary["files"], 8)
+
+    def test_a_private_hit_fails(self):
+        for line in ("hit label=private-mail kind=sst files=1",
+                     "hit label=private-event kind=other files=2"):
+            report = upgrade_store.parse_raw_report(
+                RAW_REPORT.replace("end files", line + "\nend files"))
+            with self.subTest(line=line), self.assertRaises(GateError):
+                upgrade_store.raw_verdict(report, LEAK_MARKERS)
+
+    def test_a_missing_control_fails(self):
+        report = upgrade_store.parse_raw_report(
+            RAW_REPORT.replace("hit label=control-event kind=wal files=1\n", ""))
+        with self.assertRaises(GateError):
+            upgrade_store.raw_verdict(report, LEAK_MARKERS)
+
+    def test_an_unscanned_region_fails(self):
+        for kind, cls in (("sst", "zstd"), ("wal", "log-format")):
+            text = (RAW_REPORT
+                    .replace(f"kind name={kind} files=", f"kind name={kind} files=", 1))
+            lines = text.splitlines()
+            out = []
+            for line in lines:
+                if line.startswith(f"kind name={kind} "):
+                    line = line.replace("unscanned=0", "unscanned=1")
+                    out.append(line)
+                    out.append(f"unscanned kind={kind} class={cls} count=1")
+                    continue
+                out.append(line.replace("end files=8 bytes=6244 unscanned=0",
+                                        "end files=8 bytes=6244 unscanned=1"))
+            report = upgrade_store.parse_raw_report("\n".join(out) + "\n")
+            with self.subTest(kind=kind), self.assertRaises(GateError):
+                upgrade_store.raw_verdict(report, LEAK_MARKERS)
+
+    def test_malformed_raw_reports_fail(self):
+        for text in ("", RAW_REPORT.replace("raw-scan 1", "raw-scan 2"),
+                     RAW_REPORT.replace("end files=8", "end files=9"),
+                     RAW_REPORT.replace("bytes=6244", "bytes=6245"),
+                     RAW_REPORT.replace("unscanned=0\nkind name=wal",
+                                        "unscanned=2\nkind name=wal"),
+                     RAW_REPORT.replace("hit label=control-mail kind=sst",
+                                        "hit label=unknown kind=sst"),
+                     RAW_REPORT.replace("hit label=control-mail kind=sst",
+                                        "hit label=control-mail kind=blob"),
+                     RAW_REPORT + "extra\n"):
+            with self.subTest(text=text), self.assertRaises(GateError):
+                upgrade_store.raw_verdict(upgrade_store.parse_raw_report(text),
+                                          LEAK_MARKERS)
+
+
+class MatrixCheckTests(unittest.TestCase):
+    """The control matrix's checkers: each refusal beside its positive control, the absence
+    of side effects, and the end of a session at a credential change."""
+
+    def test_a_refusal_passes(self):
+        upgrade_matrix.expect_refused(("jmap-error", "forbidden"), ("jmap-error", "forbidden"),
+                                      "registration options")
+        upgrade_matrix.expect_refused(("http", 403), ("http", 403), "PROPPATCH")
+
+    def test_a_refusal_answered_as_success_fails(self):
+        for observed in (("created", "fixture"), ("http", 207), ("jmap-error", "invalidArguments"),
+                         ("updated", "singleton"), None):
+            with self.subTest(observed=observed), self.assertRaises(GateError):
+                upgrade_matrix.expect_refused(observed, ("jmap-error", "forbidden"), "a refusal")
+
+    def test_a_positive_control_that_fails_fails(self):
+        upgrade_matrix.expect_served(("http", 207), ("http", 207), "an ordinary PROPPATCH")
+        for observed in (("http", 403), ("http", 500), ("jmap-error", "forbidden"), None):
+            with self.subTest(observed=observed), self.assertRaises(GateError):
+                upgrade_matrix.expect_served(observed, ("http", 207), "an ordinary PROPPATCH")
+
+    def test_a_side_effect_after_a_refusal_fails(self):
+        upgrade_matrix.expect_unchanged({"hours": None, "rows": []},
+                                        {"hours": None, "rows": []}, "the refusal")
+        for after in ({"hours": {"enable": True}, "rows": []}, {"hours": None, "rows": ["x"]},
+                      {"hours": None}):
+            with self.subTest(after=after), self.assertRaises(GateError):
+                upgrade_matrix.expect_unchanged({"hours": None, "rows": []}, after,
+                                                "the refusal")
+
+    def test_a_session_that_ends_as_documented_passes(self):
+        ended = {
+            "imap": {"lines": ["* BYE Account access changed"], "eof": True},
+            "idle": {"lines": ["* BYE Account access changed"], "eof": True},
+            "pop3": {"lines": [], "eof": True},
+            "sieve": {"lines": ['NO "Account access changed"'], "eof": True},
+            "smtp": {"lines": ["421 4.7.0 Account access changed"], "eof": True},
+            "websocket": {"frames": [], "close": 1008, "eof": True},
+            "eventsource": {"events": [], "eof": True},
+        }
+        for protocol, transcript in ended.items():
+            with self.subTest(protocol=protocol):
+                upgrade_matrix.expect_ended(protocol, transcript, "a password change")
+
+    def test_a_session_that_survives_a_credential_change_fails(self):
+        survived = {
+            "imap": [{"lines": ["m9 OK NOOP completed"], "eof": False},
+                     {"lines": ["* BYE x", "m9 OK done"], "eof": True},
+                     {"lines": [], "eof": False}],
+            "idle": [{"lines": ["i1 OK IDLE completed"], "eof": False},
+                     {"lines": ["* 3 EXISTS", "* BYE Account access changed"], "eof": True}],
+            "pop3": [{"lines": ["+OK 1 120"], "eof": False},
+                     {"lines": ["-ERR refused"], "eof": True}, {"lines": [], "eof": False}],
+            "sieve": [{"lines": ['"s" ACTIVE', "OK"], "eof": False},
+                      {"lines": ["NO x"], "eof": False}],
+            "smtp": [{"lines": ["250 2.1.0 OK"], "eof": False},
+                     {"lines": ["421 x"], "eof": False},
+                     {"lines": ["421 4.3.2 localhost Session open for too long."],
+                      "eof": True}],
+            "websocket": [{"frames": ["Response"], "close": None, "eof": False},
+                          {"frames": [], "close": 1000, "eof": True},
+                          {"frames": ["StateChange"], "close": 1008, "eof": True}],
+            "eventsource": [{"events": ["state"], "eof": False},
+                            {"events": ["state"], "eof": True}, {"events": [], "eof": False}],
+        }
+        for protocol, transcripts in survived.items():
+            for transcript in transcripts:
+                with self.subTest(protocol=protocol, transcript=transcript), \
+                        self.assertRaises(GateError):
+                    upgrade_matrix.expect_ended(protocol, transcript, "a password change")
+
+    def test_an_ordinary_session_that_survives_upstreams_end_fails(self):
+        upgrade_matrix.expect_closed("pop3", {"lines": [], "eof": True}, "ordinary change")
+        upgrade_matrix.expect_closed("imap", {"lines": ["* BYE gone"], "eof": True,
+                                              "tag": "p2"}, "ordinary change")
+        survived = {
+            "imap": {"lines": ["p2 OK NOOP completed"], "eof": True, "tag": "p2"},
+            "pop3": {"lines": ["+OK 1 120"], "eof": False},
+            "sieve": {"lines": ["NO x"], "eof": False},
+            "websocket": {"frames": ["StateChange"], "close": 1008, "eof": True},
+            "eventsource": {"events": ["state"], "eof": True},
+        }
+        for protocol, transcript in survived.items():
+            with self.subTest(protocol=protocol), self.assertRaises(GateError):
+                upgrade_matrix.expect_closed(protocol, transcript, "ordinary change")
+
+    def test_a_kept_session_must_be_served(self):
+        upgrade_matrix.expect_kept("imap", {"lines": ["m9 OK NOOP completed"], "eof": False},
+                                   "an unrelated vault write", tag="m9")
+        for transcript in ({"lines": ["* BYE Account access changed"], "eof": True},
+                           {"lines": [], "eof": False}):
+            with self.subTest(transcript=transcript), self.assertRaises(GateError):
+                upgrade_matrix.expect_kept("imap", transcript, "an unrelated vault write",
+                                           tag="m9")
+
+
+class FakeServer:
+    url = "http://127.0.0.1:8080"
+    public_origin = "https://localhost"
+
+
+class PasskeyHelperControlTests(unittest.TestCase):
+    """The passkey helper is required, and a missing or failing helper fails its step."""
+
+    def test_a_missing_helper_is_refused(self):
+        with tempfile.TemporaryDirectory() as raw:
+            with self.assertRaises(GateError):
+                upgrade_matrix.require_helper(Path(raw) / "absent")
+            plain = Path(raw) / "plain"
+            plain.write_text("not executable\n")
+            with self.assertRaises(GateError):
+                upgrade_matrix.require_helper(plain)
+
+    def test_the_helper_controls_pass_when_both_are_refused(self):
+        with tempfile.TemporaryDirectory() as raw:
+            labels = upgrade_matrix.helper_controls(FakeServer(), Path(raw))
+            self.assertEqual(len(labels), 2)
+
+    def test_a_failing_helper_that_is_accepted_fails(self):
+        succeeding = "#!/bin/sh\nprintf '%s' '{\"credential\":{\"k\":1}}'\n"
+        with tempfile.TemporaryDirectory() as raw:
+            with self.assertRaises(GateError):
+                upgrade_matrix.helper_controls(FakeServer(), Path(raw), failing=succeeding)
 
 
 if __name__ == "__main__":

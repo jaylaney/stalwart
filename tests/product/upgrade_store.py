@@ -43,6 +43,8 @@ sys.path.insert(0, str(HERE.parent / "caldav_client"))
 import fresh_store  # noqa: E402  (FreshServer, Gate, the protocol helpers)
 from fresh_store import GateError, expect, http, tls_context  # noqa: E402
 import runner  # noqa: E402  (process control, redaction, retained logs)
+import upgrade_matrix  # noqa: E402  (part B2's control matrix)
+import upgrade_passkey_masked  # noqa: E402  (Task 2's fixture origin)
 
 PREFIX = "upgrade store: "
 DOMAIN = "upgrade-store.test"
@@ -892,6 +894,10 @@ class Inspector:
         raw = self.run_mode("leak-scan", state_root, running, ("--markers", str(markers_path)))
         return parse_leak_report(raw), raw
 
+    def raw_scan(self, state_root, running, markers_path):
+        raw = self.run_mode("raw-scan", state_root, running, ("--markers", str(markers_path)))
+        return parse_raw_report(raw), raw
+
 
 TOKENS_FORMAT = "upgrade-store-tokens 1"
 TOKENS_LINE = re.compile(r"^field153 account=(\d+) grants=((?:\d+(?:,\d+)*)?)$")
@@ -992,6 +998,71 @@ def leak_verdict(report, log_hits, markers):
            + ", ".join(f"{family} {kind} {count}"
                        for (family, kind), count in sorted(report["unscanned"].items())))
     return {"controls": controls, "values": report["totals"]["values"]}
+
+
+RAW_FORMAT = "upgrade-store-raw-scan 1"
+RAW_KIND = re.compile(r"^kind name=(sst|blob|wal|manifest|other) files=(\d+) bytes=(\d+) "
+                      r"frames=(\d+) lz4=(\d+) unscanned=(\d+)$")
+RAW_UNSCANNED = re.compile(r"^unscanned kind=(\S+) class=([a-z0-9-]+) count=(\d+)$")
+RAW_HIT = re.compile(r"^hit label=([a-z0-9-]+) kind=(\S+) files=(\d+)$")
+RAW_END = re.compile(r"^end files=(\d+) bytes=(\d+) unscanned=(\d+)$")
+
+
+def parse_raw_report(text):
+    """The raw pass's report: per kind of file counts, unscanned classes and hits."""
+    body, last = report_lines(text, RAW_FORMAT, "raw pass")
+    end = RAW_END.match(last)
+    expect(end is not None, "the raw pass report has no trailer")
+    kinds, unscanned, hits = {}, {}, {}
+    for line in body:
+        if match := RAW_KIND.match(line):
+            expect(match[1] not in kinds, f"the raw pass names kind {match[1]} twice")
+            kinds[match[1]] = {"files": int(match[2]), "bytes": int(match[3]),
+                               "frames": int(match[4]), "lz4": int(match[5]),
+                               "unscanned": int(match[6])}
+        elif match := RAW_UNSCANNED.match(line):
+            key = (match[1], match[2])
+            expect(match[1] in kinds and key not in unscanned,
+                   "the raw pass reports an unscanned class out of place")
+            unscanned[key] = int(match[3])
+        elif match := RAW_HIT.match(line):
+            key = (match[1], match[2])
+            expect(match[2] in kinds and key not in hits and int(match[3]) > 0,
+                   "the raw pass reports a hit out of place")
+            hits[key] = int(match[3])
+        else:
+            raise GateError("the raw pass report holds an unknown line")
+    for name, counts in kinds.items():
+        classes = sum(count for (kind, _), count in unscanned.items() if kind == name)
+        expect(classes == counts["unscanned"],
+               f"kind {name}'s unscanned classes do not match its count")
+    totals = {key: sum(counts[key] for counts in kinds.values())
+              for key in ("files", "bytes", "unscanned")}
+    expect((totals["files"], totals["bytes"], totals["unscanned"])
+           == (int(end[1]), int(end[2]), int(end[3])),
+           "the raw pass report's trailer does not match its kinds")
+    return {"kinds": kinds, "unscanned": unscanned, "hits": hits, "totals": totals}
+
+
+def raw_verdict(report, markers):
+    """The raw pass's gate: no private marker in any file of the store, every positive
+    control found in one, no unscanned region. `markers` maps each label to its kind."""
+    found = {}
+    for (label, kind), files in report["hits"].items():
+        expect(label in markers, f"the raw pass reports an unknown label {label}")
+        expect(markers[label] != "private",
+               f"the raw pass found private marker {label} in {files} {kind} files")
+        found[label] = found.get(label, 0) + files
+    controls = {label: found.get(label, 0) for label, kind in markers.items()
+                if kind == "control"}
+    expect(controls, "the raw pass has no positive control")
+    for label, count in controls.items():
+        expect(count > 0, f"the raw pass did not find positive control {label} in any file")
+    missed = report["totals"]["unscanned"]
+    expect(missed == 0, f"the raw pass could not read {missed} regions: "
+           + ", ".join(f"{kind} {cls} {count}"
+                       for (kind, cls), count in sorted(report["unscanned"].items())))
+    return {"controls": controls, "files": report["totals"]["files"]}
 
 
 def scan_logs(paths, markers):
@@ -1396,6 +1467,8 @@ class Run:
             for path in sorted(server_logs.iterdir()):
                 texts["server-" + path.name] = path.read_text(errors="replace")
         texts["upgrade-store.log"] = "\n".join(self.lines) + "\n"
+        if getattr(self, "matrix_table", None):
+            texts["matrix.md"] = self.matrix_table
         texts["evidence.jsonl"] = self.evidence.text()
         texts["record.json"] = json.dumps(public_record(self.record), indent=1,
                                           sort_keys=True) + "\n"
@@ -2547,33 +2620,56 @@ def production_after_restart(lane):
 def production_leak_scan(lane):
     """The stopped copy and every server log, searched for the private markers, with the
     ordinary positive controls."""
-    run, prod = lane.run, lane.run.production
-    markers_path = run.work / "markers.txt"
+    prod = lane.run.production
+    leak_scans(lane, prod["markers"], prod["kinds"])
+
+
+def leak_scans(lane, markers, kinds):
+    """Both passes over the stopped copy, and every server log: the logical pass over the
+    store's decoded values, then the raw pass over every file of the data directory. A
+    private marker anywhere, a positive control missing from either pass or an unscanned
+    value or region fails the gate."""
+    run = lane.run
+    expect(lane.server.child is None, f"{lane.name}: the leak scans need the stopped copy")
+    markers_path = run.work / f"markers-{lane.name}.txt"
     descriptor = os.open(markers_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "w") as out:
-        for label, marker in prod["markers"].items():
+        for label, marker in markers.items():
             out.write(f"{label} {marker}\n")
     try:
-        report, raw = run.inspector.leak_scan(lane.server.directory,
-                                              lane.server.child is not None, markers_path)
+        report, raw = run.inspector.leak_scan(lane.server.directory, False, markers_path)
+        raw_report, raw_text = run.inspector.raw_scan(lane.server.directory, False,
+                                                      markers_path)
     finally:
         markers_path.unlink()
     run.evidence.note(f"{lane.name}: leak scan", report=raw)
+    run.evidence.note(f"{lane.name}: raw pass", report=raw_text)
     logs = sorted(path for path in (run.work / "server-logs").iterdir() if path.is_file())
-    log_hits = scan_logs(logs, prod["markers"])
-    summary = leak_verdict(report, log_hits, prod["kinds"])
+    log_hits = scan_logs(logs, markers)
+    summary = leak_verdict(report, log_hits, kinds)
+    raw_summary = raw_verdict(raw_report, kinds)
     families = ", ".join(f"{name} {counts['values']}"
                          for name, counts in sorted(report["families"].items())
                          if counts["values"])
     hits = ", ".join(f"{label} in {family} ({counts['keys']} keys, {counts['values']} values)"
                      for (label, family), counts in sorted(report["hits"].items()))
     lane.log(f"{lane.name}: leak scan: {summary['values']} values read, none unscanned "
-             f"({families}); private markers {len(prod['kinds']) - len(summary['controls'])}, "
+             f"({families}); private markers {len(kinds) - len(summary['controls'])}, "
              f"none found in the store or in {len(logs)} server logs; controls found: {hits}")
+    file_kinds = ", ".join(f"{name} {counts['files']} files {counts['bytes']} bytes "
+                           f"{counts['lz4']} LZ4 blocks {counts['frames']} zstd frames"
+                           for name, counts in sorted(raw_report["kinds"].items()))
+    raw_hits = ", ".join(f"{label} in {files} {kind} files"
+                         for (label, kind), files in sorted(raw_report["hits"].items()))
+    lane.log(f"{lane.name}: raw pass: {raw_summary['files']} files, no unscanned region "
+             f"({file_kinds}); no private marker in any file; controls found: {raw_hits}")
     lane.record.setdefault("observations", {})[f"{lane.name} leak scan"] = {
         "families": report["families"], "hits": {f"{label} {family}": counts for
                                                  (label, family), counts in report["hits"].items()},
-        "logs": len(logs)}
+        "logs": len(logs),
+        "raw": {"kinds": raw_report["kinds"],
+                "hits": {f"{label} {kind}": files
+                         for (label, kind), files in raw_report["hits"].items()}}}
 
 
 def lane_production(lane):
@@ -2617,6 +2713,46 @@ def lane_production(lane):
 
 
 LANES["production"] = lane_production
+
+
+def lane_matrix(lane):
+    """Part B2: the final-product control matrix on a copy of its own, after the production
+    order (the role update, the vacation apply and the operator's reindex), then both leak
+    passes over the stopped copy with the matrix's planted markers."""
+    run = lane.run
+    # The passkey fixtures' relying party is https://localhost (Task 2).
+    lane.server.public_origin = upgrade_passkey_masked.PUBLIC_ORIGIN
+    lane.start(STALWART_CONVERT_LEGACY_VACATION="apply",
+               STALWART_UPDATE_ROLE_PERMISSIONS="true")
+    reindex(lane, (O1, *KEY_ACCOUNTS, *PRODUCTION_ACCOUNTS))
+    ports = {"pop3": runner.port(), "manageSieve": runner.port()}
+    for protocol, port in ports.items():
+        lane.server.create("NetworkListener", {
+            "name": f"matrix-{protocol.lower()}", "protocol": protocol,
+            "bind": {f"127.0.0.1:{port}": True}, "useTls": True, "implicitTls": True})
+    lane.log(f"{lane.name}: added loopback POP3 and ManageSieve listeners (implicit TLS)")
+    lane.restart()
+    markers, kinds = {}, {}
+
+    def plant_marker(label, kind):
+        marker = new_marker(kind)
+        markers[label], kinds[label] = marker, kind
+        run.redactor.secret(marker)
+        return marker
+
+    scratch = run.work / "scratch" / lane.name
+    scratch.mkdir(parents=True, mode=0o700)
+    matrix = upgrade_matrix.Matrix(lane.server, run.args.passkey_client, scratch, lane.log,
+                                   plant_marker, ports["pop3"], ports["manageSieve"])
+    rows = run.step(f"{lane.name}: the control matrix", matrix.run)
+    run.matrix_table = upgrade_matrix.render(rows)
+    lane.record.setdefault("observations", {})["matrix"] = rows
+    lane.log(f"{lane.name}: the control matrix passed, {len(rows)} rows")
+    lane.stop()
+    leak_scans(lane, markers, kinds)
+
+
+LANES["matrix"] = lane_matrix
 
 
 def lane_list(text):
