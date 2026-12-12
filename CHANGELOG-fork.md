@@ -72,8 +72,8 @@ Follow these steps in order. The sections below give the detail of each.
 4. Make the first normal start one node with both `STALWART_CONVERT_LEGACY_VACATION=apply` and
    `STALWART_UPDATE_ROLE_PERMISSIONS=true` (vacation step 3, Default roles). If `apply` refuses
    to start, restore the snapshot as vacation step 3 says. Start any other node after it, without
-   either variable. The role update does not add the masked-address permissions; if ordinary
-   accounts should use masked addresses, add them now (Default roles).
+   either variable. Then add the masked-address permissions, which the role update does not add,
+   to the default user, group and administrator roles (Default roles).
 5. Reindex ordinary accounts' mail and wait until the index queue reports `total` 0 (Search after
    the upgrade). Key accounts need no step.
 6. Remove both variables from the service's environment.
@@ -224,10 +224,16 @@ Other actions:
   The role update does not add `sysMaskedEmailGet`, `sysMaskedEmailCreate`,
   `sysMaskedEmailUpdate`, `sysMaskedEmailDestroy` and `sysMaskedEmailQuery` to the roles a
   `0.4.0-beta.1` store already holds: they were enterprise-only before upstream 1.1.1, so those
-  roles never held them, and the update adds only permissions introduced after 1.0.0. If ordinary
-  accounts should use masked addresses, add the five to the default user role, and to any custom
-  role that should have them, with an administrator (`x:Role/set`) after the role-update start.
-  Key accounts are refused masked addresses either way.
+  roles never held them, and the update adds only permissions introduced after 1.0.0. A fresh
+  1.2.3 store gives the five to its default user, group and administrator roles, so add them to
+  the same roles after the role-update start (Cutover, step 4) for the upgraded store to match;
+  leave them out only if no ordinary account should use masked addresses. As an administrator:
+  read `defaultUserRoleIds`, `defaultGroupRoleIds` and `defaultAdminRoleIds` with
+  `x:Authentication/get` (id `singleton`); read each of those roles with `x:Role/get`; add the five
+  names with the value `true` to its `enabledPermissions` and write the whole map back with
+  `x:Role/set` (`update`); then read the roles again and check that each holds the five. Add them
+  to any custom role that should have them the same way. Key accounts are refused masked
+  addresses either way.
 - **WebUI.** Upgrade the WebUI to a version compatible with upstream 1.2 (upstream 1.2.0 names
   2.1.1) and check sign-in.
 - **Spam-filter rules.** Run a `SpamFilterMaintenance` task with `maintenanceType` `updateRules`
