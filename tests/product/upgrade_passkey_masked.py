@@ -97,7 +97,8 @@ class Controls:
         name, reply, _ = replies[0]
         expect(name == ("error" if error else method)
                and (not error or reply.get("type") == error),
-               f"{method}: unexpected JMAP method result (expected {error or 'success'})")
+               f"{method}: unexpected JMAP method result (expected {error or 'success'}, got "
+               f"{name if name == 'error' else 'success'} {reply.get('type')!r})")
         return reply
 
     def helper(self, op, field, **args):
