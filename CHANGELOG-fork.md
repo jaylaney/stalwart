@@ -245,6 +245,11 @@ Other actions:
   stored settings are kept, but deployment JSON that uses the old name must be updated.
 - **Online backups.** Upstream 1.2.2 adds scheduled online backups. Read back `backupTarget` after
   the upgrade; it should be `Disabled`, the default, unless you mean to enable it.
+- **ACME contacts.** From upstream 1.2.0 each entry of a list setting is checked against the
+  setting's rules, so an ACME provider's `contact` takes plain addresses (`admin@example.org`);
+  the server adds `mailto:` itself. A provider saved under `0.4.0-beta.1` with `mailto:` entries
+  keeps renewing, but an edit that sets such an entry is refused ("Invalid email address"): write
+  the addresses without `mailto:`.
 - **Resource accounts.** Upstream 1.2 adds room and equipment accounts with booking and delegates.
   They are ordinary accounts: setup refuses to enrol one as a key account (`setup-token` answers
   409 `not a user account`), and an existing account cannot be converted to a resource
