@@ -22,7 +22,9 @@ difference: a step missing or renamed, a changed command (a narrowed filter, a d
 a changed environment, a changed `if`, a changed rerun, a step that may fail without failing its
 job (`continue-on-error`), a `cargo test` step the table does not hold, or a gates job that runs
 the net or the capture on fewer steps, or a style job that no longer runs the gate self-tests
-on every trigger. The distributed contract includes `test-retention-shard.yml`. `test_gates.py` runs it on the committed workflow (it must
+on every trigger, or a product candidate job (`product-build`, its consumers and the two-binary
+upgrade gate `upgrade-store`) that departs from `product_workflow`'s contract. The distributed
+contract includes `test-retention-shard.yml`. `test_gates.py` runs it on the committed workflow (it must
 find nothing) and on edited copies. Run as a command, it checks the committed workflow, or PATH,
 and exits 1 if it finds a difference.
 
@@ -41,6 +43,7 @@ REPO = Path(__file__).resolve().parents[2]
 WORKFLOW = REPO / ".github" / "workflows" / "test.yml"
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import product_workflow  # noqa: E402
 import retention_workflow  # noqa: E402
 
 # Every gated job sets these for all its steps.
@@ -72,6 +75,10 @@ JOBS = {
     "unit-tests": dict(when=None, env=BASE_ENV),
     "upstream-suites": dict(when=NOT_ON_PUSH, env=BASE_ENV),
     "zero-access": dict(when=None, env={**BASE_ENV, **JOB_DIAGNOSTIC_ENV["zero-access"]}),
+    # The two-binary upgrade gate (the 1.2.3 upgrade's Task 11 part D): every trigger, as
+    # fresh-store, no job environment and no cargo test step. Its steps, and the candidate
+    # producer and consumers it depends on, are product_workflow's contract.
+    "upgrade-store": dict(when=None, env={}),
 }
 
 # Final review N14: the style job's step that runs this check and the gates' self-tests on every
@@ -551,6 +558,7 @@ def check_workflow(text, shard_text=None):
         problems.append(f"{retention_workflow.SHARD_WORKFLOW_NAME}: expected a workflow mapping")
         return problems
     problems.extend(retention_workflow.check(workflow, shard, BASE_ENV, COVERAGE_SHARDS))
+    problems.extend(product_workflow.check(jobs))
     return problems
 
 
