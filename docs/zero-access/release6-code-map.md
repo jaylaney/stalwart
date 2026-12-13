@@ -202,4 +202,12 @@ slug `jmapcal-sharing-viewed`, the UIDs `jmapcal-sharing-classified`, `-confiden
 `10.0.60.12`; `tokens` the hand-off keys `p`x40 and `q`x40 (never stored); `pinning` (outside
 the release 6 family, which owns the `10.0.60.x` range) the UIDs `pin-read-failure` and
 `pin-lookup-failure` and the forwarded address `10.0.60.11`; and `plain@example.com` is used with
-its existing password against the contacts and share endpoints.
+its existing password against the contacts and share endpoints. The 1.2.3 upgrade's external review
+fix wave C adds: `jmap_calendar::calendars` (`default_switch_is_logged`, F3) the calendar slug
+`jmapcal-default-switch`, shared with `jmapcal-calendars-2`, the UID `jmapcal-cal-default-switch`
+and the calendar name `jmapcal-default-new`; `jmap_calendar::scheduling`
+(`truncated_series_schedules`, F4) the ordinary organizer `jmapcal-scheduling-plain` (destroyed by
+the case) and the UIDs `jmapcal-sched-trunc-dav`, `-trunc-jmap`, `-trunc-dav-plain`,
+`-trunc-jmap-plain`, `jmapcal-sched-past-dav`, `-past-jmap`, `-past-dav-plain` and
+`-past-jmap-plain`; its outside attendee is the module's existing
+`jmapcal-scheduling-out@remote.test`.

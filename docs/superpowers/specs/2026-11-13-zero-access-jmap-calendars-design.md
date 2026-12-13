@@ -108,8 +108,9 @@ Jay should check.
 The Stalwart 1.2.3 upgrade (design `2026-12-06-stalwart-1.2.3-upgrade-design.md`; outcome note
 `../plans/2026-12-07-stalwart-1.2.3-upgrade-outcome.md`) amended this spec on 2026-12-08 to 2026-12-10: invariants 58 and
 68 and 6.7's reader rule (Task 8), 4.8's D9 on mail connections and 6.1's WebSocket case
-(Task 5), and section 10 on self-registered OAuth clients (the project owner's decision A3).
-Each amendment is marked where it applies.
+(Task 5), section 10 on self-registered OAuth clients (the project owner's decision A3), and
+3.1's status step and D18's rule for an event in the past (the external review's F4,
+2026-12-13). Each amendment is marked where it applies.
 
 This spec adds four terms:
 
@@ -313,7 +314,7 @@ them.
 | Organizer assignment, the SEQUENCE increment and the `updated` stamps, the participants limit, the size cap | upstream's functions, called by the key branch on the converted tree. They are JMAP's shaping of the tree and have no CalDAV counterpart. |
 | Upstream JMAP's own checks: the calendar ACL checks of the cache, UID unchanged on an update, the changes a grantee may make (`EventChanges::assert_allowed`), user-data limits (`validate_user_data`, `validate_user_data_changes`), the object-count and disk quota pre-checks, the previous and next alarms, and the build of the event data (`CalendarEventData::new_for` with the key-account flag) | upstream's functions, called by the key branch in upstream's order. CalDAV runs its own equivalents in its own handler (D17). |
 | The SEQUENCE floor (`za_sequence_floor`) | fork, called by the key branch right after upstream's increment, as CalDAV's handler calls it |
-| The scheduling status (D18): the key branch passes whether `sendSchedulingMessages` is true and that a denied status is an error. The pipeline resolves the status and answers `forbidden` for a denied one before any write. | the pipeline |
+| The scheduling status (D18): the key branch passes whether `sendSchedulingMessages` is true and that a denied status is an error. The pipeline resolves the status and answers `forbidden` for a denied one before any write. *Amended by the 1.2.3 upgrade (external review F4):* an update's status is resolved with the later of the old and new range ends, as upstream's writers resolve it from 1.2.0. | the pipeline |
 | The fork's key-account steps: the calendars' fresh access rules through the contexts; UID uniqueness under the lease; the scheduling builders and the second run; the recipient cap; statuses for unreachable and withheld recipients; the fan-out; sealing; the commit with its fences and its one retry; the mail submission | the pipeline |
 | The response | upstream's assembly |
 
@@ -1135,7 +1136,13 @@ A status denied because scheduling is disabled, the account has no
 calendar address or it lacks the permission fails the object with
 `forbidden` before any write, as upstream's JMAP does. For CalDAV it is
 not: the reason is traced and the write saved, as today. An event in the
-past is saved and nothing is sent, on both. An event destroy uses the
+past is saved and nothing is sent, on both. *Amended by the 1.2.3 upgrade
+(external review F4, 2026-12-13):* "in the past" is decided as upstream
+decides it from 1.2.0: a create by its range end, an update by the later
+of its old and new range ends. An update whose old and new ends are both
+in the past is saved and nothing is sent; an update that moves the end
+into the past, such as a series truncated to end yesterday, schedules as
+any other update. An event destroy uses the
 condition CalDAV's `DELETE` uses, with the same two answers. The reason
 is that upstream's JMAP resolves the status with the target account's
 addresses, while CalDAV's key path resolves it with the sender's roles,

@@ -20,9 +20,9 @@ use crate::{
             CALENDAR_JMAP_USING, ZaClientKind, clear_received_scheduling, copy_href, event_records,
             hold_task_consumer, inbox_ids, item_method, item_partstat, itip_tasks_for,
             new_inbox_items, open_pending_item_as, pending_ids, token_record, trigger_drain,
-            wait_for_queue, za_bearer_dav, za_bearer_jmap, za_bearer_session, za_drop_oauth_client,
-            za_keyed_grant, za_oauth_client, za_refresh, za_revoke_grant, za_revoke_token,
-            za_sign_in, za_uid_leases, za_unlock,
+            wait_for_index_queue, wait_for_queue, za_bearer_dav, za_bearer_jmap, za_bearer_session,
+            za_drop_oauth_client, za_keyed_grant, za_oauth_client, za_refresh, za_revoke_grant,
+            za_revoke_token, za_sign_in, za_uid_leases, za_unlock,
         },
     },
     za::{
@@ -110,6 +110,7 @@ pub async fn test(test: &mut TestServer) {
     send_false_and_absent(&s).await;
     send_true_denied(&s).await;
     past_event_saved_unsent(&s).await;
+    truncated_series_schedules(&s).await;
     withheld_and_unreachable_statuses(&s).await;
     attendee_create_sends_no_reply(&s).await;
     mail_guard_on_failed_commit(&s).await;
@@ -715,6 +716,270 @@ async fn past_event_saved_unsent(s: &Scheduling<'_>) {
         sink().messages().is_empty(),
         "past_event_saved_unsent: mail"
     );
+}
+
+/// The ordinary organizer of `truncated_series_schedules`, destroyed by it.
+const PLAIN_ORGANIZER: &str = "jmapcal-scheduling-plain@example.com";
+
+/// The method, recurrence ids and recurrence rules of one iTIP message or
+/// item, from its unfolded text.
+type Scope = (Option<String>, Vec<String>, Vec<String>);
+
+fn scope(ics: &str) -> Scope {
+    let text = ics.replace("\r\n ", "").replace("\r\n\t", "");
+    let value = |line: &str| line.rsplit_once(':').map(|(_, value)| value.to_string());
+    let mut method = None;
+    let mut recurrence_ids = Vec::new();
+    let mut rules = Vec::new();
+    for line in text.lines() {
+        if line.starts_with("METHOD:") {
+            method = value(line);
+        } else if line.starts_with("RECURRENCE-ID") {
+            recurrence_ids.extend(value(line));
+        } else if line.starts_with("RRULE") {
+            rules.extend(value(line));
+        }
+    }
+    recurrence_ids.sort();
+    rules.sort();
+    (method, recurrence_ids, rules)
+}
+
+/// What key2 and OUT received since `before` and the last `sink().clear()`.
+async fn received(s: &Scheduling<'_>, before: &[u32]) -> (Vec<Scope>, Vec<Scope>) {
+    let (test, pair) = (s.test, s.pair);
+    let mut items = Vec::new();
+    for (id, _) in new_inbox_items(test, pair.key2_id, before).await {
+        let (ical, _) = open_pending_item_as(test, pair.key2_id, STRONG, id).await;
+        items.push(scope(&ical.to_string()));
+    }
+    items.sort();
+    let mut mail = sink()
+        .take_to(OUT)
+        .iter()
+        .map(|message| scope(&message.calendar_part().unwrap_or_default()))
+        .collect::<Vec<_>>();
+    mail.sort();
+    (items, mail)
+}
+
+/// Tasks (an ordinary organizer's iTIP), then the SMTP queue, then the
+/// tasks delivery queued.
+async fn settle(test: &TestServer) {
+    test.wait_for_tasks_skip_not_due().await;
+    wait_for_queue(test).await;
+    test.wait_for_tasks_skip_not_due().await;
+}
+
+/// A weekly series organized by `organizer` from `start`, with key2 and OUT.
+fn series_ics(organizer: &str, uid: &str, start: &str, rule: &str, sequence: u32) -> String {
+    format!(
+        concat!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//za//EN\r\nBEGIN:VEVENT\r\n",
+            "UID:{uid}\r\nDTSTAMP:20240101T000000Z\r\nDTSTART:{start}\r\nDURATION:PT1H\r\n",
+            "RRULE:{rule}\r\nSEQUENCE:{sequence}\r\nSUMMARY:{uid}\r\n",
+            "ORGANIZER:mailto:{organizer}\r\n",
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:{key2}\r\n",
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:{out}\r\n",
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        ),
+        uid = uid,
+        start = start,
+        rule = rule,
+        sequence = sequence,
+        organizer = organizer,
+        key2 = "jmapcal-scheduling-2@example.com",
+        out = OUT,
+    )
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Route {
+    Dav,
+    Jmap,
+}
+
+/// One organizer's series, created over CalDAV and truncated over `route`
+/// from `start` with `old_rule` to `new_rule` (`new_until` for JMAP):
+/// what key2 and OUT received from the truncation.
+#[allow(clippy::too_many_arguments)]
+async fn truncate(
+    s: &Scheduling<'_>,
+    organizer: &Account,
+    uid: &str,
+    route: Route,
+    start: &str,
+    old_rule: &str,
+    new_rule: &str,
+    new_jmap_rule: Value,
+) -> (Vec<Scope>, Vec<Scope>) {
+    let (test, pair) = (s.test, s.pair);
+    let path = format!("{}default/{uid}.ics", home(organizer));
+    assert_eq!(
+        put(
+            organizer.name(),
+            STRONG,
+            path.clone(),
+            series_ics(organizer.name(), uid, start, old_rule, 0),
+        )
+        .await,
+        StatusCode::CREATED.as_u16(),
+        "{uid}: create"
+    );
+    settle(test).await;
+    sink().clear();
+    let before = inbox_ids(test, pair.key2_id).await;
+    match route {
+        Route::Dav => assert_eq!(
+            put(
+                organizer.name(),
+                STRONG,
+                path,
+                series_ics(organizer.name(), uid, start, new_rule, 1),
+            )
+            .await,
+            StatusCode::NO_CONTENT.as_u16(),
+            "{uid}: truncation"
+        ),
+        Route::Jmap => {
+            let id = event_id(test, organizer.id().document_id(), uid).await;
+            let reply = s
+                .update(
+                    organizer,
+                    &id,
+                    json!({ "recurrenceRule": new_jmap_rule }),
+                    send(),
+                )
+                .await;
+            assert_updated(&reply, &id);
+        }
+    }
+    settle(test).await;
+    received(s, &before).await
+}
+
+/// External review F4 (upstream 1.2.0's rule, `write.rs` and
+/// `calendar_event/set.rs`): an update's scheduling status is resolved with
+/// the later of the old and new range ends, so a key organizer's series
+/// truncated to end yesterday still schedules, over CalDAV and JMAP, and
+/// sends key2 and OUT what an ordinary organizer's identical edit sends. A
+/// series whose old and new ends are both past sends nothing.
+async fn truncated_series_schedules(s: &Scheduling<'_>) {
+    const UIDS: [(Route, &str, &str); 2] = [
+        (
+            Route::Dav,
+            "jmapcal-sched-trunc-dav",
+            "jmapcal-sched-trunc-dav-plain",
+        ),
+        (
+            Route::Jmap,
+            "jmapcal-sched-trunc-jmap",
+            "jmapcal-sched-trunc-jmap-plain",
+        ),
+    ];
+    const PAST_UIDS: [(Route, &str, &str); 2] = [
+        (
+            Route::Dav,
+            "jmapcal-sched-past-dav",
+            "jmapcal-sched-past-dav-plain",
+        ),
+        (
+            Route::Jmap,
+            "jmapcal-sched-past-jmap",
+            "jmapcal-sched-past-jmap-plain",
+        ),
+    ];
+    let (test, pair) = (s.test, s.pair);
+    let plain_organizer = test
+        .account("admin@example.com")
+        .create_user_account(
+            PLAIN_ORGANIZER,
+            STRONG,
+            "jmapcal-scheduling-plain",
+            &[],
+            user_permissions(),
+        )
+        .await;
+    // Upstream creates the default calendar on the first read.
+    default_calendar(&plain_organizer).await;
+
+    let today = chrono::Utc::now().date_naive();
+    let start = (today - chrono::Duration::days(35))
+        .format("%Y%m%dT100000Z")
+        .to_string();
+    let yesterday = today - chrono::Duration::days(1);
+    let until = yesterday.format("%Y%m%dT235959Z").to_string();
+    let jmap_until = yesterday.format("%Y-%m-%dT23:59:59").to_string();
+    let new_rule = format!("FREQ=WEEKLY;UNTIL={until}");
+    let new_jmap_rule =
+        json!({ "@type": "RecurrenceRule", "frequency": "weekly", "until": jmap_until });
+
+    for (route, key_uid, plain_uid) in UIDS {
+        let key = truncate(
+            s,
+            &pair.key,
+            key_uid,
+            route,
+            &start,
+            "FREQ=WEEKLY",
+            &new_rule,
+            new_jmap_rule.clone(),
+        )
+        .await;
+        s.leaves(pair.key_id, key_uid);
+        let plain = truncate(
+            s,
+            &plain_organizer,
+            plain_uid,
+            route,
+            &start,
+            "FREQ=WEEKLY",
+            &new_rule,
+            new_jmap_rule.clone(),
+        )
+        .await;
+        println!("truncated_series_schedules {route:?}: key organizer {key:?}, ordinary {plain:?}");
+        assert!(
+            !plain.0.is_empty() && !plain.1.is_empty(),
+            "{route:?}: the ordinary organizer's truncation sent nothing: {plain:?}"
+        );
+        assert_eq!(key, plain, "{route:?}: key and ordinary organizers differ");
+    }
+
+    // Both ends in the past: nothing is sent, by either organizer.
+    let past_rule = json!({ "@type": "RecurrenceRule", "frequency": "weekly", "count": 2 });
+    for (route, key_uid, plain_uid) in PAST_UIDS {
+        for (organizer, uid) in [(&pair.key, key_uid), (&plain_organizer, plain_uid)] {
+            let sent = truncate(
+                s,
+                organizer,
+                uid,
+                route,
+                "20010304T100000Z",
+                "FREQ=WEEKLY;COUNT=4",
+                "FREQ=WEEKLY;COUNT=2",
+                past_rule.clone(),
+            )
+            .await;
+            assert_eq!(
+                sent,
+                (vec![], vec![]),
+                "{route:?} {uid}: a series in the past sent"
+            );
+        }
+        s.leaves(pair.key_id, key_uid);
+    }
+
+    settle(test).await;
+    wait_for_index_queue(
+        test,
+        plain_organizer.id().document_id(),
+        Duration::from_secs(30),
+    )
+    .await;
+    test.account("admin@example.com")
+        .destroy_account(plain_organizer)
+        .await;
 }
 
 /// Spec 3.3: a withheld and an unreachable attendee record their statuses

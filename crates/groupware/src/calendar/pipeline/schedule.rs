@@ -11,7 +11,8 @@ use super::{
 };
 use crate::{
     calendar::{
-        CalendarEvent, CalendarEventContent,
+        CalendarEvent, CalendarEventContent, CalendarEventData,
+        alerts::DefaultAlerts,
         delegation::{
             ZaDelegationResolution, ZaSelfMessages, ZaSelfOperation, za_combine_delegated,
             za_finalize, za_resolve_delegation, za_self_create, za_self_update,
@@ -24,12 +25,13 @@ use crate::{
         itip::itip_set_unreachable_status, recipient::RecipientPolicy,
     },
 };
-use calcard::icalendar::ICalendar;
+use calcard::{common::timezone::Tz, icalendar::ICalendar};
 use common::{
     Server,
     auth::{AccessToken, AccountInfo},
 };
 use compact_str::ToCompactString;
+use store::write::now;
 use trc::AddContext;
 
 pub struct ZaScheduled {
@@ -236,6 +238,29 @@ pub async fn za_schedule_create(
     }
 }
 
+/// External review F4, upstream 1.2.0's rule (`EventWriter::update_locked` and
+/// JMAP's `CalendarEvent/set`): an update's status is resolved with the later
+/// of the old and new range ends, so a series truncated into the past still
+/// schedules. Upstream reads the old end from the stored archive's index
+/// fields; the pipeline holds the old plaintext tree, so it derives the end
+/// from it as the adapters built the stored data (`CalendarEventData::new_for`,
+/// `Tz::Floating`, the key-account flag), and only when the new end is past,
+/// where the old one can change the answer.
+fn za_update_range_end(server: &Server, old: &ICalendar, new_end: i64) -> i64 {
+    if new_end > now() as i64 {
+        return new_end;
+    }
+    let old_end = CalendarEventData::new_for(
+        old.clone(),
+        Tz::Floating,
+        server.core.groupware.max_ical_instances,
+        &DefaultAlerts::disabled(),
+        true,
+    )
+    .event_range_end();
+    new_end.max(old_end)
+}
+
 /// Resolves update scheduling. An update of user data alone has no old tree.
 #[allow(clippy::too_many_arguments)]
 pub async fn za_schedule_update(
@@ -251,11 +276,11 @@ pub async fn za_schedule_update(
 ) -> Result<ZaScheduled, ZaPipelineError> {
     let status = match (schedule, old) {
         (ZaScheduling::Off, _) | (_, None) => ItipSendStatus::NotRequested,
-        (ZaScheduling::On | ZaScheduling::Required, Some(_)) => ItipSendStatus::resolve(
+        (ZaScheduling::On | ZaScheduling::Required, Some(old)) => ItipSendStatus::resolve(
             server,
             token,
             &roles.sender,
-            new_content.data.event_range_end(),
+            za_update_range_end(server, old, new_content.data.event_range_end()),
             true,
         ),
     };
