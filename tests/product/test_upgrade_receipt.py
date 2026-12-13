@@ -22,12 +22,13 @@ OLD = "67b04788560ad8e0b03a532d380838ff15305cc140205ee550397c3786cca2d6"
 NEW = "73e55be631c98b58059f6ae6d2ddee7873d1bc70f8bb7b3d3c0f58f08ceb05aa"
 SOURCE = "b93725d2846fdb7eba2a3750aaca26b407183fb2"
 WRITER_SOURCE = "adb417777a40658ef54acaf06b527dce8c6f8682"
+ARCHIVE = "ef9b4c81df9905f64c0ab5ae282b25cf1f52e179b276b0a0ae28f5825de5c7ef"
 SEED = "bb" * 32
 SECRETS = ("Secret-Password-1", "o1@upgrade-store.test", "/home/runner/work/state",
            "grant-refresh-token", "private needle text")
 INPUTS = {"old_sha256": OLD, "writer_source": WRITER_SOURCE,
           "candidate_sha256": NEW, "candidate_source": SOURCE,
-          "candidate_run": "build:4455/1", "writer_archive_sha256": None,
+          "candidate_run": "build:4455/1", "writer_archive_sha256": ARCHIVE,
           "harness_outcome": "success"}
 
 
@@ -139,7 +140,7 @@ def notes():
     items = [{"kind": "note", "step": f"lane {lane}", "seconds": 1.5}
              for lane in upgrade_receipt.LANES]
     items += [{"kind": "note", "step": f"{lane}: queue drain", "page_size": 2, "rounds": 1,
-               "transcript": [{"ids": [], "round": 1}]}
+               "transcript": [{"ids": [], "round": 1, "direct": 2, "left": []}]}
               for lane in upgrade_receipt.DRAIN_LANES]
     return items
 
@@ -185,7 +186,7 @@ class ReceiptTests(unittest.TestCase):
         logs = self.write()
         output = self.root / "receipt.json"
         arguments = ["--log-dir", str(logs), "--output", str(output), "--old-sha256", OLD,
-                     "--writer-source", WRITER_SOURCE,
+                     "--writer-source", WRITER_SOURCE, "--writer-archive-sha256", ARCHIVE,
                      "--candidate-run", "release:987", "--harness-outcome", "success",
                      "--candidate-sha256", NEW, "--candidate-source", SOURCE]
         with contextlib.redirect_stdout(io.StringIO()):
@@ -209,6 +210,23 @@ class ReceiptTests(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()), \
                     contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 upgrade_receipt.main(edited)
+        # Fix review R2: so is the writer archive's digest.
+        at = arguments.index("--writer-archive-sha256")
+        for edited in (arguments[:at] + arguments[at + 2:],
+                       arguments[:at + 1] + ["ef9b4c81"] + arguments[at + 2:],
+                       arguments[:at + 1] + [ARCHIVE.upper()] + arguments[at + 2:]):
+            with self.subTest(edited=edited[at:at + 2]), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                upgrade_receipt.main(edited)
+        output.unlink()
+        arguments[arguments.index("ee" * 32)] = NEW
+        edited = arguments[:at + 1] + ["ee" * 32] + arguments[at + 2:]
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(upgrade_receipt.main(edited), 1)
+        self.assertEqual(json.loads(output.read_text())["problems"],
+                         ["the writer archive's digest is not the published archive's"])
 
     def test_missing_files_fail(self):
         for name in ("record.json", "upgrade-store.log", "evidence.jsonl"):
@@ -276,6 +294,32 @@ class ReceiptTests(unittest.TestCase):
         data = record()
         del data["writer"]["source"]
         self.assertFails(self.receipt(data=data), "the writer's source is not the expected one")
+        # Fix review R2: the expected source is the published writer's, whatever the record says.
+        data = record()
+        data["writer"]["source"] = "f" * 40
+        receipt = upgrade_receipt.build(self.write(data=data),
+                                        dict(INPUTS, writer_source="f" * 40))
+        self.assertEqual(receipt["problems"],
+                         ["the writer's expected source is not the published writer's"])
+
+    def test_the_writer_archives_digest_is_required(self):
+        # Fix review R2: absent, malformed, or a well-formed digest of another archive.
+        logs = self.write()
+        for value, problem in ((None, "the writer archive's digest was not given"),
+                               ("ef9b4c81", "the writer archive's digest was not given"),
+                               (ARCHIVE.upper(), "the writer archive's digest was not given"),
+                               (ARCHIVE + "\n", "the writer archive's digest was not given"),
+                               ("ee" * 32,
+                                "the writer archive's digest is not the published archive's")):
+            with self.subTest(value=value):
+                receipt = upgrade_receipt.build(logs, dict(INPUTS, writer_archive_sha256=value))
+                self.assertFails(receipt, problem)
+        inputs = dict(INPUTS)
+        del inputs["writer_archive_sha256"]
+        self.assertFails(upgrade_receipt.build(logs, inputs),
+                         "the writer archive's digest was not given")
+        self.assertEqual(upgrade_receipt.WRITER_ARCHIVE_SHA256, ARCHIVE)
+        self.assertEqual(upgrade_receipt.WRITER_SOURCE, WRITER_SOURCE)
 
     def test_a_missing_lane_or_lane_check_fails(self):
         data = record()
@@ -499,6 +543,7 @@ class ReceiptTests(unittest.TestCase):
         logs = self.write()
         for flag, value in (("--old-sha256", OLD + "\n"), ("--candidate-source", SOURCE + "\n"),
                             ("--writer-source", WRITER_SOURCE + "\n"),
+                            ("--writer-archive-sha256", ARCHIVE + "\n"),
                             ("--candidate-run", "build:1/1\n"),
                             ("--harness-outcome", "success\n")):
             with self.subTest(flag=flag), contextlib.redirect_stdout(io.StringIO()), \
@@ -506,6 +551,7 @@ class ReceiptTests(unittest.TestCase):
                 upgrade_receipt.main(["--log-dir", str(logs), "--output",
                                       str(self.root / "unused.json"), "--old-sha256", OLD,
                                       "--writer-source", WRITER_SOURCE,
+                                      "--writer-archive-sha256", ARCHIVE,
                                       "--candidate-sha256", NEW, "--candidate-source", SOURCE,
                                       flag, value])
 
@@ -545,6 +591,41 @@ class ReceiptTests(unittest.TestCase):
                 self.assertFails(self.receipt(items=items),
                                  "lane gate: the index queue drain or its zero total is missing")
 
+    def test_each_drain_records_its_direct_reads(self):
+        # Fix review R13: the last round's direct partition reads, above zero, with nothing left.
+        receipt = self.receipt()
+        self.assertEqual([(item["direct"], item["left"]) for item in receipt["queue"]],
+                         [(2, 0)] * len(upgrade_receipt.DRAIN_LANES))
+        problem = "lane production: the drain's direct partition reads are missing or found work"
+        for change, extra in (({"direct": None}, None), ({"direct": 0}, None),
+                              ({"left": [{"id": "e", "status": "queued"}]}, None),
+                              ({"left": None}, None), ({"direct": "7"}, "direct: not a int"),
+                              ({"direct": True}, "direct: not a int"),
+                              ({"left": 0}, "left: not a list")):
+            with self.subTest(change=change):
+                items = notes()
+                last = next(item for item in items
+                            if item["step"] == "production: queue drain")["transcript"][-1]
+                for key, value in change.items():
+                    if value is None:
+                        del last[key]
+                    else:
+                        last[key] = value
+                receipt = self.receipt(items=items)
+                self.assertFails(receipt, problem)
+                if extra:
+                    self.assertFails(receipt, "production queue drain." + extra)
+                self.assertEqual([item for item in receipt["problems"]
+                                  if item.startswith("lane ")], [problem])
+        # An earlier round's reads do not count: only the last round's.
+        items = notes()
+        for item in items:
+            if item["step"] == "gate: queue drain":
+                item["transcript"] = [{"ids": [], "round": 1, "direct": 2, "left": []},
+                                      {"ids": [], "round": 2}]
+        self.assertFails(self.receipt(items=items),
+                         "lane gate: the drain's direct partition reads are missing")
+
     def test_the_harness_outcome_and_producing_run_are_required(self):
         # Reviews B12 and B5.
         logs = self.write()
@@ -567,6 +648,7 @@ class ReceiptTests(unittest.TestCase):
                 upgrade_receipt.main(["--log-dir", str(logs), "--output",
                                       str(self.root / "unused.json"), "--old-sha256", OLD,
                                       "--writer-source", WRITER_SOURCE,
+                                      "--writer-archive-sha256", ARCHIVE,
                                       "--candidate-sha256", NEW, "--candidate-source", SOURCE,
                                       "--candidate-run", run])
 

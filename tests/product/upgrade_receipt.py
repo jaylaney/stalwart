@@ -5,9 +5,10 @@
 Run after `upgrade_store.py` with
     python3 -I tests/product/upgrade_receipt.py --log-dir DIR --output FILE \\
         --old-sha256 OLD --writer-source WRITER --candidate-sha256 NEW --candidate-source SHA \\
-        --candidate-run RUN --harness-outcome OUTCOME [--writer-archive-sha256 ARCHIVE]
+        --writer-archive-sha256 ARCHIVE --candidate-run RUN --harness-outcome OUTCOME
 
-WRITER and SHA are the commits the writer and the candidate were built from.
+WRITER and SHA are the commits the writer and the candidate were built from; WRITER must be the
+published writer's commit and ARCHIVE its Linux archive's SHA-256 (the constants below).
 
 RUN is the run that produced the candidate (`build:<run>/<attempt>`, `release:<run>`, or `local`
 for a run outside CI); OUTCOME is the harness step's outcome (`success`, `failure`, ...) or exit
@@ -15,8 +16,8 @@ status.
 
 It reads the harness's sanitized `record.json`, `evidence.jsonl` and `upgrade-store.log` from
 DIR (the harness's redactor has already removed passwords, grants and addresses from them) and
-writes only counts, synthetic ids, sources and digests, queue and epoch results, vacation counts
-and rollback results, each taken from a fixed field or a fixed harness line. What keeps
+writes only counts, synthetic ids, sources and digests, queue and epoch results (with each drain's
+direct partition reads, counted), vacation counts and rollback results, each taken from a fixed field or a fixed harness line. What keeps
 credentials out is that field list first: no password, grant, key, address, raw authentication,
 message or event content, configuration or store image is a field. Each copied field is then
 typed (a string, an integer, a number or a boolean where one is expected; never an object or a
@@ -67,6 +68,11 @@ EXPECTED = {
     "candidate": {"fork": "0.5.0-beta.1", "upstream": "v1.2.3",
                   "upstream_commit": "a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e"},
 }
+# The published writer, `release-0.4.0-beta-1`: its source commit and its Linux archive's SHA-256
+# (`ci_candidate.WRITER_COMMIT` and `WRITER_ARCHIVE_SHA256`, `product_workflow.WRITER_SOURCE` and
+# `WRITER_ARCHIVE_SHA256`; scripts/tests/test_gates.py keeps them equal).
+WRITER_SOURCE = "adb417777a40658ef54acaf06b527dce8c6f8682"
+WRITER_ARCHIVE_SHA256 = "ef9b4c81df9905f64c0ab5ae282b25cf1f52e179b276b0a0ae28f5825de5c7ef"
 ROLE_INPUTS = {"writer": ("writer_source", "old_sha256"),
                "candidate": ("candidate_source", "candidate_sha256")}
 # The fields the harness writes for each row (upgrade_matrix.Matrix.row, upgrade_store's
@@ -225,14 +231,27 @@ def leak_summary(scan, take, lane):
     }
 
 
-def last_page_ids(note):
-    """The last drain page's id count, or None when the drain's note is missing or malformed."""
+def last_round(note):
+    """The drain's last round, or an empty one when the drain's note is missing or malformed."""
     transcript = note.get("transcript") if isinstance(note, dict) else None
     if not isinstance(transcript, list) or not transcript or not isinstance(transcript[-1],
                                                                              dict):
-        return None
-    ids = transcript[-1].get("ids")
-    return len(ids) if isinstance(ids, list) else None
+        return {}
+    return transcript[-1]
+
+
+def drain(item, note, take):
+    """A drain's line with its note's last round: the page's id count, the partitions it read
+    directly (external review F6) and the entries those reads still found, counted."""
+    lane = item["lane"]
+    last = last_round(note)
+    ids, left = last.get("ids"), last.get("left")
+    if left is not None and not isinstance(left, list):
+        take.problems.append(f"{lane} queue drain.left: not a list")
+    return {"lane": lane, "rounds": int(item["rounds"]), "page_size": int(item["page"]),
+            "last_page_ids": len(ids) if isinstance(ids, list) else None,
+            "direct": take(last.get("direct"), INT, f"{lane} queue drain.direct"),
+            "left": len(left) if isinstance(left, list) else None}
 
 
 def rows(value):
@@ -291,9 +310,7 @@ def build(log_dir, inputs):
                                    "unavailable": int(item["n"])}
                                   for item in matches(lines, WRITER_SERVED)],
         },
-        "queue": [{"lane": item["lane"], "rounds": int(item["rounds"]),
-                   "page_size": int(item["page"]),
-                   "last_page_ids": last_page_ids(drains.get(item["lane"])),
+        "queue": [{**drain(item, drains.get(item["lane"]), take),
                    "total": totals.get(item["lane"])} for item in matches(lines, DRAINED)],
         "epoch": [{"lane": item["lane"], "account": item["account"],
                    "unavailable": int(item["n"]),
@@ -376,6 +393,14 @@ def problems(receipt):
         need(binary["state"] == "clean", f"the {role} is not clean")
         for key, value in EXPECTED[role].items():
             need(binary[key] == value, f"the {role}'s {key} is not {value}")
+    need(inputs.get("writer_source") == WRITER_SOURCE,
+         "the writer's expected source is not the published writer's")
+    archive = inputs.get("writer_archive_sha256")
+    if not (isinstance(archive, str) and HEX.fullmatch(archive)):
+        need(False, "the writer archive's digest was not given")
+    else:
+        need(archive == WRITER_ARCHIVE_SHA256,
+             "the writer archive's digest is not the published archive's")
     need(isinstance(receipt["seed"]["digest"], str)
          and HEX.fullmatch(receipt["seed"]["digest"]), "the seed digest is missing")
     need(isinstance(receipt["seed"]["negative_digest"], str)
@@ -411,6 +436,9 @@ def problems(receipt):
         item = queue.get(lane)
         need(item is not None and item["total"] == 0 and item["last_page_ids"] == 0,
              f"lane {lane}: the index queue drain or its zero total is missing")
+        need(item is not None and type(item["direct"]) is int and item["direct"] > 0
+             and item["left"] == 0,
+             f"lane {lane}: the drain's direct partition reads are missing or found work")
     epochs = {(item["lane"], item["account"]): item for item in receipt["epoch"]}
     for lane, keys in EPOCH_LANES.items():
         for key in keys:
@@ -531,7 +559,7 @@ def main(argv=None):
     parser.add_argument("--candidate-source", required=True)
     parser.add_argument("--candidate-run")
     parser.add_argument("--harness-outcome")
-    parser.add_argument("--writer-archive-sha256")
+    parser.add_argument("--writer-archive-sha256", required=True)
     args = parser.parse_args(argv)
     try:
         inputs = {
