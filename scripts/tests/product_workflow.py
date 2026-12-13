@@ -18,9 +18,10 @@ its checkout, whose outputs carry the candidate mode, and every other job depend
 For the two older consumers their dependency, their download, extraction and verification
 steps, and their harness step are fixed: no step before the verification names the product
 directory (`$RUNNER_TEMP/product`, spelled `$RUNNER_TEMP`, `${RUNNER_TEMP}` or
-`${{ runner.temp }}`, or a bare `product/stalwart`), the harness step exists after it, without
-`if` or `continue-on-error`, and names the directory only as `--binary` of the verified path,
-and no other later step names it. A path built any other way (another variable, a `cd`) is not
+`${{ runner.temp }}`, or a bare `product/stalwart`), the harness step exists after it and is
+compared whole with its contract (its name and its exact `run` command, which passes the
+verified path as `--binary`; no `if`, `continue-on-error`, `env` or other key), and no other
+later step names the directory. A path built any other way (another variable, a `cd`) is not
 seen; the rest of those jobs is theirs. `ci_steps.check_workflow` calls it, so `ci_steps.py`,
 the style job's "Check Gates" step and `test_gates.py`'s `WorkflowTests` cover it.
 
@@ -41,10 +42,21 @@ BINARY = '"$RUNNER_TEMP/product/stalwart"'
 RELEASE = "needs.style.outputs.mode == 'release'"
 BUILD = "needs.style.outputs.mode == 'build'"
 STYLE = "style"
-# Each older consumer's harness step, which must run the verified binary.
-HARNESS = {"caldav-client": "Third-party CalDAV suites and strict scheduling flows "
-                            "(plain and key)",
-           "fresh-store": "Fresh store create, restart and readback"}
+# Each older consumer's harness step, compared whole (external review F12): it invokes its
+# harness on the verified binary, and nothing else.
+HARNESS = {
+    "caldav-client": {
+        "name": "Third-party CalDAV suites and strict scheduling flows (plain and key)",
+        "run": '"$RUNNER_TEMP/caldav-venv/bin/python" tests/caldav_client/runner.py \\\n'
+               f"  --binary {BINARY} \\\n"
+               '  --caldav-source "$RUNNER_TEMP/python-caldav" \\\n'
+               '  --log-dir "$RUNNER_TEMP/caldav-client-logs"'},
+    "fresh-store": {
+        "name": "Fresh store create, restart and readback",
+        "run": "python -B tests/product/fresh_store.py \\\n"
+               f"  --binary {BINARY} \\\n"
+               '  --log-dir "$RUNNER_TEMP/fresh-store-logs"'},
+}
 TEMP = re.compile(r"\$\{\{\s*runner\.temp\s*\}\}|\$\{RUNNER_TEMP\}")
 PRODUCT = re.compile(r"\$RUNNER_TEMP/product(?![A-Za-z0-9_.-])|(?<!\$RUNNER_TEMP/)"
                      r"product/stalwart")
@@ -221,8 +233,9 @@ def strings(value):
 
 
 def check_consumer(name, job):
-    """A consumer that is not compared whole: its dependency, its verification before use, and a
-    harness step that runs the verified binary with no later step naming the product path."""
+    """A consumer that is not compared whole: its dependency, its verification before use, its
+    harness step compared whole with the contract (the exact command, which invokes the harness
+    on the verified binary), and no other later step naming the product path."""
     where = f"job {name}"
     problems = []
     if job.get("needs") != PRODUCER:
@@ -249,9 +262,10 @@ def check_consumer(name, job):
         if PRODUCT.search(strings(step)):
             problems.append(f"{where}, step {step.get('name')!r}: uses the product binary "
                             "before it is verified")
-    harness = HARNESS.get(name)
-    if harness is None:
+    contract = HARNESS.get(name)
+    if contract is None:
         return problems
+    harness = contract["name"]
     label = f"{where}, step {harness!r}"
     if names.count(harness) != 1 or names.index(harness) < verified:
         problems.append(f"{label}: missing, not unique or before the verification")
@@ -259,11 +273,11 @@ def check_consumer(name, job):
         step = steps[names.index(harness)]
         for key in sorted({"if", "continue-on-error"} & set(step)):
             problems.append(f"{label}: has {key}")
-        run = strings(step)
-        use = "--binary $RUNNER_TEMP/product/stalwart"
-        if run.count(use) != 1 or PRODUCT.search(run.replace(use, "")):
-            problems.append(f"{label}: does not run the verified binary (exactly one "
-                            f"{use!r} and no other use of the product path)")
+        found = list(retention_workflow.compare(step, contract, label))
+        if found:
+            problems.append(f"{label}: does not invoke its harness on the verified binary "
+                            "exactly as the contract states")
+            problems.extend(found)
     for step in steps[verified:]:
         if step.get("name") != harness and PRODUCT.search(strings(step)):
             problems.append(f"{where}, step {step.get('name')!r}: names the product path after "

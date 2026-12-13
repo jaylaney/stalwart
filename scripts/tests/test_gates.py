@@ -1398,15 +1398,45 @@ class WorkflowTests(unittest.TestCase):
                 with self.subTest(job=job, new=new):
                     self.assertReports(self.edited_job(job, old, new), needle)
 
-    def test_the_older_consumers_run_only_the_verified_binary(self):
+    # The harness invocation as test.yml writes it, per older consumer (its first line).
+    HARNESS_CALLS = {"caldav-client": '"$RUNNER_TEMP/caldav-venv/bin/python" '
+                                      "tests/caldav_client/runner.py \\\n",
+                     "fresh-store": "python -B tests/product/fresh_store.py \\\n"}
+
+    def test_the_older_consumers_invoke_their_harness_on_the_verified_binary(self):
         # Review B1: the harness step exists and runs the verified path, nothing names the
-        # path before the verification, and no later step but the harness names it.
+        # path before the verification, and no later step but the harness names it. External
+        # review F12: the harness step is its exact command, so a step that keeps the verified
+        # path but does not invoke the harness with it is caught.
         for job, harness in self.HARNESS_STEPS.items():
             where = f"job {job}, step {harness!r}"
+            call = self.HARNESS_CALLS[job]
+            block = self.step_block(job, harness)
             with self.subTest(job=job, edit="another binary"):
                 problems = self.edited_job(job, '--binary "$RUNNER_TEMP/product/stalwart" \\',
                                            "--binary target/release/stalwart \\")
-                self.assertReports(problems, where, "does not run the verified binary")
+                self.assertReports(problems, where + ".run", "differs")
+                self.assertReports(problems, where, "does not invoke its harness")
+            with self.subTest(job=job, edit="echo"):
+                problems = self.edited_job(job, call, "echo " + call)
+                self.assertReports(problems, where + ".run", "differs")
+            with self.subTest(job=job, edit="needle in env only"):
+                problems = self.edited_job(
+                    job, block, f"      - name: {harness}\n"
+                    "        env:\n"
+                    "          UNUSED: --binary \"$RUNNER_TEMP/product/stalwart\"\n"
+                    "        run: \"true\"\n\n")
+                self.assertReports(problems, where + ".run", "differs")
+                self.assertReports(problems, where + ".env: unexpected")
+            with self.subTest(job=job, edit="another script"):
+                problems = self.edited_job(
+                    job, block, f"      - name: {harness}\n"
+                    "        run: python -B -c pass --binary \"$RUNNER_TEMP/product/stalwart\"\n\n")
+                self.assertReports(problems, where + ".run", "differs")
+            with self.subTest(job=job, edit="|| true"):
+                last = block.rstrip("\n").rsplit("\n", 1)[1]
+                problems = self.edited_job(job, last + "\n", last + " || true\n")
+                self.assertReports(problems, where + ".run", "differs")
             with self.subTest(job=job, edit="harness dropped"):
                 problems = self.edited_job(job, self.step_block(job, harness), "")
                 self.assertReports(problems, where, "missing")
