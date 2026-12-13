@@ -31,6 +31,7 @@ With `--real DIR`, it also feeds the gates the 0.16.27 baseline's own raw inputs
 """
 import contextlib
 import copy
+import importlib.util
 import io
 import json
 import os
@@ -54,6 +55,7 @@ import capture_listings  # noqa: E402
 import ci_steps  # noqa: E402
 import cohort  # noqa: E402
 import coverage_net  # noqa: E402
+import product_workflow  # noqa: E402
 import retention_workflow  # noqa: E402
 import strict_rule  # noqa: E402
 
@@ -1327,6 +1329,25 @@ class WorkflowTests(unittest.TestCase):
         at = block.index(f"      - name: {name}\n")
         after = block.find("\n      - name: ", at + 1)
         return block[at:after + 1 if after != -1 else len(block)]
+
+    def test_the_writer_constants_agree(self):
+        # Fix review R14: the published writer's commit and digests, held by the workflow
+        # contract, the writer's verifier and the receipt, are one set of values.
+        def load(name, *path):
+            spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, *path))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+
+        ci_candidate = load("ci_candidate", "scripts", "release", "ci_candidate.py")
+        receipt = load("upgrade_receipt", "tests", "product", "upgrade_receipt.py")
+        self.assertEqual({product_workflow.WRITER_SOURCE, ci_candidate.WRITER_COMMIT,
+                          receipt.WRITER_SOURCE}, {ci_candidate.WRITER_COMMIT})
+        self.assertEqual({product_workflow.WRITER_ARCHIVE_SHA256,
+                          ci_candidate.WRITER_ARCHIVE_SHA256, receipt.WRITER_ARCHIVE_SHA256},
+                         {ci_candidate.WRITER_ARCHIVE_SHA256})
+        self.assertEqual(product_workflow.WRITER_BINARY_SHA256,
+                         ci_candidate.WRITER_BINARY_SHA256)
 
     def test_the_upgrade_job_cannot_be_dropped_skipped_or_detached(self):
         start, end = self.job_span(self.UPGRADE_JOB)
