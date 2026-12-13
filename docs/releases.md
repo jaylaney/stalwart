@@ -124,8 +124,8 @@ then `apply` on the first start that serves mail, with every other node stopped)
 account's search index is rebuilt at its first keyed mail request, after which its clients resync
 once. Ordinary accounts' existing mail is reindexed by the operator's per-account task, with
 traffic held until the index queue is drained (the queue query answers `total` 0 and a direct read of
-each reindexed account's Email partition answers `notFound`) and a search recorded before the snapshot
-returns its recorded old message. A previously answered sender can get at most one
+each reindexed account's Email partition answers `notFound`) and the search for a term recorded before
+the snapshot returns its recorded old message. A previously answered sender can get at most one
 more vacation reply across the conversion. The [fork changelog](../CHANGELOG-fork.md) holds the
 procedures, the other operator actions (default-role permissions, rules 3.0.5, relay
 credentials, resource accounts) and the changes to authentication and sessions.
@@ -139,8 +139,10 @@ keep the block until the explicit decision to reopen. The candidate's first norm
 outbound queue, so a message waiting for a retry in the snapshot can leave during verification,
 and a restore would let `0.4.0-beta.1` deliver it again (the vacation `check` start and recovery
 mode do not start the queue). Before the stop, record the id of a message in an operator-owned
-ordinary account and a distinctive term from it; after the reindex, a search for the term must
-return that id before traffic reopens, and a mismatch is a failed verification. Once the
+ordinary account and a distinctive term from it (one word, for example a label of the sender's
+domain); after the reindex, `Email/query` with a `from` filter of the term must return that id before
+traffic reopens, and a mismatch is a failed verification. If the queue's listing is empty but a direct
+read keeps reporting queued items for a partition, submit that account's reindex task again. Once the
 candidate has started, rollback means restoring that snapshot together with the matching
 `0.4.0-beta.1` binary and configuration, and loses every write since; the shared schema marker
 cannot detect a downgrade, so running the older binary on the upgraded store is not a rollback.

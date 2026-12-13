@@ -53,8 +53,10 @@ final qualification. Until both report, treat the upgrade as untested.
   and the configuration; wait until the snapshot has completed before any start of the new
   binary, recovery mode included, since a start can write registry defaults. Keep the matching
   `0.4.0-beta.1` binary and configuration with it.
-- **Hold traffic.** Keep inbound mail and client traffic held from the stop until the vacation
-  conversion and the ordinary-account reindex below have finished.
+- **Hold traffic.** Keep inbound mail and client traffic held from the stop until the explicit
+  decision to reopen (Cutover, step 8), not merely until the vacation conversion and the
+  ordinary-account reindex below have finished: the recorded search and your local checks come
+  first.
 - **Hold outbound delivery too.** The first normal start of the new binary runs the outbound
   queue, so a message waiting for a retry in the snapshot can leave the server while you verify.
   If you then restore the snapshot, `0.4.0-beta.1` retries the same message and delivers it a
@@ -66,8 +68,10 @@ final qualification. Until both report, treat the upgrade as untested.
 - **Record a search fixture.** Before the stop, while `0.4.0-beta.1` still serves production,
   choose an operator-owned ordinary account and record the id of one message in it and a
   distinctive term from that message that a search must find (for example, a label of the sender's
-  domain). The cutover needs both after the reindex (Cutover, step 5). No query is needed before
-  the stop.
+  domain). The query is `Email/query` with a `from` filter of that one word, the form the upgrade
+  test's positive control uses. The cutover runs it after the reindex and needs the message id in
+  the result (Cutover, step 5). Record the id and the term now; do not run the query before the
+  stop.
 
 ### Cutover
 
@@ -89,8 +93,8 @@ Follow these steps in order. The sections below give the detail of each.
    either variable. Then add the masked-address permissions, which the role update does not add,
    to the default user, group and administrator roles (Default roles).
 5. Reindex ordinary accounts' mail and wait until the index queue reports `total` 0 and each
-   reindexed account's Email partition reads `notFound` directly. Then require the recorded search
-   to return the recorded message id (Search after the upgrade). A mismatch goes to step 7. Key
+   reindexed account's Email partition reads `notFound` directly. Then require the search for the
+   recorded term to return the recorded message id (Search after the upgrade). A mismatch goes to step 7. Key
    accounts need no step.
 6. Remove both variables from the service's environment.
 7. Complete the other actions below that apply and run your local checks through your test path.
@@ -115,13 +119,13 @@ more line break); its remedy is in the table below.
    `STALWART_CONVERT_LEGACY_VACATION=check`. It scans every account without writing, prints one
    line per conflict (`legacy vacation conflict: account <id> script <id> kind <kind>`) and a
    summary, and exits: zero when every account converts, nonzero on a conflict or a failure.
-2. Resolve each conflict through JMAP (the table below) on production while 0.4.0-beta.1 still
+2. Resolve each conflict through JMAP or ManageSieve (the table below) on production while 0.4.0-beta.1 still
    serves it, before any 1.2.3 start on the production store (after one, see step 3): a fix made
    on the restored copy does not reach production, and a 1.2.3 start without the variable serves
    mail before the conversion (see the last paragraph). Then restore a new copy and check again,
    until `check` exits zero (a run that ends in `SIGABRT` instead: see Known limits).
-3. Stop every node, hold inbound mail and client traffic, and wait for the completed snapshot
-   (Cutover, step 2). Start one 1.2.3 node with `STALWART_CONVERT_LEGACY_VACATION=apply` (and
+3. Hold inbound mail, client traffic and outbound delivery, stop every node, and wait for the
+   completed snapshot (Cutover, step 2). Start one 1.2.3 node with `STALWART_CONVERT_LEGACY_VACATION=apply` (and
    `STALWART_UPDATE_ROLE_PERMISSIONS=true`, Cutover step 4). It repeats the scan over every
    account, then converts every account, each in one transaction, and continues starting. The
    scan applies every check the conversion's writer applies, the user scripts' instruction
@@ -229,11 +233,15 @@ the arrival time (below for mail delivered before the upgrade).
      the account id. The listing reads only the queue's control keys; the direct read counts the
      queue's items, so it also catches work that the worker's last batch was clearing as a new
      batch arrived. Mail delivered or changed while you check queues new index work, which is why
-     traffic stays held until then.
-  5. Run the search recorded before the snapshot (Before the upgrade) as the operator-owned
-     ordinary account and require the recorded message id in the result, before you reopen
-     traffic. This shows that the new binary's search serves old mail; it does not replace the
-     drain evidence in item 4. A mismatch is a failed verification: go to Cutover step 7. No
+     traffic stays held until then. If the listing is empty but the direct read keeps reporting
+     queued items for a partition, nothing is draining them (for example, the process stopped
+     while a batch was clearing the queue's control key). Submit that account's reindex task
+     again: it clears the account's queued updates and queues its documents afresh, which sets
+     the control key the worker looks for, and then repeat this check.
+  5. Run the search for the term recorded before the snapshot (`Email/query` with the `from`
+     filter, Before the upgrade) as the operator-owned ordinary account and require the
+     recorded message id in the result, before you reopen traffic. This shows that the new
+     binary's search serves old mail; it does not replace the drain evidence in item 4. A mismatch is a failed verification: go to Cutover step 7. No
      query of the new rules is needed before the reindex.
 
   Mail delivered after the upgrade is indexed under 1.2.3's rules either way. On mail delivered
