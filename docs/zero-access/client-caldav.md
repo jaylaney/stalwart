@@ -111,8 +111,9 @@ principal then reads its own last colour, not the other's.
 A colour or order set over CalDAV under `0.4.0-beta.1` was a dead property, and a key calendar's
 copy stays in its sealed dead-property container after the upgrade (project owner's decision of
 2026-12-13, matching upstream; the old value is not migrated). The harness requests the live
-property explicitly, which returns the live per-principal value. `allprop` and `propname` still
-return the old value, `allprop` with `include` can return both values, and no client can remove it
+property explicitly, which returns the live per-principal value. `allprop` still
+returns the old value, `allprop` with `include` can return both values, `propname` lists the
+property's name with an empty value (it cannot return a value), and no client can remove it
 until the calendar is deleted. Under `0.4.0-beta.1` it was one shared value, so nothing new is
 exposed.
 

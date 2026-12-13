@@ -163,8 +163,9 @@ to the live property; users set their colours and orders again. Corrected 2026-1
 owner, documentation only, matching upstream): the old value is not lost. A colour or order set
 over CalDAV under release 4 to `0.4.0-beta.1` stays in the calendar's sealed dead-property
 container. An explicit request for `calendar-color` or `calendar-order` returns the live
-per-principal value. `allprop` and `propname` still return the old value, and `allprop` with
-`include` can return both values, until the calendar is deleted. No client can remove it. The
+per-principal value. `allprop` still returns the old value, `allprop` with `include` can return both values, and
+`propname` lists the property's name with an empty value (it cannot return a value), until the
+calendar is deleted. No client can remove it. The
 colour was one shared value per calendar under those releases, so every grantee could already read
 it, and nothing new is exposed. `calendar-order` set over CalDAV behaves the same way.
 

@@ -79,7 +79,8 @@ Follow these steps in order. The sections below give the detail of each.
 
 1. While `0.4.0-beta.1` still serves production, run the vacation `check` with the candidate on a
    restored copy of a production snapshot, resolve each conflict on production, and repeat on a
-   fresh copy until `check` exits zero (vacation steps 1 and 2).
+   fresh copy until `check` exits zero (vacation steps 1 and 2). A `reserved_name` remedy that
+   needs the mail hold (an account at its script-count limit) is made in step 2 instead.
 2. Hold inbound mail and client traffic. Allow the outbound queue a short drain, record the
    remaining queue depth, then block outbound SMTP and other external deliveries and verify the
    block (Before the upgrade). Stop every node, take the complete snapshot and wait until it has
@@ -161,7 +162,7 @@ Starting again with `apply` is safe: converted accounts scan clean, and the rest
 | `included_managed` | A script the active one reaches includes `managed` while no script has that name: today the include runs nothing, and after the conversion it would run the managed script | Remove the include, or change it to name the script it is meant to run |
 | `unsafe_include` | An include the active script reaches has a computed name, names a script that is gone, or cannot be decoded | Replace it with a literal name, or remove it |
 | `uncompilable_script` | The active script, or one it reaches, no longer compiles | Fix or destroy that script, or deactivate it |
-| `reserved_name` | A user script is named `managed` (in any case), the name 1.2.3 reserves for the managed script: every include of that name would run the managed script instead, and 1.2.3 refuses to rename or update the user's script. Reported for every account, with or without a vacation response; the receipt names the script | On 0.4.0-beta.1, rename the script and change every include of it to the new name, then run `check` again |
+| `reserved_name` | A user script is named `managed` (in any case), the name 1.2.3 reserves for the managed script: every include of that name would run the managed script instead, and 1.2.3 refuses to rename or update the user's script. Reported for every account, with or without a vacation response; the receipt names the script | On 0.4.0-beta.1, give the script a new name by the procedure below (copy it, point every include at the copy, verify, then delete the old script), so filing keeps working throughout; at the script-count limit the procedure runs in the mail hold. Then run `check` again |
 
 Destroy scripts with `SieveScript/set` destroy: an update keeps the vacation settings archived
 with the script, so editing or renaming a script that carries them does not clear its conflict.
@@ -175,6 +176,56 @@ make the same `SieveScript/set` calls with the account's id, or sign in to Manag
 user, for ordinary and key accounts alike; the upgrade's design leaves a key account's scripts
 to its owner. After the upgrade a script named `managed` can no longer be renamed or updated, so
 resolve `reserved_name` before it.
+
+Resolving `reserved_name` while filing keeps working. `0.4.0-beta.1` still serves production
+while you do this, so mail keeps arriving, and an include of `managed` has to find a script at
+every moment. Renaming the script first and editing its includes afterwards leaves an interval in
+which the include names a script that no longer exists, and mail delivered then misses the filing
+rule. So copy the script, re-point the includes, verify, and delete the old script last. The new
+name must not be `managed` or `vacation` in any case (0.4.0-beta.1 refuses `vacation`), and script
+names are unique ignoring case.
+1. Create a copy under the new name: read the script (`GETSCRIPT managed`) and `PUTSCRIPT` the
+   text under the new name, or over JMAP upload the text and create the script with
+   `SieveScript/set` (a create takes a `name` and a `blobId`). Every include still runs the old
+   script.
+2. In every script that includes `managed`, change each such include to the new name: `PUTSCRIPT`
+   with an existing name replaces that script, and a JMAP `SieveScript/set` update takes a new
+   `blobId`. Check the active script and every script it reaches; to be safe, every script of the
+   account.
+3. Verify before deleting anything. Read each script back and confirm that none includes
+   `managed` in any case. Then deliver a test message that a rule behind one of those includes
+   files, and confirm where it landed.
+4. Only then delete the old script (`DELETESCRIPT managed`, or `SieveScript/set` destroy).
+   0.4.0-beta.1 refuses to delete the active script (ManageSieve: "You may not delete an active
+   script"; JMAP: `scriptIsActive`). If `managed` is the active script, make the new one active
+   first (`SETACTIVE <new>`, or `isActive` over JMAP), and repeat the filing test from step 3.
+
+If a write fails in steps 1 to 3, nothing has changed for mail: the old script and the old
+includes are as they were. Fix the cause and retry, or delete the copy to abandon the change. A
+JMAP `SieveScript/set` that updates several scripts writes them in separate chunks, so read its
+`updated` and `notUpdated` and read every script back before going on. If step 4 fails, the old
+script stays and `check` still reports it; retry the delete.
+
+At the script-count limit the copy is refused. `PUTSCRIPT` counts every call against the limit
+before it looks at the name, so a replacement is refused too, and a JMAP create is counted;
+`RENAMESCRIPT` and JMAP updates are not. Either delete another script the user does not need,
+which frees a slot for the procedure above, or do the rename while inbound mail is held, in
+Cutover step 2 after the hold and before the stop, so no message arrives between the writes
+(make the writes with the operator's own access, which the client hold must leave open):
+rename the script (`RENAMESCRIPT managed <new>`, or a JMAP update of its `name`), change every
+include with a JMAP update (a `PUTSCRIPT` is refused at the limit), then read every script back.
+Delivery cannot be tested while mail is held, so run the filing test of step 3 after the cutover,
+with the local checks of Cutover step 7. If the include update fails, no mail was lost, because
+mail is held: retry it, or rename the script back (`RENAMESCRIPT <new> managed`; 0.4.0-beta.1 does
+not reserve the name) and keep the hold until it is fixed. Step 1 of the cutover ran `check`
+before this change, so run `check` again on a restored copy of the step 2 snapshot, before
+step 4. If it reports anything, resolve it on production, which the hold keeps consistent, and take
+the snapshot again.
+
+After any rename, confirm that no active script still includes `managed`. For an account without
+a legacy vacation response, `check` returns clean without reading its includes, so it does not
+report a stale include of `managed`. After the upgrade such an include runs the managed script,
+whatever the user meant.
 
 The output names counts, account and script ids and fixed conflict kinds only, never a response's
 text, subject, addresses or dates. A sender already answered before the conversion may be
@@ -310,9 +361,9 @@ Other actions:
 - **Tell key-account users** that a calendar colour or order they set over CalDAV under
   `0.4.0-beta.1` is not carried over; they set it again after the upgrade. The old value stays in
   the calendar's sealed dead-property container. An explicit request for `calendar-color` or
-  `calendar-order` returns the live value. `allprop` and `propname` still return the old value,
-  and `allprop` with `include` can return both values, until the calendar is deleted. No client can
-  remove it. Under `0.4.0-beta.1` the colour was one value shared by the calendar's owner and every
+  `calendar-order` returns the live value. `allprop` still returns the old value, `allprop` with
+  `include` can return both values, and `propname` lists the property's name with an empty value
+  (it never returns a value), until the calendar is deleted. No client can remove it. Under `0.4.0-beta.1` the colour was one value shared by the calendar's owner and every
   grantee, so nothing new is exposed.
 - **Provider-specific notes.** Upstream's [changelog](CHANGELOG.md) also lists notes that apply
   only to some providers; for example, from 1.1.1 an existing Netcup DNS provider entry needs its
@@ -408,7 +459,8 @@ The owner accepted these upstream changes for every account:
   invited, key organizers included.
 - An ordinary calendar's colour or order set over CalDAV under `0.4.0-beta.1` behaves the same way
   as a key calendar's (above): the old value stays a dead property, an explicit request returns the
-  live value, and `allprop` and `propname` still return the old one. This is upstream 1.2's own
+  live value, `allprop` still returns the old one and `propname` lists its name with an empty value.
+  This is upstream 1.2's own
   behaviour, inherited.
 - The Sieve string limit defaults to 8192; the spam filter adds `HTML_IMAGE_ONLY`; a DSN's
   delivery-status part is 7-bit.
@@ -448,7 +500,7 @@ Microsoft Exchange protocols stay out of the product build.
 - A key account's browser grant replayed without its secret is refused before rotation, so
   upstream's replay revocation does not delete the grant; it stays until it expires or is revoked.
 - A calendar colour or order set over CalDAV under `0.4.0-beta.1` is not carried over, and its old
-  value stays served by `allprop` and `propname` (above).
+  value stays served by `allprop` and listed by name in `propname` (above).
 - An early exit from startup (a refusal, a vacation `check`, a conflicting `apply`) can end in
   `SIGABRT` instead of its exit status, about once in thirty runs: upstream's background
   ASN/GeoIP download can still be running while the exit-time destructors run (aws-lc issue
