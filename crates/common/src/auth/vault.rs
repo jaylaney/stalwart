@@ -168,6 +168,9 @@ pub(crate) async fn vault_read_usable_store(
     }
 }
 
+/// Tests only (unit tests and `test_mode`): product writes go through
+/// `vault_commit_store`.
+#[cfg(any(test, feature = "test_mode"))]
 pub(crate) async fn vault_write_store(
     store: &Store,
     account_id: u32,
@@ -607,7 +610,8 @@ impl Server {
     /// which endpoints map to 409. It neither sets the revision nor
     /// invalidates: product code calls `za_vault_commit` (or the HTTP
     /// module's `za_commit`, which wraps it); test helpers, acting as the
-    /// store writer, call this.
+    /// store writer, call this. Tests only (`test_mode`).
+    #[cfg(feature = "test_mode")]
     pub async fn za_vault_write(
         &self,
         account_id: u32,
@@ -664,7 +668,9 @@ impl Server {
         Ok(())
     }
 
-    /// Remove the vault record only if its bytes are unchanged.
+    /// Remove the vault record only if its bytes are unchanged. Tests only
+    /// (`test_mode`): product code withdraws through `za_vault_withdraw_issuance`.
+    #[cfg(feature = "test_mode")]
     pub async fn za_vault_delete(&self, account_id: u32, previous: &VaultRead) -> trc::Result<()> {
         self.za_vault_delete_inner(account_id, previous, None).await
     }

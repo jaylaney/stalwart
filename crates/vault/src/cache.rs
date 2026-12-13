@@ -390,7 +390,9 @@ impl KeyCache {
         displaced
     }
 
-    /// Whether any entry holds keys of `account_id`, expired or not.
+    /// Whether any entry holds keys of `account_id`, expired or not. Tests
+    /// only (`test_mode`).
+    #[cfg(feature = "test_mode")]
     pub fn contains_account(&self, account_id: u32) -> bool {
         self.inner
             .lock()
