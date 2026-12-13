@@ -7,10 +7,11 @@
 //! Design, "Delivery, rules and blobs" (the 1.2.3 upgrade): a FETCH whose
 //! output is flushed while its item is still being written (a literal
 //! larger than the output threshold), followed by an `UNKNOWN-CTE` refusal
-//! and the announcement of a message appended meanwhile, reaches the client
-//! as the same bytes with and without `COMPRESS DEFLATE`: the large literal
-//! whole, the refusal after its message's FETCH response, the announcement
-//! after both and the tagged completion last. In a key account's session
+//! and the `EXISTS` of a message appended after `SELECT` and before the
+//! FETCH (pending at the FETCH's start and announced at its end), reaches the
+//! client as the same bytes with and without `COMPRESS DEFLATE`: the large
+//! literal whole, the refusal after its message's FETCH response, the
+//! announcement after both and the tagged completion last. In a key account's session
 //! (`ZA_KEY_ACCOUNTS=1`) every raw output event of either session, the
 //! locked flushes included, is redacted and no event carries the message's
 //! content; an ordinary session's raw output carries it, as upstream traces
@@ -220,7 +221,8 @@ pub async fn test(account: &Account, key_mode: bool) {
         raw.command("S1", &format!("SELECT {MAILBOX}")).await;
     }
 
-    // A third message, appended while both sessions are selected.
+    // A third message, appended after both sessions selected and before either
+    // FETCH: its EXISTS is pending when the FETCH starts.
     append(
         &mut writer,
         "W4",
