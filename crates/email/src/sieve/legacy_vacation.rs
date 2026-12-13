@@ -30,10 +30,10 @@ use super::{
     delete::sieve_script_delete_ops,
     ingest::SieveScriptIngest,
     rules::{
-        ManagedScript, VacationResponse, is_managed_script,
+        MANAGED_SCRIPT_ID, MANAGED_SCRIPT_NAME, ManagedScript, VacationResponse, is_managed_script,
         managed::{
-            LegacyConversion, ManagedScriptState, SaveError, emit_managed, managed_script_convert,
-            managed_state_stored,
+            LegacyConversion, ManagedScriptState, SaveError, compile_managed, emit_managed,
+            managed_script_convert, managed_state_stored,
         },
     },
 };
@@ -112,8 +112,10 @@ pub enum LegacyVacationConflict {
     DormantRules,
     /// A script reachable from the active one includes the legacy script.
     IncludedLegacy,
-    /// A script reachable from the active one includes the managed script,
-    /// which the conversion would create.
+    /// A script reachable from the active one includes `managed` while
+    /// document 0 is absent and no script carries the name: the include
+    /// resolves to nothing today and to the managed script the conversion
+    /// would create.
     IncludedManaged,
     /// A reachable include cannot be resolved safely (a dynamic name, a
     /// script that is gone, or a program whose operations do not decode).
@@ -122,6 +124,11 @@ pub enum LegacyVacationConflict {
     /// does not load and a source that is missing or does not compile, so
     /// its includes cannot be read.
     UncompilableScript,
+    /// A nonzero script carries the name `managed` (any case), which 1.2.3
+    /// reserves for document 0: every personal include of the name resolves
+    /// to document 0, and 1.2.3 refuses to rename or update the script.
+    /// Reported for every account, whatever else it holds.
+    ReservedName,
 }
 
 impl LegacyVacationConflict {
@@ -139,6 +146,7 @@ impl LegacyVacationConflict {
             Self::IncludedManaged => "included_managed",
             Self::UnsafeInclude => "unsafe_include",
             Self::UncompilableScript => "uncompilable_script",
+            Self::ReservedName => "reserved_name",
         }
     }
 }
@@ -493,6 +501,14 @@ struct Candidate {
 
 /// The read-only preflight of one account.
 async fn inspect(server: &Server, account_id: u32) -> trc::Result<Inspection> {
+    // Every account, whatever else it holds: a user script named `managed`.
+    if let Some(document_id) = reserved_name(server, account_id).await? {
+        return Ok(conflict(
+            account_id,
+            document_id,
+            LegacyVacationConflict::ReservedName,
+        ));
+    }
     let document_ids = server
         .document_ids(account_id, Collection::SieveScript, SieveField::Name)
         .await
@@ -600,6 +616,23 @@ async fn inspect(server: &Server, account_id: u32) -> trc::Result<Inspection> {
     })))
 }
 
+/// The lowest nonzero script named `managed` in any case. The name index is
+/// lowercase, so one read covers every case `is_managed_script` matches;
+/// document 0 is the managed script itself.
+async fn reserved_name(server: &Server, account_id: u32) -> trc::Result<Option<u32>> {
+    Ok(server
+        .document_ids_matching(
+            account_id,
+            Collection::SieveScript,
+            SieveField::Name,
+            MANAGED_SCRIPT_NAME.as_bytes(),
+        )
+        .await
+        .caused_by(trc::location!())?
+        .iter()
+        .find(|id| *id != MANAGED_SCRIPT_ID))
+}
+
 fn conflict(account_id: u32, document_id: u32, kind: LegacyVacationConflict) -> Inspection {
     Inspection::Conflict(LegacyVacationReceipt {
         account_id,
@@ -625,7 +658,8 @@ async fn read_archive(
 }
 
 /// The five settings survive the managed writer's canonical form, emit,
-/// compile and decode unchanged, as the writer's own verification requires.
+/// compile and decode unchanged, and pass the writer's own checks
+/// (`compile_managed`: the read-back and the instruction limit).
 async fn representable(
     server: &Server,
     account_id: u32,
@@ -638,17 +672,16 @@ async fn representable(
         return Ok(false);
     }
     let (_, text) = emit_managed(server, account_id, &script).await?;
-    Ok(server
-        .core
-        .sieve
-        .untrusted_compiler
-        .compile(text.as_bytes())
-        .ok()
-        .is_some_and(|compiled| {
-            script.verify(&compiled).is_ok()
-                && ManagedScript::decode(&compiled)
-                    .is_ok_and(|decoded| decoded.vacation.as_ref() == Some(vacation))
-        }))
+    Ok(compile_managed(
+        &server.core.sieve.untrusted_compiler,
+        server.core.sieve.untrusted_runtime.cpu_limit(),
+        &script,
+        &text,
+    )
+    .is_ok_and(|compiled| {
+        ManagedScript::decode(&compiled)
+            .is_ok_and(|decoded| decoded.vacation.as_ref() == Some(vacation))
+    }))
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -1366,6 +1399,57 @@ mod tests {
         );
     }
 
+    /// The preflight's `representable` and the managed writer share one
+    /// check (external review F2): an emit whose instruction count exceeds
+    /// the limit is refused, at the limit it passes, and the count grows
+    /// with the date guards.
+    #[test]
+    fn upgrade_legacy_vacation_instruction_limit() {
+        use super::super::rules::RuleError;
+        let compiler = sieve::Compiler::new();
+        let script = |name: &str| {
+            let fields = fields(name);
+            let mut script = ManagedScript::default();
+            script.set_vacation(VacationResponse {
+                is_enabled: true,
+                from_date: fields.from_date,
+                to_date: fields.to_date,
+                subject: fields.subject,
+                text_body: fields.text_body,
+                html_body: fields.html_body,
+            });
+            let text = script.emit(None, &[], None);
+            (script, text)
+        };
+        let count = |(script, text): &(ManagedScript, String)| {
+            script
+                .verify(&compiler.compile(text.as_bytes()).unwrap())
+                .unwrap()
+        };
+        let (short, long) = (script("text-only"), script("dates"));
+        let (short_count, long_count) = (count(&short), count(&long));
+        assert!(short_count < long_count, "{short_count} {long_count}");
+        for (emitted, limit, passes) in [
+            (&short, short_count, true),
+            (&long, short_count, false),
+            (&long, long_count, true),
+            (&short, short_count - 1, false),
+        ] {
+            let checked = compile_managed(&compiler, limit, &emitted.0, &emitted.1);
+            match checked {
+                Ok(_) => assert!(passes, "{limit}"),
+                Err(RuleError::TooManyInstructions {
+                    instructions,
+                    limit: refused,
+                }) => {
+                    assert!(!passes, "{limit}");
+                    assert_eq!((instructions > refused, refused), (true, limit));
+                }
+                Err(err) => panic!("{err}"),
+            }
+        }
+    }
+
     /// Every conflict kind has its own fixed name.
     #[test]
     fn upgrade_legacy_vacation_conflict_kinds() {
@@ -1383,9 +1467,11 @@ mod tests {
             IncludedManaged,
             UnsafeInclude,
             UncompilableScript,
+            ReservedName,
         ];
         let names = kinds.iter().map(|k| k.as_str()).collect::<HashSet<_>>();
         assert_eq!(names.len(), kinds.len());
         assert_eq!(UncompilableScript.as_str(), "uncompilable_script");
+        assert_eq!(ReservedName.as_str(), "reserved_name");
     }
 }

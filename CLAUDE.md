@@ -507,10 +507,16 @@ scripts, a repurposed name, a missing or mismatched source (the released writer'
 re-derived byte for byte, MIME boundary aside, the boundary taken from the MIME body so a subject
 holding `boundary="` cannot shadow it), unrepresentable settings, an undecodable document 0, an
 existing managed vacation response, dormant managed rules or sender lists an enabled import would
-wake, a reachable include of the legacy script, of `managed` while document 0 is absent, or one
-that cannot be resolved statically (`unsafe_include`), and a reachable script, the active one
-included, whose program does not load and whose source is missing or does not compile
-(`uncompilable_script`). Residual: the name index is not asserted, so a script created or renamed
+wake, a reachable include of the legacy script, of `managed` while document 0 is absent and no
+script has that name, or one that cannot be resolved statically (`unsafe_include`), a reachable
+script, the active one included, whose program does not load and whose source is missing or does
+not compile (`uncompilable_script`), and, checked first for every account whether or not it
+holds a legacy responder, a nonzero script named `managed` in any case (`reserved_name`, one
+name-index read per account: 1.2.3 resolves every personal include of the name to document 0
+and refuses to rename or update the script; external review F1). Unrepresentable settings
+include a managed script over the user scripts' instruction limit: the preflight's
+`representable` calls the writer's own check, `compile_managed` in `managed.rs` (compile,
+`verify` and `cpu_limit()`; external review F2). Residual: the name index is not asserted, so a script created or renamed
 in the window to a name a reachable include names is not seen; `apply` runs before listeners with
 the other nodes stopped. Output, traces and errors carry counts, account ids, script ids and fixed
 conflict kinds only, never script source, reply text, subject, addresses or dates. Suppression:
@@ -521,12 +527,16 @@ flag unset) is a rewrite too, since upstream's `sieve_script_recompile` returns 
 read, so it adds one more. Merge hotspots: `crates/email/src/sieve/rules/managed.rs` (upstream's
 since `v1.2.0`: `managed_script_save`'s body moved into `save_managed` under `let this = server`
 at its indentation, with the conversion's `Activation::Keep`, the retirement call, the
-`before_commit`/`commit`/`after_commit` branch and the decode-failure refusal), `delete.rs` (the
+`before_commit`/`commit`/`after_commit` branch and the decode-failure refusal; the compile,
+`verify` and instruction-limit steps extracted into `compile_managed`, which the preflight
+shares), `delete.rs` (the
 extracted `sieve_script_delete_ops`, the SEL snippet moved with it), `ingest.rs` (the `_vacation`
 line in `sieve_script_recompile`) and `crates/main/src/main.rs` (the call). Silent dependencies:
 `walk_includes` mirrors `sieve_script_get_by_name` and the runtime's include resolution
 (`ingest.rs`, `managed` in any case is document 0, otherwise the lowest-numbered script of the
-lowercase name, globals through `untrusted_script`); `personal_bytecode` mirrors
+lowercase name, globals through `untrusted_script`), and the `reserved_name` check reads the
+same lowercase name index (`index.rs`) for `managed`, which matches `is_managed_script`'s ASCII
+case-insensitive test; `personal_bytecode` mirrors
 `verified_script`'s staleness test (`Sieve::from_bytes`); the conversion relies on
 `save_managed`'s equal-source early return not firing for `Activate` and `Keep`;
 `legacy_vacation::commit` mirrors `commit_batch`'s local steps (`mark_caches_stale_from`, the
@@ -542,10 +552,12 @@ and the invariant 9 exception above. Tests: the email crate's unit tests
 `upgrade_legacy_vacation_source` (against the golden scripts the released writer emitted,
 `tests/resources/jmap/sieve/upgrade-vacation/`), `upgrade_legacy_vacation_subject_boundary`,
 `upgrade_legacy_vacation_startup_plan` and `upgrade_legacy_vacation_startup_outcome` (the
-variable's parse, the bootstrap and recovery skip, the exit mapping), and
+variable's parse, the bootstrap and recovery skip, the exit mapping),
+`upgrade_legacy_vacation_instruction_limit` (`compile_managed`'s limit), and
 `upgrade_legacy_vacation_conversion` (`tests/src/jmap/mail/legacy_vacation.rs`, run from
-`jmap_tests`' vacation test in both modes: the conflict kinds, includes, races on the active
-pointer, the legacy archive, document 0 and a walked script, retry exhaustion, selections and
+`jmap_tests`' vacation test in both modes: the conflict kinds, includes, a user script named
+`managed` with and without a responder, an include or document 0, the instruction limit with
+`maxCpuCycles` lowered and restored, races on the active pointer, the legacy archive, document 0 and a walked script, retry exhaustion, selections and
 suppression; its test hooks `COMMIT_PAUSE`, `COMMIT_FAIL_ONCE` and `COMMIT_CONFLICT` are in the
 module's `test_hooks`).
 

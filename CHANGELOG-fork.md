@@ -106,7 +106,10 @@ more line break); its remedy is in the table below.
 3. Stop every node, hold inbound mail and client traffic, and wait for the completed snapshot
    (Cutover, step 2). Start one 1.2.3 node with `STALWART_CONVERT_LEGACY_VACATION=apply` (and
    `STALWART_UPDATE_ROLE_PERMISSIONS=true`, Cutover step 4). It repeats the scan over every
-   account, then converts every account, each in one transaction, and continues starting. An
+   account, then converts every account, each in one transaction, and continues starting. The
+   scan applies every check the conversion's writer applies, the user scripts' instruction
+   limit (`maxCpuCycles`) included, so on a store nothing else writes, an account that scans
+   clean converts. An
    enabled response stays enabled, a disabled one stays disabled, and the five settings read back
    unchanged. Start the other nodes after it, without the variable: the conversion does not
    notify other nodes. On any conflict it refuses to start (nonzero exit) and writes no
@@ -129,18 +132,28 @@ Starting again with `apply` is safe: converted accounts scan clean, and the rest
 | `repurposed` | The marked script was renamed, or a lower-numbered script took the name `vacation` | Destroy the marked script, or rename the other script |
 | `missing_source` | The script's source is missing from the blob store | Destroy the script |
 | `source_mismatch` | The script is not what 0.4.0-beta.1 wrote for its settings: edited since, an HTML response saved under an earlier release, or the user's own script named `vacation` adopted when the response was only switched on or off | The user's own script: keep its content and re-create it under another name. Otherwise destroy it |
-| `unrepresentable` | The managed script cannot hold the settings unchanged (for example, a subject with a line break) | Destroy the script |
+| `unrepresentable` | The managed script cannot hold the settings unchanged (for example, a subject with a line break), or the managed script holding them would exceed the user scripts' instruction limit (`maxCpuCycles`) | Destroy the script. For the instruction limit, raising `maxCpuCycles` (the user interpreter's setting) also clears it |
 | `unreadable_destination` | The managed script exists and cannot be read | Destroy the managed script (its rules are lost), or destroy the `vacation` script |
 | `existing_managed_vacation` | A 1.2.3 client already set a vacation response in the managed script | Destroy the `vacation` script |
 | `dormant_rules` | The response is on, and switching to the managed script would start its inactive rules or sender lists | Clear those rules and lists, or switch the response off (it then converts off) |
 | `included_legacy` | A script the active one reaches includes the `vacation` script | Remove the include, or destroy the `vacation` script |
-| `included_managed` | A script the active one reaches includes `managed`, which the conversion would create | Remove the include |
+| `included_managed` | A script the active one reaches includes `managed` while no script has that name: today the include runs nothing, and after the conversion it would run the managed script | Remove the include, or change it to name the script it is meant to run |
 | `unsafe_include` | An include the active script reaches has a computed name, names a script that is gone, or cannot be decoded | Replace it with a literal name, or remove it |
 | `uncompilable_script` | The active script, or one it reaches, no longer compiles | Fix or destroy that script, or deactivate it |
+| `reserved_name` | A user script is named `managed` (in any case), the name 1.2.3 reserves for the managed script: every include of that name would run the managed script instead, and 1.2.3 refuses to rename or update the user's script. Reported for every account, with or without a vacation response; the receipt names the script | On 0.4.0-beta.1, rename the script and change every include of it to the new name, then run `check` again |
 
 Destroy scripts with `SieveScript/set` destroy: an update keeps the vacation settings archived
-with the script, so editing or renaming it does not clear a conflict. Where a remedy destroys the
-`vacation` script, the user sets the response again after the upgrade.
+with the script, so editing or renaming a script that carries them does not clear its conflict.
+Where a remedy destroys the `vacation` script, the user sets the response again after the upgrade.
+
+Who can make these changes on 0.4.0-beta.1: the account's owner, over ManageSieve
+(`RENAMESCRIPT`, `PUTSCRIPT`, `DELETESCRIPT`) or JMAP (`SieveScript/set`). A key account's owner
+can too, with its password or an app password: Sieve scripts are stored unencrypted and need no
+keys. An administrator whose role holds `Impersonate` (the default administrator role does) can
+make the same `SieveScript/set` calls with the account's id, or sign in to ManageSieve as master
+user, for ordinary and key accounts alike; the upgrade's design leaves a key account's scripts
+to its owner. After the upgrade a script named `managed` can no longer be renamed or updated, so
+resolve `reserved_name` before it.
 
 The output names counts, account and script ids and fixed conflict kinds only, never a response's
 text, subject, addresses or dates. A sender already answered before the conversion may be

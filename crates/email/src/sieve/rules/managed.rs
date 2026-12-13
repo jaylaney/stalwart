@@ -21,7 +21,7 @@ use common::{
 use groupware::calendar::working_hours::WorkingHoursHandler;
 use registry::schema::enums::StorageQuota;
 use sieve::{
-    Sieve,
+    Compiler, Sieve,
     bytecode::view::{Op, Value},
 };
 use std::{fmt::Display, future::Future};
@@ -292,6 +292,30 @@ pub(crate) async fn emit_managed(
     Ok((account, text))
 }
 
+/// Zero-access fork (the legacy vacation conversion, external review F2):
+/// upstream's checks of an emitted script, extracted from the save so that
+/// the conversion's preflight applies the same ones. The script compiles,
+/// reads back as `script`, and stays within the instruction limit.
+pub(crate) fn compile_managed(
+    compiler: &Compiler,
+    cpu_limit: usize,
+    script: &ManagedScript,
+    text: &str,
+) -> Result<Sieve<'static>, RuleError> {
+    let compiled = match compiler.compile(text.as_bytes()) {
+        Ok(compiled) => compiled,
+        Err(err) => return Err(RuleError::Compile(err.to_string())),
+    };
+    let instructions = script.verify(&compiled)?;
+    if instructions > cpu_limit {
+        return Err(RuleError::TooManyInstructions {
+            instructions,
+            limit: cpu_limit,
+        });
+    }
+    Ok(compiled)
+}
+
 async fn save_managed(
     server: &Server,
     changed_by: ChangedBy,
@@ -336,21 +360,15 @@ async fn save_managed(
         {
             return Ok(Ok(None));
         }
-        let compiled = match this.core.sieve.untrusted_compiler.compile(text.as_bytes()) {
+        let compiled = match compile_managed(
+            &this.core.sieve.untrusted_compiler,
+            this.core.sieve.untrusted_runtime.cpu_limit(),
+            &script,
+            &text,
+        ) {
             Ok(compiled) => compiled,
-            Err(err) => return Ok(Err(SaveError::Invalid(RuleError::Compile(err.to_string())))),
-        };
-        let instructions = match script.verify(&compiled) {
-            Ok(instructions) => instructions,
             Err(err) => return Ok(Err(SaveError::Invalid(err))),
         };
-        let cpu_limit = this.core.sieve.untrusted_runtime.cpu_limit();
-        if instructions > cpu_limit {
-            return Ok(Err(SaveError::Invalid(RuleError::TooManyInstructions {
-                instructions,
-                limit: cpu_limit,
-            })));
-        }
 
         let (current, decode_failure) = match stored {
             Stored::Absent => (None, None),

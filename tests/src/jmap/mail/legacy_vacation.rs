@@ -25,7 +25,7 @@ use ::email::sieve::{
         LegacyVacationConflict, LegacyVacationMode, LegacyVacationReport, convert_legacy_vacation,
         legacy_vacation_report, test_hooks,
     },
-    rules::managed::ManagedSieveScript,
+    rules::{ManagedScript, VacationResponse as ManagedVacation, managed::ManagedSieveScript},
 };
 use common::{
     BuildServer, auth::AccessToken, ipc::CacheInvalidation, storage::index::ObjectIndexBuilder,
@@ -33,7 +33,10 @@ use common::{
 use jmap_client::{
     core::response::VacationResponseSetResponse, vacation_response::Property as VacationProperty,
 };
-use registry::schema::{prelude::ObjectType, structs::SieveUserScript};
+use registry::schema::{
+    prelude::{ObjectType, Property},
+    structs::{SieveUserInterpreter, SieveUserScript},
+};
 use std::time::Duration;
 use store::{
     IterateParams, Subspace, ValueKey,
@@ -456,6 +459,8 @@ pub async fn upgrade_legacy_vacation_conversion(
     conflict_on_another_account(test, a, b, smtp_rx).await;
     conflicts(test, a).await;
     includes(test, a).await;
+    reserved_name(test, a).await;
+    instruction_limit(test, a, b).await;
     transactions(test, a, smtp_rx).await;
     selections(test, a, smtp_rx).await;
     recompile_and_suppression(test, a, smtp_rx).await;
@@ -718,8 +723,8 @@ async fn conflicts(test: &TestServer, a: &Account) {
 /// The active script's reachable includes, resolved as the runtime resolves
 /// them, never change target: an include of the legacy script (any case,
 /// optional, through a global script and back), an include of `managed`
-/// while document 0 is absent, and an include whose name is computed, are
-/// conflicts.
+/// while document 0 is absent and no script carries the name, and an include
+/// whose name is computed, are conflicts.
 async fn includes(test: &TestServer, a: &Account) {
     println!("legacy vacation: includes");
     let a_id = a.id().document_id();
@@ -889,6 +894,182 @@ async fn includes(test: &TestServer, a: &Account) {
     )
     .await;
     clear(test, a).await;
+}
+
+/// A nonzero script named `managed` in any case is a conflict for every
+/// account: 1.2.3 resolves every personal include of the name to document 0
+/// and refuses to rename or update the script. It is reported whether or
+/// not the account has a legacy responder, an include reaches the script or
+/// document 0 exists, and `check` and `apply` refuse with nothing written.
+/// The script is planted, as 1.2.3 refuses the name.
+async fn reserved_name(test: &TestServer, a: &Account) {
+    println!("legacy vacation: the reserved name `managed`");
+    let a_id = a.id().document_id();
+    let client = a.jmap_client().await;
+    let user_script = |name| {
+        Plant {
+        name,
+        source: b"require \"fileinto\";\r\nif header :contains \"subject\" \"file-me\" {\r\n  fileinto \"Filed\";\r\n}\r\n",
+        fields: None,
+        active: false,
+        stale: false,
+    }
+    };
+
+    // No legacy responder; the active script includes the user's script.
+    let managed = plant(test, a_id, user_script("MaNaGeD")).await;
+    client
+        .sieve_script_create(
+            "legacy-main",
+            "require \"include\";\r\ninclude \"managed\";\r\nkeep;\r\n",
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(archive(test, a_id, 0).await.is_none());
+    assert_conflict(test, a_id, managed, LegacyVacationConflict::ReservedName).await;
+    clear(test, a).await;
+
+    // No legacy responder and no include.
+    let managed = plant(test, a_id, user_script("MaNaGeD")).await;
+    assert_conflict(test, a_id, managed, LegacyVacationConflict::ReservedName).await;
+    clear(test, a).await;
+
+    // Document 0 exists (a managed rule saved by a 1.2.3 start), a legacy
+    // responder is a candidate otherwise, and the active script's include of
+    // `managed` now resolves to document 0: the user's script is still
+    // reported.
+    let server = &test.server;
+    let access_token = AccessToken::new_maybe_invalid(server.access_token(a_id).await.unwrap());
+    let mut state = server.managed_script_load(a_id).await.unwrap();
+    state
+        .script
+        .blocked_senders
+        .insert("blocked@remote.org")
+        .unwrap();
+    server
+        .managed_script_save(&access_token, a_id, state)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(archive(test, a_id, 0).await.is_some());
+    let managed = plant(test, a_id, user_script("Managed")).await;
+    client
+        .sieve_script_create(
+            "legacy-main",
+            "require \"include\";\r\ninclude \"MANAGED\";\r\nkeep;\r\n",
+            true,
+        )
+        .await
+        .unwrap();
+    plant(
+        test,
+        a_id,
+        Plant::legacy(&golden("text-only"), fields("text-only"), false),
+    )
+    .await;
+    assert_conflict(test, a_id, managed, LegacyVacationConflict::ReservedName).await;
+    clear(test, a).await;
+}
+
+/// The managed writer's instruction count for the legacy settings `name`,
+/// as a vacation-only managed script.
+fn managed_instructions(test: &TestServer, name: &str) -> usize {
+    let legacy = fields(name);
+    let mut script = ManagedScript::default();
+    script.set_vacation(ManagedVacation {
+        is_enabled: true,
+        from_date: legacy.from_date,
+        to_date: legacy.to_date,
+        subject: legacy.subject,
+        text_body: legacy.text_body,
+        html_body: legacy.html_body,
+    });
+    let compiled = test
+        .server
+        .core
+        .sieve
+        .untrusted_compiler
+        .compile(script.emit(None, &[], None).as_bytes())
+        .unwrap();
+    script.verify(&compiled).unwrap()
+}
+
+async fn set_cpu_limit(test: &TestServer, max_cpu_cycles: u64) {
+    let admin = test.account("admin@example.com");
+    admin
+        .registry_update_setting(
+            SieveUserInterpreter {
+                max_cpu_cycles,
+                ..Default::default()
+            },
+            &[Property::MaxCpuCycles],
+        )
+        .await;
+    admin.reload_settings().await;
+    assert_eq!(
+        fresh(test).core.sieve.untrusted_runtime.cpu_limit() as u64,
+        max_cpu_cycles
+    );
+}
+
+/// The preflight applies the managed writer's instruction limit: with the
+/// user scripts' `maxCpuCycles` at a short responder's instruction count,
+/// below a date-guarded one's, `check` and `apply` both report the longer one
+/// as `unrepresentable` during the scan, and neither account changes. With
+/// the setting restored both convert.
+async fn instruction_limit(test: &TestServer, a: &Account, b: &Account) {
+    println!("legacy vacation: the instruction limit");
+    let (a_id, b_id) = (a.id().document_id(), b.id().document_id());
+    let short = managed_instructions(test, "text-only");
+    let long = managed_instructions(test, "dates");
+    assert!(short < long, "{short} {long}");
+    let original = fresh(test).core.sieve.untrusted_runtime.cpu_limit() as u64;
+    assert!(original >= long as u64, "{original} {long}");
+
+    plant(
+        test,
+        a_id,
+        Plant::legacy(&golden("text-only"), fields("text-only"), true),
+    )
+    .await;
+    let legacy = plant(
+        test,
+        b_id,
+        Plant::legacy(&golden("dates"), fields("dates"), true),
+    )
+    .await;
+    let before = (snapshot(test, a_id).await, snapshot(test, b_id).await);
+    set_cpu_limit(test, short as u64).await;
+    for mode in [LegacyVacationMode::Check, LegacyVacationMode::Apply] {
+        let report = run(test, mode).await;
+        assert_receipt(
+            &report,
+            b_id,
+            legacy,
+            LegacyVacationConflict::Unrepresentable,
+        );
+        assert_eq!((report.candidates, report.converted), (1, 0), "{mode:?}");
+        assert!(convert_legacy_vacation(&fresh(test), mode).await.is_err());
+    }
+    assert_eq!(
+        before,
+        (snapshot(test, a_id).await, snapshot(test, b_id).await)
+    );
+
+    // Restored: both convert.
+    set_cpu_limit(test, original).await;
+    let report = run(test, LegacyVacationMode::Apply).await;
+    assert_eq!(
+        (report.candidates, report.converted, report.conflicts.len()),
+        (2, 2, 0),
+        "{:?}",
+        report.conflicts
+    );
+    assert_readback(a, "text-only", true).await;
+    assert_readback(b, "dates", true).await;
+    clear(test, a).await;
+    clear(test, b).await;
 }
 
 /// The conversion is one transaction: an edit raced into it fails its
