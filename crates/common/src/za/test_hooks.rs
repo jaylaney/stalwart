@@ -1221,6 +1221,18 @@ pub async fn calendar_proppatch_read_pause_point(owner: u32) {
     wait(take_for(&CALENDAR_PROPPATCH_READ_PAUSE, owner)).await;
 }
 
+/// A key account's `Calendar/set` after its objects committed, before the
+/// default-calendar write (external review F3, second round). One-shot and
+/// keyed by the account, so a reader or a competing switch can run in that
+/// interval.
+pub static CALENDAR_DEFAULT_WRITE_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+pub fn set_calendar_default_write_pause(pause: Option<Arc<Pause>>) {
+    set_slot(&CALENDAR_DEFAULT_WRITE_PAUSE, pause);
+}
+pub async fn calendar_default_write_pause_point(account_id: u32) {
+    wait(take_for(&CALENDAR_DEFAULT_WRITE_PAUSE, account_id)).await;
+}
+
 /// Share listing after enumeration, before fresh archive resolution.
 pub static SHARE_LIST_OWN_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 pub static SHARE_LIST_FOREIGN_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);

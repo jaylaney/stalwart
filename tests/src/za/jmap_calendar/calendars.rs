@@ -40,9 +40,9 @@ use calcard::icalendar::ICalendarMethod;
 use common::za::{
     imip::ZA_IMIP_DROPPED,
     test_hooks::{
-        CommitBytesOverride, ForceCommitSplit, set_calendar_delete_built_pause,
-        set_calendar_delete_fence_pause, set_delete_commit_fail_once, set_fan_out_pause,
-        set_second_chunk_fail_once,
+        CommitBytesOverride, ForceCommitSplit, set_calendar_default_write_pause,
+        set_calendar_delete_built_pause, set_calendar_delete_fence_pause,
+        set_delete_commit_fail_once, set_fan_out_pause, set_second_chunk_fail_once,
     },
 };
 use groupware::{
@@ -1711,7 +1711,122 @@ async fn default_switch_is_logged(test: &TestServer, pair: &Pair) {
     );
     assert_eq!(changes.new_state(), destroyed_state, "{changes:?}");
 
+    default_switch_windows(pair, &former, &switched).await;
+
     dav_delete(pair, SLUG).await;
+}
+
+/// `default`'s and `other`'s `isDefault` in `reply`, a `Calendar/get`.
+fn is_default(reply: &JmapResponse, default: &str, other: &str) -> (Value, Value) {
+    let flag = |id: &str| {
+        reply
+            .list()
+            .iter()
+            .find(|entry| entry["id"] == id)
+            .unwrap_or_else(|| panic!("no calendar {id}: {reply:?}"))["isDefault"]
+            .clone()
+    };
+    (flag(default), flag(other))
+}
+
+/// External review F3, second round. Each object of a key account's
+/// `Calendar/set` commits on its own (D3), so a reader can run between the
+/// objects' commits and the default write (`CALENDAR_DEFAULT_WRITE_PAUSE`
+/// holds the call there).
+///
+/// - Create and select, read in between: the reader sees the new calendar
+///   as not the default; its `Calendar/changes` afterwards lists both the
+///   old and the new default as updated, and `get` shows the new default.
+/// - A concurrent switch to `switched` in that window: the held call reads
+///   the effective previous default at its write, so a sync from the state
+///   after that switch lists `switched` and the held call's new default.
+///
+/// The default is `former` at the start and at the end.
+async fn default_switch_windows(pair: &Pair, former: &str, switched: &str) {
+    assert_eq!(the_default(pair).await, former);
+
+    // Create and select, with a `Calendar/get` between the create's commit
+    // and the default write.
+    let parked = {
+        let key = pair.key.clone();
+        HookParked::start(pair.key_id, set_calendar_default_write_pause, async move {
+            calendar_set(
+                &key,
+                &key,
+                json!({
+                    "create": { "i0": { "name": "jmapcal-default-window" } },
+                    "onSuccessSetIsDefault": "#i0",
+                }),
+            )
+            .await
+        })
+        .await
+    };
+    let between = calendar_get(&pair.key, &pair.key).await;
+    let created =
+        between
+            .list()
+            .iter()
+            .find(|entry| entry["name"] == "jmapcal-default-window")
+            .unwrap_or_else(|| panic!("the create did not commit before the default: {between:?}"))
+            ["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    assert_eq!(
+        is_default(&between, former, &created),
+        (json!(true), json!(false)),
+        "the reader between the commits: {between:?}"
+    );
+    let between_state = between.state().to_string();
+    let reply = parked.finish().await;
+    assert_eq!(reply.created_id(0).to_string(), created, "{reply:?}");
+    assert_eq!(reply.created(0)["isDefault"], true, "{reply:?}");
+    assert_eq!(the_default(pair).await, created);
+    let changes = calendar_changes(&pair.key, &pair.key, &between_state).await;
+    assert_eq!(
+        changed(&changes),
+        [Vec::<String>::new(), sorted(&[former, &created]), vec![]],
+        "the changes after the reader's state: {changes:?}"
+    );
+    assert_eq!(changes.new_state(), reply.new_state(), "{changes:?}");
+    let after = calendar_get(&pair.key, &pair.key).await;
+    assert_eq!(
+        is_default(&after, &created, former),
+        (json!(true), json!(false)),
+        "{after:?}"
+    );
+
+    // A switch to `switched` by another call while this one waits before
+    // its default write.
+    let parked = {
+        let (key, former) = (pair.key.clone(), former.to_string());
+        HookParked::start(pair.key_id, set_calendar_default_write_pause, async move {
+            calendar_set(&key, &key, json!({ "onSuccessSetIsDefault": former })).await
+        })
+        .await
+    };
+    let concurrent = calendar_set(
+        &pair.key,
+        &pair.key,
+        json!({ "onSuccessSetIsDefault": switched }),
+    )
+    .await;
+    assert_eq!(concurrent.error_type_at(0), None, "{concurrent:?}");
+    let switched_state = concurrent.new_state().to_string();
+    assert_eq!(the_default(pair).await, switched);
+    let reply = parked.finish().await;
+    assert_eq!(reply.error_type_at(0), None, "{reply:?}");
+    assert_eq!(the_default(pair).await, former);
+    let changes = calendar_changes(&pair.key, &pair.key, &switched_state).await;
+    assert_eq!(
+        changed(&changes),
+        [Vec::<String>::new(), sorted(&[switched, former]), vec![]],
+        "the changes after the concurrent switch: {changes:?}"
+    );
+    assert_eq!(changes.new_state(), reply.new_state(), "{changes:?}");
+
+    destroy(pair, &created).await;
 }
 
 /// Spec 6.11: `shareWith` is refused, as a property or a patch pointer.

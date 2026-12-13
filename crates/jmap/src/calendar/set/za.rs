@@ -52,13 +52,13 @@ use registry::schema::enums::StorageQuota;
 use std::sync::Arc;
 use store::{
     ValueKey,
-    write::{Archive, ArchiveBytes, BatchBuilder, PendingId, ValueClass},
+    write::{Archive, ArchiveBytes, BatchBuilder, PendingId, ValueClass, assert::AssertValue},
 };
 use trc::{AddContext, EventType, LimitEvent, SecurityEvent, StoreEvent};
 use types::{
     acl::Acl,
     collection::{Collection, SyncCollection},
-    field::PrincipalField,
+    field::{Field, PrincipalField},
     id::Id,
 };
 use utils::map::bitmap::Bitmap;
@@ -151,9 +151,14 @@ pub(super) async fn za_calendar_set(
     };
     // External review F3: upstream reads the stored default inside its one
     // batch, before any object commits. Here each object commits first (D3),
-    // and a destroy of the default clears the field, so it is read now.
+    // and a destroy of the default clears the field, so the default the call
+    // started with is read now. The default write reads the effective default
+    // again (`za_write_default`); this read only tells it whether this call's
+    // own destroy moved the default in between.
     let head_default = if request.arguments.on_success_set_is_default.is_some() && !is_shared {
-        za_stored_default(server, account_id).await?
+        za_stored_default(server, account_id)
+            .await?
+            .or_else(|| cache.document_ids(true).min())
     } else {
         None
     };
@@ -299,16 +304,14 @@ pub(super) async fn za_calendar_set(
         // Spec 6.7: an id only, in a batch of its own, with upstream's
         // container updates (external review F3). A store error leaves the
         // default as it was; the method still answers (D28).
-        let created = created_server_set
-            .iter()
-            .any(|(_, document_id, _)| *document_id == default_calendar_id);
+        #[cfg(feature = "test_mode")]
+        common::za::test_hooks::calendar_default_write_pause_point(account_id).await;
         match za_write_default(
             server,
-            &cache,
+            access_token,
             account_id,
-            head_default,
+            head_default.is_some_and(|id| destroyed_calendars.contains(&id)),
             default_calendar_id,
-            created,
             &destroyed_calendars,
         )
         .await
@@ -833,58 +836,106 @@ fn names_share_with(object: &Value<'_, CalendarProperty, CalendarValue>) -> bool
     })
 }
 
-/// Upstream's default rule after the objects: write `default_calendar_id`
-/// unless it is already the default the call started with (`stored_default`,
-/// read before any object committed, else the lowest calendar id). Returns
-/// the new and the previous default, and the commit's change id, when it
-/// wrote.
+/// Attempts of the default write before an assertion failure is answered
+/// as a store error (D28).
+const ZA_DEFAULT_WRITE_ATTEMPTS: usize = 3;
+
+/// Upstream's default rule after the objects (`calendar_set`'s "Set default
+/// calendar" block, upstream 1.2.2), external review F3: write
+/// `default_calendar_id` unless it is already the effective default, and log a
+/// container update for the calendars whose default flag the write changes.
+/// Returns the new and the previous default, and the commit's change id, when
+/// it wrote.
 ///
-/// External review F3, upstream 1.2.2's rule (`calendar_set`'s "Set default
-/// calendar" block): the same batch logs a container update for the new
-/// default and for the previous one, so `Calendar/changes` lists both. The
-/// new default is not logged when this call created it (upstream's pending
-/// slot: the create is its change), nor the previous one when this call
-/// destroyed it.
+/// - The effective previous default is read here, at the write: the stored
+///   id, else the lowest current calendar id (`Calendar/get`'s rule). Each
+///   object of the call committed on its own (D3), so a reader may have seen
+///   any of their states; this is the default it saw last.
+/// - The new default is logged even when this call created it: a reader
+///   between the create's commit and this write saw it as not the default
+///   (the change log folds the create and this update for a reader that
+///   started before the create).
+/// - The previous default is logged unless this call destroyed it.
+/// - `moved_by_destroy`: this call's own destroy removed the default it
+///   started with (the destroy clears the stored id). Upstream read its
+///   previous default before that destroy, so it writes even when the
+///   fallback now names the selected calendar; so does this.
+/// - The read is guarded: the batch asserts the stored id it read (or its
+///   absence) and, for the fallback, that the lowest calendar still exists.
+///   A concurrent switch or destroy fails the assertion and the read is
+///   retried, at most `ZA_DEFAULT_WRITE_ATTEMPTS` times.
 async fn za_write_default(
     server: &Server,
-    cache: &GroupwareResources,
+    access_token: &AccessToken,
     account_id: u32,
-    stored_default: Option<u32>,
+    moved_by_destroy: bool,
     default_calendar_id: u32,
-    created: bool,
     destroyed_calendars: &[u32],
 ) -> trc::Result<Option<((u32, Option<u32>), Option<u64>)>> {
-    let previous_default_id = stored_default.or_else(|| cache.document_ids(true).min());
-    if Some(default_calendar_id) == previous_default_id {
-        return Ok(None);
-    }
-    let mut batch = BatchBuilder::new();
-    batch
-        .with_account_id(account_id)
-        .with_collection(Collection::Principal)
-        .with_document(0)
-        .set(
-            PrincipalField::DefaultCalendarId,
-            PendingId::Assigned(default_calendar_id),
-        );
-    let assigned = (!created).then_some(default_calendar_id);
-    let previous = previous_default_id
-        .filter(|id| *id != default_calendar_id && !destroyed_calendars.contains(id));
-    for id in assigned.into_iter().chain(previous) {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let stored_default = za_stored_default(server, account_id).await?;
+        let lowest = if stored_default.is_none() {
+            server
+                .fetch_groupware_resources(
+                    access_token.account_id(),
+                    account_id,
+                    SyncCollection::Calendar,
+                )
+                .await
+                .caused_by(trc::location!())?
+                .document_ids(true)
+                .filter(|id| !destroyed_calendars.contains(id))
+                .min()
+        } else {
+            None
+        };
+        let previous_default_id = stored_default.or(lowest);
+        if Some(default_calendar_id) == previous_default_id && !moved_by_destroy {
+            return Ok(None);
+        }
+        let mut batch = BatchBuilder::new();
         batch
-            .with_collection(Collection::Calendar)
-            .with_document(id)
-            .log_container_update(SyncCollection::Calendar);
+            .with_account_id(account_id)
+            .with_collection(Collection::Principal)
+            .with_document(0)
+            .assert_value(
+                PrincipalField::DefaultCalendarId,
+                stored_default.map_or(AssertValue::None, AssertValue::U32),
+            )
+            .set(
+                PrincipalField::DefaultCalendarId,
+                PendingId::Assigned(default_calendar_id),
+            );
+        if let Some(lowest) = lowest {
+            batch
+                .with_collection(Collection::Calendar)
+                .with_document(lowest)
+                .assert_value(
+                    ValueClass::Property(Field::ARCHIVE.into()),
+                    AssertValue::Some,
+                );
+        }
+        let previous = previous_default_id
+            .filter(|id| *id != default_calendar_id && !destroyed_calendars.contains(id));
+        for id in [default_calendar_id].into_iter().chain(previous) {
+            batch
+                .with_collection(Collection::Calendar)
+                .with_document(id)
+                .log_container_update(SyncCollection::Calendar);
+        }
+        match server.commit_batch(batch).await {
+            Ok(assigned) => {
+                return Ok(Some((
+                    (default_calendar_id, previous_default_id),
+                    assigned.change_id(account_id, SyncCollection::Calendar),
+                )));
+            }
+            Err(err) if err.is_assertion_failure() && attempt < ZA_DEFAULT_WRITE_ATTEMPTS => {}
+            Err(err) => return Err(err.caused_by(trc::location!())),
+        }
     }
-    let change_id = server
-        .commit_batch(batch)
-        .await
-        .caused_by(trc::location!())?
-        .change_id(account_id, SyncCollection::Calendar);
-    Ok(Some((
-        (default_calendar_id, previous_default_id),
-        change_id,
-    )))
 }
 
 async fn za_stored_default(server: &Server, account_id: u32) -> trc::Result<Option<u32>> {
