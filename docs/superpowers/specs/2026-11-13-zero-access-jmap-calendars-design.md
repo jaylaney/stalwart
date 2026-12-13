@@ -314,7 +314,7 @@ them.
 | Organizer assignment, the SEQUENCE increment and the `updated` stamps, the participants limit, the size cap | upstream's functions, called by the key branch on the converted tree. They are JMAP's shaping of the tree and have no CalDAV counterpart. |
 | Upstream JMAP's own checks: the calendar ACL checks of the cache, UID unchanged on an update, the changes a grantee may make (`EventChanges::assert_allowed`), user-data limits (`validate_user_data`, `validate_user_data_changes`), the object-count and disk quota pre-checks, the previous and next alarms, and the build of the event data (`CalendarEventData::new_for` with the key-account flag) | upstream's functions, called by the key branch in upstream's order. CalDAV runs its own equivalents in its own handler (D17). |
 | The SEQUENCE floor (`za_sequence_floor`) | fork, called by the key branch right after upstream's increment, as CalDAV's handler calls it |
-| The scheduling status (D18): the key branch passes whether `sendSchedulingMessages` is true and that a denied status is an error. The pipeline resolves the status and answers `forbidden` for a denied one before any write. *Amended by the 1.2.3 upgrade (external review F4):* an update's status is resolved with the later of the old and new range ends, as upstream's writers resolve it from 1.2.0. | the pipeline |
+| The scheduling status (D18): the key branch passes whether `sendSchedulingMessages` is true and that a denied status is an error. The pipeline resolves the status and answers `forbidden` for a denied one before any write. *Amended by the 1.2.3 upgrade (external review F4):* an update's status is resolved with the later of the new range end and the stored row's range end, written when the event was saved, as upstream's writers resolve it from 1.2.0. | the pipeline |
 | The fork's key-account steps: the calendars' fresh access rules through the contexts; UID uniqueness under the lease; the scheduling builders and the second run; the recipient cap; statuses for unreachable and withheld recipients; the fan-out; sealing; the commit with its fences and its one retry; the mail submission | the pipeline |
 | The response | upstream's assembly |
 
@@ -1139,7 +1139,11 @@ not: the reason is traced and the write saved, as today. An event in the
 past is saved and nothing is sent, on both. *Amended by the 1.2.3 upgrade
 (external review F4, 2026-12-13):* "in the past" is decided as upstream
 decides it from 1.2.0: a create by its range end, an update by the later
-of its old and new range ends. An update whose old and new ends are both
+of its new range end and the stored row's range end. The stored end was
+computed when the event was last saved, so it does not depend on the
+current `maxRecurrenceExpansions`: both adapters read it from the archive
+they already hold and pass it to the pipeline, which takes the
+unconditional maximum, as upstream does. An update whose old and new ends are both
 in the past is saved and nothing is sent; an update that moves the end
 into the past, such as a series truncated to end yesterday, schedules as
 any other update. An event destroy uses the

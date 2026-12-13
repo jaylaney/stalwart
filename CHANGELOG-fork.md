@@ -471,14 +471,17 @@ The owner accepted these upstream changes for every account:
 
 - A default-calendar switch with `onSuccessSetIsDefault` now appears in `Calendar/changes`, with a
   new state: both the new and the previous default are listed as updated, as upstream 1.2.2 does
-  for ordinary accounts. Selecting the calendar that is already the default writes nothing and
-  leaves the state as it was.
+  for ordinary accounts, and the switch logs them at its own final commit, including a calendar
+  created in the same call, so a client that read between the create and the switch still sees
+  both calendars change. A concurrent switch is detected and the write is retried. Selecting the
+  calendar that is already the default writes nothing and leaves the state as it was.
 - A grantee's `Calendar/changes` can list the owner's previous default calendar as destroyed,
   because the grantee cannot read it. This is upstream's rule for objects outside a share.
 - A key organizer's edit that ends a recurring series in the past now notifies attendees, as
   upstream 1.2.0 does for ordinary accounts. An update's status is resolved from the later of its
-  old and new ends, over CalDAV and JMAP; an update whose old and new versions both end in the
-  past still sends nothing.
+  new end and the end stored with the event, over CalDAV and JMAP, so it does not change when
+  `maxRecurrenceExpansions` is lowered after the event was saved; an update whose old and new
+  versions both end in the past still sends nothing.
 
 ### Upstream benefits
 
