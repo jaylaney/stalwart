@@ -189,8 +189,8 @@ names are unique ignoring case.
    `SieveScript/set` (a create takes a `name` and a `blobId`). Every include still runs the old
    script.
 2. In every script that includes `managed`, change each such include to the new name: `PUTSCRIPT`
-   with an existing name replaces that script, and a JMAP `SieveScript/set` update takes a new
-   `blobId`. Check the active script and every script it reaches; to be safe, every script of the
+   with an existing name replaces that script (and counts against the script limit, see below),
+   and a JMAP `SieveScript/set` update takes a new `blobId`. Check the active script and every script it reaches; to be safe, every script of the
    account.
 3. Verify before deleting anything. Read each script back and confirm that none includes
    `managed` in any case. Then deliver a test message that a rule behind one of those includes
@@ -208,19 +208,28 @@ script stays and `check` still reports it; retry the delete.
 
 At the script-count limit the copy is refused. `PUTSCRIPT` counts every call against the limit
 before it looks at the name, so a replacement is refused too, and a JMAP create is counted;
-`RENAMESCRIPT` and JMAP updates are not. Either delete another script the user does not need,
-which frees a slot for the procedure above, or do the rename while inbound mail is held, in
-Cutover step 2 after the hold and before the stop, so no message arrives between the writes
-(make the writes with the operator's own access, which the client hold must leave open):
-rename the script (`RENAMESCRIPT managed <new>`, or a JMAP update of its `name`), change every
-include with a JMAP update (a `PUTSCRIPT` is refused at the limit), then read every script back.
-Delivery cannot be tested while mail is held, so run the filing test of step 3 after the cutover,
-with the local checks of Cutover step 7. If the include update fails, no mail was lost, because
-mail is held: retry it, or rename the script back (`RENAMESCRIPT <new> managed`; 0.4.0-beta.1 does
-not reserve the name) and keep the hold until it is fixed. Step 1 of the cutover ran `check`
-before this change, so run `check` again on a restored copy of the step 2 snapshot, before
-step 4. If it reports anything, resolve it on production, which the hold keeps consistent, and take
-the snapshot again.
+`RENAMESCRIPT` and JMAP updates are not. So over ManageSieve the procedure needs two free slots:
+step 1's copy takes one, and with only one free slot the account is then at its limit and step
+2's `PUTSCRIPT` of a replacement is refused. With one free slot, make step 2 with JMAP
+`SieveScript/set` updates (each takes a new `blobId`), which are not counted. With no free slot,
+deleting another script the user does not need frees one slot, which the copy then takes, so step
+2 is again made with JMAP updates. Or do the rename while inbound mail is held, in Cutover step 2
+after the hold and before the stop, so no message arrives between the writes (make the writes
+with the operator's own access, which the client hold must leave open): rename the script
+(`RENAMESCRIPT managed <new>`, or a JMAP update of its `name`), change every include with a JMAP
+update (a `PUTSCRIPT` is refused at the limit), then read every script back. Delivery cannot be
+tested while mail is held, so run the filing test of step 3 after the cutover, with the local
+checks of Cutover step 7. If the include update fails, no mail was lost, because mail is held:
+retry it, or rename the script back (`RENAMESCRIPT <new> managed`; 0.4.0-beta.1 does not reserve
+the name) and keep the hold until it is fixed. Step 1 of the cutover ran `check` before this
+change, so run `check` again on a restored copy of the step 2 snapshot, before step 4. By then
+every node is stopped, so if it reports anything:
+1. Start `0.4.0-beta.1` again on production with the inbound, client and outbound holds still in
+   place. Never start the candidate on the production store.
+2. Fix the problem.
+3. Stop every node.
+4. Take the snapshot again.
+5. Run `check` again on a restored copy of the new snapshot, before step 4 of the cutover.
 
 After any rename, confirm that no active script still includes `managed`. For an account without
 a legacy vacation response, `check` returns clean without reading its includes, so it does not
@@ -474,7 +483,9 @@ The owner accepted these upstream changes for every account:
   for ordinary accounts, and the switch logs them at its own final commit, including a calendar
   created in the same call, so a client that read between the create and the switch still sees
   both calendars change. A concurrent switch is detected and the write is retried. Selecting the
-  calendar that is already the default writes nothing and leaves the state as it was.
+  calendar that is already the default writes nothing and leaves the state as it was, unless a
+  destroy in the same call removed the effective default (the stored id it cleared, or the lowest
+  calendar when none was stored).
 - A grantee's `Calendar/changes` can list the owner's previous default calendar as destroyed,
   because the grantee cannot read it. This is upstream's rule for objects outside a share.
 - A key organizer's edit that ends a recurring series in the past now notifies attendees, as
