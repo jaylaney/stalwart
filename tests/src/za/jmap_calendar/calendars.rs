@@ -108,6 +108,7 @@ pub async fn test(test: &mut TestServer) {
     destroy_non_empty_without_flag_refused(test, &pair).await;
     grantee_destroy_refused(test, &pair).await;
     on_success_set_is_default(test, &pair).await;
+    default_switch_is_logged(test, &pair).await;
     share_with_refused(test, &pair).await;
     // PR #90 coverage: the key writer's remaining answers of upstream's checks.
     calendar_writer_answers(test, &pair).await;
@@ -1536,6 +1537,181 @@ async fn on_success_set_is_default(test: &TestServer, pair: &Pair) {
         Some(document_id(&former))
     );
     destroy(pair, &created).await;
+}
+
+/// `Calendar/changes` of `owner`'s account from `since`, as `caller` reads it.
+async fn calendar_changes(caller: &Account, owner: &Account, since: &str) -> JmapResponse {
+    let reply = caller
+        .jmap_method_call(
+            "Calendar/changes",
+            json!({ "accountId": owner.id_string(), "sinceState": since }),
+        )
+        .await;
+    assert_eq!(method_error(&reply), None, "{reply:?}");
+    reply
+}
+
+/// The created, updated and destroyed ids of a `/changes` answer, each sorted.
+fn changed(reply: &JmapResponse) -> [Vec<String>; 3] {
+    ["created", "updated", "destroyed"].map(|kind| {
+        let mut ids = reply
+            .pointer(&format!("/methodResponses/0/1/{kind}"))
+            .and_then(Value::as_array)
+            .unwrap_or_else(|| panic!("no {kind} list: {reply:?}"))
+            .iter()
+            .map(|id| id.as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        ids.sort();
+        ids
+    })
+}
+
+fn sorted(ids: &[&str]) -> Vec<String> {
+    let mut ids = ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+    ids.sort();
+    ids
+}
+
+fn old_state(reply: &JmapResponse) -> String {
+    reply
+        .pointer("/methodResponses/0/1/oldState")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("no oldState: {reply:?}"))
+        .to_string()
+}
+
+/// External review F3 (upstream 1.2.2's rule, `calendar/set.rs`): a default
+/// switch logs a container update for the new and the previous default, in
+/// the commit that writes the default, so `newState` moves and
+/// `Calendar/changes` lists both. A previous default destroyed by the same
+/// call is not listed as updated; a repeated selection writes nothing.
+async fn default_switch_is_logged(test: &TestServer, pair: &Pair) {
+    const SLUG: &str = "jmapcal-default-switch";
+    let former = the_default(pair).await;
+    let switched = Id::from(make_calendar(test, &pair.key, &pair.dav, SLUG).await).to_string();
+    share(test, &pair.key, &pair.key2, pair.key2_id, SLUG, "view").await;
+    // An item change after the grant, so the grantee's exact state lies past
+    // its sharing boundary (`ZaSyncBoundary::refuses` refuses a state at it).
+    put_event(
+        test,
+        &pair.key,
+        &pair.dav,
+        SLUG,
+        "jmapcal-cal-default-switch",
+        "jmapcal default switch",
+    )
+    .await;
+    let owner_state = calendar_get(&pair.key, &pair.key).await.state().to_string();
+    let grantee_state = calendar_get(&pair.key2, &pair.key)
+        .await
+        .state()
+        .to_string();
+
+    // A switch with `onSuccessSetIsDefault` alone.
+    let reply = calendar_set(
+        &pair.key,
+        &pair.key,
+        json!({ "onSuccessSetIsDefault": &switched }),
+    )
+    .await;
+    assert_eq!(reply.error_type_at(0), None, "{reply:?}");
+    assert_eq!(the_default(pair).await, switched);
+    let new_state = reply.new_state().to_string();
+    assert_ne!(new_state, old_state(&reply), "the switch kept the state");
+    let changes = calendar_changes(&pair.key, &pair.key, &owner_state).await;
+    assert_eq!(
+        changed(&changes),
+        [Vec::<String>::new(), sorted(&[&former, &switched]), vec![]],
+        "the switch's changes: {changes:?}"
+    );
+    assert_eq!(changes.new_state(), new_state, "{changes:?}");
+    // The grantee's sync crosses no sharing boundary: it sees the shared
+    // calendar updated. The calendar it cannot read comes, as upstream's
+    // filter gives a non-owner every change it may not see, as a
+    // destroyed id (spec 6.8's inherited rule, an id only).
+    let changes = calendar_changes(&pair.key2, &pair.key, &grantee_state).await;
+    assert_eq!(
+        changed(&changes),
+        [
+            Vec::<String>::new(),
+            vec![switched.clone()],
+            vec![former.clone()]
+        ],
+        "the grantee's changes: {changes:?}"
+    );
+
+    // A repeated selection changes nothing.
+    let reply = calendar_set(
+        &pair.key,
+        &pair.key,
+        json!({ "onSuccessSetIsDefault": &switched }),
+    )
+    .await;
+    assert_eq!(reply.error_type_at(0), None, "{reply:?}");
+    assert_eq!(reply.new_state(), new_state, "{reply:?}");
+    assert_eq!(old_state(&reply), new_state, "{reply:?}");
+    let changes = calendar_changes(&pair.key, &pair.key, &new_state).await;
+    assert_eq!(
+        changed(&changes),
+        [Vec::<String>::new(), vec![], vec![]],
+        "{changes:?}"
+    );
+    assert_eq!(changes.new_state(), new_state, "{changes:?}");
+
+    // A switch in the same call as a create lists the previous default.
+    let reply = calendar_set(
+        &pair.key,
+        &pair.key,
+        json!({
+            "create": { "i0": { "name": "jmapcal-default-new" } },
+            "onSuccessSetIsDefault": "#i0",
+        }),
+    )
+    .await;
+    assert_eq!(reply.created(0)["isDefault"], true, "{reply:?}");
+    let created = reply.created_id(0).to_string();
+    let created_state = reply.new_state().to_string();
+    let changes = calendar_changes(&pair.key, &pair.key, &new_state).await;
+    assert_eq!(
+        changed(&changes),
+        [vec![created.clone()], vec![switched.clone()], vec![]],
+        "the create's changes: {changes:?}"
+    );
+    assert_eq!(changes.new_state(), created_state, "{changes:?}");
+
+    // A switch in the same call as the destroy of the previous default does
+    // not list it as updated.
+    let reply = calendar_set(
+        &pair.key,
+        &pair.key,
+        json!({
+            "destroy": [&created],
+            "onDestroyRemoveEvents": true,
+            "onSuccessSetIsDefault": &former,
+        }),
+    )
+    .await;
+    assert_eq!(
+        reply.destroyed().collect::<Vec<_>>(),
+        [&created],
+        "{reply:?}"
+    );
+    assert_eq!(the_default(pair).await, former);
+    let destroyed_state = reply.new_state().to_string();
+    assert_ne!(destroyed_state, created_state, "{reply:?}");
+    let changes = calendar_changes(&pair.key, &pair.key, &created_state).await;
+    assert_eq!(
+        changed(&changes),
+        [
+            Vec::<String>::new(),
+            vec![former.clone()],
+            vec![created.clone()]
+        ],
+        "the destroy's changes: {changes:?}"
+    );
+    assert_eq!(changes.new_state(), destroyed_state, "{changes:?}");
+
+    dav_delete(pair, SLUG).await;
 }
 
 /// Spec 6.11: `shareWith` is refused, as a property or a patch pointer.
