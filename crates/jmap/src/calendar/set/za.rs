@@ -859,6 +859,9 @@ const ZA_DEFAULT_WRITE_ATTEMPTS: usize = 3;
 ///   absence) and, for the fallback, that the lowest calendar still exists.
 ///   A concurrent switch or destroy fails the assertion and the read is
 ///   retried, at most `ZA_DEFAULT_WRITE_ATTEMPTS` times.
+/// - The chosen calendar must still exist (whole-branch review B3): the batch
+///   asserts its archive, so a concurrent destroy of it fails every attempt
+///   and the default is left as it was, never naming a destroyed calendar.
 async fn za_write_default(
     server: &Server,
     access_token: &AccessToken,
@@ -903,10 +906,13 @@ async fn za_write_default(
                 PrincipalField::DefaultCalendarId,
                 PendingId::Assigned(default_calendar_id),
             );
-        if let Some(lowest) = lowest {
+        for id in [default_calendar_id]
+            .into_iter()
+            .chain(lowest.filter(|id| *id != default_calendar_id))
+        {
             batch
                 .with_collection(Collection::Calendar)
-                .with_document(lowest)
+                .with_document(id)
                 .assert_value(
                     ValueClass::Property(Field::ARCHIVE.into()),
                     AssertValue::Some,

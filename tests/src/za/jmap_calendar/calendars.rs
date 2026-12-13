@@ -1713,7 +1713,7 @@ async fn default_switch_is_logged(test: &TestServer, pair: &Pair) {
     );
     assert_eq!(changes.new_state(), destroyed_state, "{changes:?}");
 
-    default_switch_windows(pair, &former, &switched).await;
+    default_switch_windows(test, pair, &former, &switched).await;
 
     dav_delete(pair, SLUG).await;
 }
@@ -1878,9 +1878,13 @@ fn is_default(reply: &JmapResponse, default: &str, other: &str) -> (Value, Value
 /// - A concurrent switch to `switched` in that window: the held call reads
 ///   the effective previous default at its write, so a sync from the state
 ///   after that switch lists `switched` and the held call's new default.
+/// - Whole-branch review B3: a destroy of the selected calendar by another
+///   call in that window. The held call's write asserts the selected
+///   calendar's archive, so it fails every attempt and the stored default
+///   stays `former`, never naming the destroyed calendar.
 ///
 /// The default is `former` at the start and at the end.
-async fn default_switch_windows(pair: &Pair, former: &str, switched: &str) {
+async fn default_switch_windows(test: &TestServer, pair: &Pair, former: &str, switched: &str) {
     assert_eq!(the_default(pair).await, former);
 
     // Create and select, with a `Calendar/get` between the create's commit
@@ -1963,6 +1967,32 @@ async fn default_switch_windows(pair: &Pair, former: &str, switched: &str) {
         "the changes after the concurrent switch: {changes:?}"
     );
     assert_eq!(changes.new_state(), reply.new_state(), "{changes:?}");
+
+    // The selected calendar destroyed by another call while this one waits
+    // before its default write.
+    let reply = calendar_set(
+        &pair.key,
+        &pair.key,
+        json!({ "create": { "i0": { "name": "jmapcal-default-doomed" } } }),
+    )
+    .await;
+    let doomed = reply.created_id(0).to_string();
+    let parked = {
+        let (key, doomed) = (pair.key.clone(), doomed.clone());
+        HookParked::start(pair.key_id, set_calendar_default_write_pause, async move {
+            calendar_set(&key, &key, json!({ "onSuccessSetIsDefault": doomed })).await
+        })
+        .await
+    };
+    destroy(pair, &doomed).await;
+    let reply = parked.finish().await;
+    assert_eq!(reply.error_type_at(0), None, "{reply:?}");
+    assert_eq!(
+        stored_default(test, pair.key_id).await,
+        Some(document_id(former)),
+        "the default names the destroyed calendar"
+    );
+    assert_eq!(the_default(pair).await, former);
 
     destroy(pair, &created).await;
 }
