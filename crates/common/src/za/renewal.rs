@@ -14,6 +14,9 @@
 //!
 //! - a session admitted at credential version zero whose account is now a
 //!   key account (a pre-setup master-user session included);
+//! - a session renewed through a secondary credential (an app password or
+//!   API key) without a verifying credential, not impersonated, whose
+//!   account is now a key account (whole-branch review A1);
 //! - a primary-password session whose D19 binding changed;
 //! - an app-password session whose exact publication left the vault, even
 //!   while its registry credential remains or its ID was reused;
@@ -178,12 +181,35 @@ impl Server {
         // carries a credential (fail closed). For one without a credential
         // it is returned unchanged (fix wave 2, F1): no renewal, so the
         // session's token stays stale and its next command looks again.
-        if session.admitted_version == 0 && renewed.credential_version() != 0 {
+        //
+        // A secondary credential (whole-branch review A1): upstream renews a
+        // session of an app password or API key by its numeric credential
+        // ID alone, without the version check scope 0 gets, so an ordinary
+        // account's secondary-credential session would outlive the
+        // account's setup once a new credential reuses the ID (setup
+        // requires none, and IDs are max + 1). A key account's own
+        // secondary-credential login always carries its verifying
+        // credential (`VerifiedCredential::AppPassword`; the registry
+        // refuses a key account's API keys), so a renewal through a
+        // secondary scope without one, not impersonated, predates the
+        // account's setup once the account is a key account. The lookup
+        // fails as the version-zero rule's does for a login without a
+        // credential: the error is returned, the token stays stale and the
+        // next command looks again.
+        let version_zero = session.admitted_version == 0 && renewed.credential_version() != 0;
+        let secondary = session.credential.is_none()
+            && !renewed.za_is_impersonated()
+            && renewed.is_secondary_credential();
+        if version_zero || secondary {
             match self.account(account_id).await {
                 Ok(account) if account.is_key_account() => {
                     return Err(refusal(
                         account_id,
-                        "session admitted before the account's setup",
+                        if version_zero {
+                            "session admitted before the account's setup"
+                        } else {
+                            "secondary credential session admitted before the account's setup"
+                        },
                     ));
                 }
                 Ok(_) => (),

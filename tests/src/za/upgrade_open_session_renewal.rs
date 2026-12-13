@@ -71,6 +71,7 @@ const PLAIN_VAULT_ERROR: &str = "upgrade-auth-vaulterr-plain@example.com";
 const ZERO_FAULT: &str = "upgrade-auth-zerofault-target@example.com";
 const KEY_OPERATION: &str = "upgrade-auth-oprenew-key@example.com";
 const PLAIN_OPERATION: &str = "upgrade-auth-oprenew-plain@example.com";
+const SECONDARY_SETUP: &str = "upgrade-auth-secondary-setup@example.com";
 
 const NEW: &str = "upgrade auth renewal passphrase 2 kestrel";
 const NEW2: &str = "upgrade auth renewal passphrase 3 heron";
@@ -479,6 +480,7 @@ pub async fn test(test: &mut TestServer) {
     restrictions(test).await;
     version_zero(test).await;
     version_zero_lookup_error(test).await;
+    secondary_across_setup(test).await;
     transient_vault(test).await;
     operation_renewal(test).await;
     let mismatches = std::mem::take(&mut *MISMATCHES.lock().unwrap());
@@ -959,6 +961,63 @@ async fn version_zero(test: &mut TestServer) {
     drop(sessions);
 
     admin.destroy_account(plain).await;
+}
+
+/// Whole-branch review A1: a session an ordinary account opened with a
+/// secondary credential (an app password) ends once setup makes the account
+/// a key account, even when the key account's own app password, made
+/// through the vault endpoint, reuses the session's credential ID. The
+/// session was admitted at a nonzero credential version and carries no
+/// verifying credential, so neither the version-zero rule nor upstream's
+/// scope-0 version check refuses it; `za_renewal_check`'s secondary rule
+/// does, on every protocol.
+async fn secondary_across_setup(test: &mut TestServer) {
+    println!("  secondary_across_setup");
+    let admin = test.account(MASTER).clone();
+    // Its password is the key account's own from setup on (`STRONG`), as
+    // the suite's later modules expect of a key account.
+    let mut target = admin
+        .create_user_account(SECONDARY_SETUP, STRONG, "Secondary", &[], permissions())
+        .await;
+    let id = target.id();
+    let created = target
+        .registry_create([RegistryAppPassword {
+            description: "pre-setup".to_string(),
+            ..Default::default()
+        }])
+        .await;
+    let first = created.created(0).text_field("secret").to_string();
+
+    let mut sessions = open_all(
+        &ALL,
+        &Login::Basic(SECONDARY_SETUP, &first),
+        SECONDARY_SETUP,
+        "pre-setup app",
+    )
+    .await;
+    expect(&mut sessions, true, "a pre-setup app-password login").await;
+
+    // Setup requires an account without credentials: both go.
+    edit_user(test, id, |user| user.credentials = Default::default()).await;
+    let token = za_setup_token(&admin, SECONDARY_SETUP).await;
+    target.recovery_key = Some(za_setup(SECONDARY_SETUP, &token, STRONG).await);
+    test.insert_account(target.clone());
+
+    // The key account's own app password takes the session's credential ID.
+    let reused = za_app_password(SECONDARY_SETUP, STRONG, "reuses the id").await;
+    assert_eq!(
+        credential_id(&reused),
+        credential_id(&first),
+        "the vault endpoint's app password reuses the pre-setup ID"
+    );
+    expect(
+        &mut sessions,
+        false,
+        "a pre-setup secondary-credential session after setup and ID reuse",
+    )
+    .await;
+    drop(sessions);
+    revoke_app_password(SECONDARY_SETUP, STRONG, credential_id(&reused)).await;
 }
 
 /// The lines an IMAP session writes until `tag`'s answer, a BYE, or its
