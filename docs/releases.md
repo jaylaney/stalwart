@@ -123,18 +123,29 @@ converted at one startup under `STALWART_CONVERT_LEGACY_VACATION` (`check` on a 
 then `apply` on the first start that serves mail, with every other node stopped), and each key
 account's search index is rebuilt at its first keyed mail request, after which its clients resync
 once. Ordinary accounts' existing mail is reindexed by the operator's per-account task, with
-traffic held until the index queue is empty. A previously answered sender can get at most one
+traffic held until the index queue is empty and a search recorded before the snapshot returns its
+recorded old message. A previously answered sender can get at most one
 more vacation reply across the conversion. The [fork changelog](../CHANGELOG-fork.md) holds the
 procedures, the other operator actions (default-role permissions, rules 3.0.5, relay
 credentials, resource accounts) and the changes to authentication and sessions.
 
 Back up before the upgrade: stop the server, take a complete snapshot of the database, blob store
 and configuration, and wait for it to complete before any start of the candidate, recovery mode
-included, since a start can write registry defaults. Once the candidate has started, rollback
-means restoring that snapshot together with the matching `0.4.0-beta.1` binary and
-configuration, and loses every write since; the shared schema marker cannot detect a downgrade,
-so running the older binary on the upgraded store is not a rollback. After real writes have been
-acknowledged, prefer a forward fix, and decide explicitly on any loss before a restore.
+included, since a start can write registry defaults. Hold outbound delivery as well as inbound mail
+and client traffic: allow the outbound queue a short drain and record the remaining depth, then
+block and verify outbound SMTP and other external deliveries such as push before the stop, and
+keep the block until the explicit decision to reopen. The candidate's first normal start runs the
+outbound queue, so a message waiting for a retry in the snapshot can leave during verification,
+and a restore would let `0.4.0-beta.1` deliver it again (the vacation `check` start and recovery
+mode do not start the queue). Before the stop, record the id of a message in an operator-owned
+ordinary account and a distinctive term from it; after the reindex, a search for the term must
+return that id before traffic reopens, and a mismatch is a failed verification. Once the
+candidate has started, rollback means restoring that snapshot together with the matching
+`0.4.0-beta.1` binary and configuration, and loses every write since; the shared schema marker
+cannot detect a downgrade, so running the older binary on the upgraded store is not a rollback.
+If a delivery left the server after the snapshot, reconcile it before restoring. After real
+writes have been acknowledged, prefer a forward fix, and decide explicitly on any loss before a
+restore.
 
 Compatibility is pending until the two-binary upgrade test (the `0.4.0-beta.1` artifact writes a
 seeded store, the candidate opens it) and the candidate's final qualification report. Its other

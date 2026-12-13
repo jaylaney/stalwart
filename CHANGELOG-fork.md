@@ -55,6 +55,19 @@ final qualification. Until both report, treat the upgrade as untested.
   `0.4.0-beta.1` binary and configuration with it.
 - **Hold traffic.** Keep inbound mail and client traffic held from the stop until the vacation
   conversion and the ordinary-account reindex below have finished.
+- **Hold outbound delivery too.** The first normal start of the new binary runs the outbound
+  queue, so a message waiting for a retry in the snapshot can leave the server while you verify.
+  If you then restore the snapshot, `0.4.0-beta.1` retries the same message and delivers it a
+  second time. Before the stop, allow the outbound queue a short drain and record the remaining
+  queue depth. Then block outbound SMTP and other external deliveries, such as push, at the
+  network, verify the block, and keep it until the explicit decision to reopen (Cutover, step 8).
+  The vacation `check` start and recovery mode do not start the outbound queue (neither runs the
+  services); every other start does, so the hold has to be in place before step 4.
+- **Record a search fixture.** Before the stop, while `0.4.0-beta.1` still serves production,
+  choose an operator-owned ordinary account and record the id of one message in it and a
+  distinctive term from that message that a search must find (for example, a label of the sender's
+  domain). The cutover needs both after the reindex (Cutover, step 5). No query is needed before
+  the stop.
 
 ### Cutover
 
@@ -63,10 +76,11 @@ Follow these steps in order. The sections below give the detail of each.
 1. While `0.4.0-beta.1` still serves production, run the vacation `check` with the candidate on a
    restored copy of a production snapshot, resolve each conflict on production, and repeat on a
    fresh copy until `check` exits zero (vacation steps 1 and 2).
-2. Hold inbound mail and client traffic, stop every node, take the complete snapshot and wait
-   until it has completed (Before the upgrade). Keep the `0.4.0-beta.1` binary and configuration
-   with it.
-3. If your deployment provisions through recovery mode, do it now, with the hold in place.
+2. Hold inbound mail and client traffic. Allow the outbound queue a short drain, record the
+   remaining queue depth, then block outbound SMTP and other external deliveries and verify the
+   block (Before the upgrade). Stop every node, take the complete snapshot and wait until it has
+   completed. Keep the `0.4.0-beta.1` binary and configuration with it.
+3. If your deployment provisions through recovery mode, do it now, with the holds in place.
    Recovery mode ignores `STALWART_CONVERT_LEGACY_VACATION` and does not apply
    `STALWART_UPDATE_ROLE_PERMISSIONS`, so neither belongs on that start.
 4. Make the first normal start one node with both `STALWART_CONVERT_LEGACY_VACATION=apply` and
@@ -74,14 +88,17 @@ Follow these steps in order. The sections below give the detail of each.
    to start, restore the snapshot as vacation step 3 says. Start any other node after it, without
    either variable. Then add the masked-address permissions, which the role update does not add,
    to the default user, group and administrator roles (Default roles).
-5. Reindex ordinary accounts' mail and wait until the index queue reports `total` 0 (Search after
-   the upgrade). Key accounts need no step.
+5. Reindex ordinary accounts' mail and wait until the index queue reports `total` 0 and each
+   reindexed account's Email partition reads `notFound` directly. Then require the recorded search
+   to return the recorded message id (Search after the upgrade). A mismatch goes to step 7. Key
+   accounts need no step.
 6. Remove both variables from the service's environment.
 7. Complete the other actions below that apply and run your local checks through your test path.
    If verification fails, restore the completed snapshot with `0.4.0-beta.1` and its
-   configuration (Rollback).
-8. Record an explicit decision to reopen traffic, then reopen it. From then on prefer a forward
-   fix to a restore (Rollback).
+   configuration (Rollback). If any message or other delivery left the server since the snapshot,
+   reconcile it first.
+8. Record an explicit decision to reopen traffic, then reopen inbound mail, client traffic and
+   outbound delivery. From then on prefer a forward fix to a restore (Rollback).
 
 ### Operator actions
 
@@ -190,20 +207,34 @@ the arrival time (below for mail delivered before the upgrade).
   "unavailable", and clients resync once (`cannotCalculateChanges`). Deleting the account, or
   running its reindex task, before that request cleans up the old index without the keys.
 - **Ordinary accounts** are reindexed as a required step of the cutover. The reindex rebuilds each
-  account's index under 1.2.3's indexer, and its drained index queue is the evidence the cutover
-  checks. On the internal search store it changes no address, Message-ID or date term; the
+  account's index under 1.2.3's indexer, and its drained index queue and the recorded old-message
+  search are the evidence the cutover checks. On the internal search store it changes no address, Message-ID or date term; the
   indexer's code that changed is the PDF attachment text extractor (upstream's limits for crafted
-  PDFs). Keep inbound mail and client traffic held, then (Cutover, step 5):
+  PDFs). Keep inbound mail, client traffic and outbound delivery held, then (Cutover, step 5):
   1. Submit the per-account reindex task (`x:Task/set` creating an `AccountMaintenance` task with
      `maintenanceType` `reindex`) for each account, and record each returned task id.
   2. Wait until every submitted task has finished. A finished maintenance task disappears from
      the task registry (`x:Task/get` answers `notFound` for its id); there is no "completed"
      status. A task that is still pending, running, retrying or failed has not finished.
-  3. Page through `x:IndexQueueStatus/query` with `index` `email`. A partition reported
-     `failed` retries with backoff and never finishes on its own: find the cause, fix it, then
-     reset the partition with `x:IndexQueueStatus/set` (status `Running`) and keep waiting.
-  4. Finish when a fresh query with `calculateTotal: true` answers `total` 0. Mail delivered or
-     changed while you check queues new index work, which is why traffic stays held until then.
+  3. Page through `x:IndexQueueStatus/query` with `index` `email`. The query returns ids only;
+     read each partition's status with `x:IndexQueueStatus/get` (the query's `status` filter can
+     select the failed ones). The server retries a failed partition on its own once its retry
+     time is due and clears the failure when the retry succeeds, so a transient failure can end
+     without your help, and a partition that has gone had recovered. Investigate a failure that
+     persists. After you have corrected its cause, you can reset the partition with
+     `x:IndexQueueStatus/set` (status `Running`) to retry sooner. Keep waiting.
+  4. The reindex has drained when a fresh query with `calculateTotal: true` answers `total` 0
+     with no ids, and an `x:IndexQueueStatus/get` with an explicit id for each reindexed
+     account's Email partition answers `notFound`. Send one id per request. The partition id is
+     the account id. The listing reads only the queue's control keys; the direct read counts the
+     queue's items, so it also catches work that the worker's last batch was clearing as a new
+     batch arrived. Mail delivered or changed while you check queues new index work, which is why
+     traffic stays held until then.
+  5. Run the search recorded before the snapshot (Before the upgrade) as the operator-owned
+     ordinary account and require the recorded message id in the result, before you reopen
+     traffic. This shows that the new binary's search serves old mail; it does not replace the
+     drain evidence in item 4. A mismatch is a failed verification: go to Cutover step 7. No
+     query of the new rules is needed before the reindex.
 
   Mail delivered after the upgrade is indexed under 1.2.3's rules either way. On mail delivered
   before the upgrade the sent-date rule differs by account type. An ordinary account's sent date
@@ -268,8 +299,13 @@ Other actions:
   409 `not a user account`), and an existing account cannot be converted to a resource
   (`x:Account/set` answers `invalidProperties` on `@type`, "Cannot change the type of an existing
   account.").
-- **Tell key-account users** that a calendar colour they set over CalDAV under `0.4.0-beta.1` is
-  not carried over; they set it again after the upgrade.
+- **Tell key-account users** that a calendar colour or order they set over CalDAV under
+  `0.4.0-beta.1` is not carried over; they set it again after the upgrade. The old value stays in
+  the calendar's sealed dead-property container. An explicit request for `calendar-color` or
+  `calendar-order` returns the live value. `allprop` and `propname` still return the old value,
+  and `allprop` with `include` can return both values, until the calendar is deleted. No client can
+  remove it. Under `0.4.0-beta.1` the colour was one value shared by the calendar's owner and every
+  grantee, so nothing new is exposed.
 - **Provider-specific notes.** Upstream's [changelog](CHANGELOG.md) also lists notes that apply
   only to some providers; for example, from 1.1.1 an existing Netcup DNS provider entry needs its
   CloudDNS API key in the new `apiKey` field.
@@ -362,10 +398,27 @@ The owner accepted these upstream changes for every account:
   live per-user properties (on a key calendar the colour is sealed and the order is visible); a
   delegate's REQUEST can be refused with `SenderIsNotOrganizer`; attendees with `RSVP=FALSE` are
   invited, key organizers included.
+- An ordinary calendar's colour or order set over CalDAV under `0.4.0-beta.1` behaves the same way
+  as a key calendar's (above): the old value stays a dead property, an explicit request returns the
+  live value, and `allprop` and `propname` still return the old one. This is upstream 1.2's own
+  behaviour, inherited.
 - The Sieve string limit defaults to 8192; the spam filter adds `HTML_IMAGE_ONLY`; a DSN's
   delivery-status part is 7-bit.
 - POP3's NOOP, CAPA and QUIT skip the access check, so QUIT still commits deletions marked before a
   credential change.
+
+### Changes for key accounts
+
+- A default-calendar switch with `onSuccessSetIsDefault` now appears in `Calendar/changes`, with a
+  new state: both the new and the previous default are listed as updated, as upstream 1.2.2 does
+  for ordinary accounts. Selecting the calendar that is already the default writes nothing and
+  leaves the state as it was.
+- A grantee's `Calendar/changes` can list the owner's previous default calendar as destroyed,
+  because the grantee cannot read it. This is upstream's rule for objects outside a share.
+- A key organizer's edit that ends a recurring series in the past now notifies attendees, as
+  upstream 1.2.0 does for ordinary accounts. An update's status is resolved from the later of its
+  old and new ends, over CalDAV and JMAP; an update whose old and new versions both end in the
+  past still sends nothing.
 
 ### Upstream benefits
 
@@ -386,7 +439,8 @@ Microsoft Exchange protocols stay out of the product build.
   renews (issue #111).
 - A key account's browser grant replayed without its secret is refused before rotation, so
   upstream's replay revocation does not delete the grant; it stays until it expires or is revoked.
-- A key calendar colour set over CalDAV under `0.4.0-beta.1` is lost (above).
+- A calendar colour or order set over CalDAV under `0.4.0-beta.1` is not carried over, and its old
+  value stays served by `allprop` and `propname` (above).
 - An early exit from startup (a refusal, a vacation `check`, a conflicting `apply`) can end in
   `SIGABRT` instead of its exit status, about once in thirty runs: upstream's background
   ASN/GeoIP download can still be running while the exit-time destructors run (aws-lc issue
@@ -403,7 +457,9 @@ together with the matching `0.4.0-beta.1` binary and configuration, and loses ev
 The shared schema marker cannot tell an older binary that the store was written by a newer one,
 so running `0.4.0-beta.1` on a store this candidate wrote is not a rollback (the search entry
 above gives one effect). After real writes have been acknowledged, prefer a forward fix; a
-restore needs an explicit decision on the data it loses.
+restore needs an explicit decision on the data it loses. Keep outbound delivery blocked until the
+decision to reopen. If a queued message or push left the server after the snapshot, reconcile it
+before restoring: the restored `0.4.0-beta.1` retries it and delivers it again.
 
 ### Verification and outstanding gates
 
