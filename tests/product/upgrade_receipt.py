@@ -26,8 +26,8 @@ list), and every string must be in a small alphabet, matched whole, with no `Aut
 fields, which must be exactly hexadecimal. It writes the receipt even for a failed run, and exits
 1 when the run or the harness step did not pass, when either binary's identity (fork version,
 upstream tag and commit, source, clean state, digest) is missing or not the expected one, or
-when any expected piece of evidence is missing or incomplete (fail closed). Standard library
-only.
+when any expected piece of evidence is missing or incomplete, among them a vacation reply row
+set other than the harness's plan (fail closed). Standard library only.
 """
 import argparse
 import json
@@ -84,6 +84,22 @@ PROBE_FIELDS = (("probe", (int,)), ("delay_us", (int,)), ("ran_ms", (int, float)
                 ("status", (int,)), ("summary_printed", (bool,)), ("remaining", (int,)),
                 ("outcome", (str,)))
 PHASES = {"writer", "recompile", "converted"}
+# The vacation lane's reply plan, (phase, responder, sender kind) for each row reply_round writes:
+# upgrade_store.phase_plan for each phase (a unit test keeps them equal). The rows must be this
+# multiset, so a removed, duplicated or extra row fails even while every phase remains.
+REPLY_PLAN = (
+    ("writer", "v-on", "answered"), ("writer", "v-key-on", "answered"),
+    ("writer", "v-off", "answered"), ("writer", "v-key-off", "answered"),
+    ("writer", "v-rules", "answered"),
+    ("recompile", "v-on", "answered"), ("recompile", "v-on", "fresh"),
+    ("recompile", "v-key-on", "answered"), ("recompile", "v-key-on", "fresh"),
+    ("recompile", "v-off", "answered"), ("recompile", "v-key-off", "answered"),
+    ("recompile", "v-rules", "answered"),
+    ("converted", "v-on", "answered"), ("converted", "v-on", "fresh"),
+    ("converted", "v-key-on", "answered"), ("converted", "v-key-on", "fresh"),
+    ("converted", "v-off", "answered"), ("converted", "v-key-off", "answered"),
+    ("converted", "v-rules", "answered"),
+)
 OUTCOMES = {"partial", "before", "complete"}
 WRITER_KEYS = ("k1", "k2", "k3")
 
@@ -486,6 +502,10 @@ def problems(receipt):
     phases = {row["phase"] for row in replies}
     need(phases == PHASES, "the vacation reply phases are not exactly "
          + ", ".join(sorted(PHASES)))
+    planned = sorted(((row["phase"], row["responder"], row["sender"]) for row in replies),
+                     key=repr)
+    need(planned == sorted(REPLY_PLAN, key=repr),
+         "the vacation reply rows are not the harness's plan")
     probes = vacation["interrupted_apply"]
     need(bool(probes) and len(probes) == vacation["probe_rows"],
          "the interrupted apply's probes are missing")

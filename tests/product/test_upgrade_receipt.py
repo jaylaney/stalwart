@@ -76,15 +76,22 @@ def record():
         "observations": {
             "matrix": [matrix_row("MDN")],
             "production leak scan": scan(), "matrix leak scan": scan(),
-            "vacation replies": [
-                {"phase": phase, "responder": "v-on", "sender": "answered", "enabled": True,
-                 "deliveries": 2, "replies": 1, "address": SECRETS[1]}
-                for phase in ("writer", "converted", "recompile")],
+            "vacation replies": reply_rows(),
             "vacation interrupted apply": [probe(1, "complete", 0)],
             "untouched-v1 concurrent delivery": {"answers": 4, "unavailable": 2,
                                                  "unavailable_after": 1, "overlap": True},
         },
     }
+
+
+def reply_rows():
+    """The harness's whole reply plan (external review F11's follow-up), one row per
+    (phase, responder, sender kind), each with an address the receipt must not copy."""
+    return [{"phase": phase, "responder": label, "sender": kind,
+             "enabled": label in upgrade_store.ENABLED, "deliveries": count,
+             "replies": int(label in upgrade_store.ENABLED), "address": SECRETS[1]}
+            for phase in ("writer", "recompile", "converted")
+            for label, kind, _, count in upgrade_store.phase_plan(phase)]
 
 
 def scan():
@@ -472,6 +479,50 @@ class ReceiptTests(unittest.TestCase):
                 data["observations"]["vacation replies"] = [dict(template, phase=phase)
                                                             for phase in phases]
                 self.assertFails(self.receipt(data=data), "vacation reply phases")
+
+    # External review F11's follow-up: the rows are the harness's plan, as a multiset of
+    # (phase, responder, sender), whatever the observed list's own length says.
+    def test_the_reply_plan_is_the_harness_plan(self):
+        plan = [(phase, label, kind) for phase in ("writer", "recompile", "converted")
+                for label, kind, _, _ in upgrade_store.phase_plan(phase)]
+        self.assertEqual(sorted(upgrade_receipt.REPLY_PLAN), sorted(plan))
+        self.assertEqual(len(upgrade_receipt.REPLY_PLAN), 19)
+
+    def test_the_reply_rows_are_the_harness_plan(self):
+        def where(rows, phase, responder, sender):
+            return next(number for number, row in enumerate(rows)
+                        if (row["phase"], row["responder"], row["sender"])
+                        == (phase, responder, sender))
+
+        key_fresh = ("converted", "v-key-on", "fresh")
+        # A whole row removed, all three phases remaining.
+        data = record()
+        replies = data["observations"]["vacation replies"]
+        del replies[where(replies, *key_fresh)]
+        receipt = self.receipt(data=data)
+        self.assertEqual(receipt["problems"],
+                         ["the vacation reply rows are not the harness's plan"])
+        # A row replaced by a duplicate of another.
+        data = record()
+        replies = data["observations"]["vacation replies"]
+        replies[where(replies, *key_fresh)] = dict(
+            replies[where(replies, "converted", "v-on", "fresh")])
+        self.assertEqual(self.receipt(data=data)["problems"],
+                         ["the vacation reply rows are not the harness's plan"])
+        # An extra row, a duplicate or a responder outside the plan.
+        for extra in (("converted", "v-on", "fresh"), ("writer", "v-on", "fresh"),
+                      ("recompile", "v-other", "answered")):
+            with self.subTest(extra=extra):
+                data = record()
+                replies = data["observations"]["vacation replies"]
+                replies.append(dict(replies[0], phase=extra[0], responder=extra[1],
+                                    sender=extra[2]))
+                self.assertEqual(self.receipt(data=data)["problems"],
+                                 ["the vacation reply rows are not the harness's plan"])
+        # The plan's order is not checked; only the multiset.
+        data = record()
+        data["observations"]["vacation replies"].reverse()
+        self.assertEqual(self.receipt(data=data)["problems"], [])
 
     def test_an_incomplete_probe_fails(self):
         for key, _ in upgrade_receipt.PROBE_FIELDS:
