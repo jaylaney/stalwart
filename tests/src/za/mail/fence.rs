@@ -220,6 +220,11 @@ const PARKED_WRITER: &str = "plainmail61@example.com";
 /// Its attendee and, with a write grant on its default calendar, its
 /// ordinary delegate.
 const PARKED_DELEGATE: &str = "plainmail62@example.com";
+/// `rsvp_attendee_copy_loses_to_provisioning`'s organizer (whole-branch
+/// review B1), an ordinary one whose event carries the RSVP link.
+const RSVP_ORGANIZER: &str = "plainmail66@example.com";
+/// Its ordinary attendee, whose own copy the RSVP brings in line.
+const RSVP_ATTENDEE: &str = "plainmail67@example.com";
 const PLAIN: &str = "plainmail3@example.com";
 /// The organizer of `forward_race_imip_side_write`'s invitation, which it
 /// sends through authenticated submission.
@@ -304,6 +309,7 @@ pub async fn test(test: &mut TestServer) {
     let dead_writer = dead_property_writes_lose_to_provisioning(test).await;
     let (calendar_writer, calendar_source) = calendar_writes_lose_to_provisioning(test).await;
     let (parked_writer, parked_delegate) = parked_calendar_writes_lose_to_provisioning(test).await;
+    let (rsvp_organizer, rsvp_attendee) = rsvp_attendee_copy_loses_to_provisioning(test).await;
 
     // The accounts that log in empty their own mailboxes; the others are
     // pending or credentialless, and the account's destruction removes
@@ -373,6 +379,8 @@ pub async fn test(test: &mut TestServer) {
         calendar_source,
         parked_writer,
         parked_delegate,
+        rsvp_organizer,
+        rsvp_attendee,
     ] {
         admin.destroy_account(account).await;
     }
@@ -3787,6 +3795,136 @@ END:VEVENT\r\nEND:VCALENDAR\r\n"
         .with_status(StatusCode::NO_CONTENT);
     // The accounts' destruction removes their calendars, events and items.
     (account, source)
+}
+
+/// Whole-branch review B1: the HTTP RSVP's attendee-copy sync
+/// (`http_rsvp_sync_attendee_copy`) is an ordinary calendar writer, so its
+/// batch carries the vault-absence assertion. A vault record is planted
+/// behind the attendee's cached ordinary classification, as a `setup-token`
+/// that commits after the RSVP read the account; the organizer's copy then
+/// records the answer while the attendee's copy is left unchanged (its
+/// calendar change log does not move), and the RSVP answers `Recorded`, as
+/// it does for an attendee found to be a key account (the copy is skipped).
+/// With the record cleared, the next answer is synced into the copy (the
+/// control).
+async fn rsvp_attendee_copy_loses_to_provisioning(test: &TestServer) -> (Account, Account) {
+    use common::auth::oauth::GrantType;
+    use groupware::calendar::{
+        CalendarEventContent,
+        itip::{ItipIngest, RsvpRequest, RsvpResponse},
+    };
+    println!("rsvp_attendee_copy_loses_to_provisioning");
+    const INVITE: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//za//fence//EN\r\n\
+BEGIN:VEVENT\r\nUID:rsvp-fence-1\r\nDTSTAMP:20261020T090000Z\r\n\
+DTSTART:20991021T090000Z\r\nDTEND:20991021T100000Z\r\nSUMMARY:rsvp fence\r\n\
+ORGANIZER:mailto:plainmail66@example.com\r\n\
+ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:plainmail67@example.com\r\n\
+END:VEVENT\r\nEND:VCALENDAR\r\n";
+    let admin = test.account("admin@example.com").clone();
+    let organizer = admin
+        .create_user_account(RSVP_ORGANIZER, STRONG, "Rsvp", &[], user_permissions())
+        .await;
+    let attendee = admin
+        .create_user_account(RSVP_ATTENDEE, STRONG, "Rsvp", &[], user_permissions())
+        .await;
+    let organizer_id = organizer.id().document_id();
+    let id = attendee.id().document_id();
+    let event_id = plant_event(test, organizer_id, "default", "rsvp.ics", INVITE, None).await;
+    let copy_id = plant_event(test, id, "default", "rsvp.ics", INVITE, None).await;
+
+    let rsvp = async |part_stat: &str| {
+        let token = test
+            .server
+            .encode_access_token(
+                GrantType::Rsvp,
+                organizer_id,
+                RSVP_ORGANIZER,
+                3600,
+                Some(&format!("{RSVP_ATTENDEE};{event_id}")),
+                None,
+            )
+            .await
+            .unwrap();
+        let response = test
+            .server
+            .http_rsvp_handle(
+                RsvpRequest {
+                    token,
+                    partstat: Some(part_stat.to_string()),
+                    comment: None,
+                },
+                "en",
+                "127.0.0.1".parse().unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(response, RsvpResponse::Recorded { .. }),
+            "{part_stat}: {response:?}"
+        );
+    };
+    let change_id = async || {
+        test.server
+            .store()
+            .get_last_change_id(id, types::collection::SyncCollection::Calendar.into())
+            .await
+            .unwrap()
+    };
+    let stored = async |account_id: u32, document_id: u32| {
+        stored_event(test, account_id, document_id)
+            .await
+            .content
+            .unarchive::<CalendarEventContent>()
+            .unwrap()
+            .data
+            .event
+            .to_string()
+    };
+
+    let record = VaultRecord::pending(vec![0x5e; 32], i64::MAX);
+    test.server.za_vault_write(id, &record, None).await.unwrap();
+    assert!(
+        !test.server.account(id).await.unwrap().is_key_account(),
+        "the planted record changed the cached classification"
+    );
+    let before = change_id().await;
+    rsvp("ACCEPTED").await;
+    assert!(
+        stored(organizer_id, event_id)
+            .await
+            .contains("PARTSTAT=ACCEPTED"),
+        "the organizer's copy did not record the answer"
+    );
+    assert_eq!(
+        change_id().await,
+        before,
+        "the attendee's copy was written while the account holds a vault record"
+    );
+    let copy = stored(id, copy_id).await;
+    assert!(
+        copy.contains("PARTSTAT=NEEDS-ACTION") && !copy.contains("PARTSTAT=ACCEPTED"),
+        "the attendee's copy was rewritten: {copy}"
+    );
+
+    let mut batch = BatchBuilder::new();
+    batch
+        .with_account_id(id)
+        .with_collection(Collection::Principal)
+        .with_document(0)
+        .clear(types::field::PrincipalField::ZeroAccessVault);
+    test.server.store().write_batch(&mut batch).await.unwrap();
+    rsvp("DECLINED").await;
+    assert_ne!(
+        change_id().await,
+        before,
+        "control: the copy was not synced"
+    );
+    assert!(
+        stored(id, copy_id).await.contains("PARTSTAT=DECLINED"),
+        "control: the copy does not hold the answer"
+    );
+    // The accounts' destruction removes their calendars, events and items.
+    (organizer, attendee)
 }
 
 /// Task 8 of the 1.2.3 upgrade: upstream's ordinary `EventWriter` carries the

@@ -1240,6 +1240,10 @@ impl ItipIngest for Server {
                 .await
                 .caused_by(trc::location!())?;
             let mut batch = BatchBuilder::new();
+            // Zero-access fork (whole-branch review B1): an ordinary writer's
+            // batch commits only while the attendee holds no vault record,
+            // in every commit chunk, as `EventWriter`'s do.
+            self.za_provisioning_fence_per_chunk(&mut batch, target.account_id);
             new_event
                 .update_full(
                     new_content,
@@ -1252,7 +1256,20 @@ impl ItipIngest for Server {
                     &mut batch,
                 )
                 .caused_by(trc::location!())?;
-            self.commit_batch(batch).await.caused_by(trc::location!())?;
+            match self.commit_batch(batch).await {
+                Ok(_) => {}
+                // The attendee was set up after `http_rsvp_attendee_copy`
+                // classified it: its copy is skipped, as a key account's
+                // found there is, and the organizer keeps the answer. Any
+                // other assertion failure keeps upstream's error.
+                Err(err)
+                    if err.is_assertion_failure()
+                        && self
+                            .za_has_vault_record(target.account_id)
+                            .await
+                            .caused_by(trc::location!())? => {}
+                Err(err) => return Err(err.caused_by(trc::location!())),
+            }
         }
 
         Ok(())
