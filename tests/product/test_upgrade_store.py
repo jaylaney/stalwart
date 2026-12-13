@@ -696,6 +696,18 @@ class QuiesceTests(unittest.TestCase):
             upgrade_store.quiesced([], [], [], self.NOW, [partition(1, failed=True)])
         self.assertTrue(upgrade_store.quiesced([], [], [], self.NOW, []))
 
+    def test_a_failed_partition_found_directly_fails_while_mail_is_queued(self):
+        # External review F6 follow-up: a queued message does not skip the direct reads'
+        # failure check; the same GateError as without mail.
+        with self.assertRaises(GateError):
+            upgrade_store.quiesced(["q1"], [], [], self.NOW, [partition(1, failed=True)])
+        with self.assertRaises(GateError):
+            upgrade_store.quiesced(["q1"], [], [], self.NOW,
+                                   [partition(1, updates=1), partition(2, failed=True)])
+        self.assertFalse(upgrade_store.quiesced(["q1"], [], [], self.NOW,
+                                                [partition(1, updates=1)]))
+        self.assertFalse(upgrade_store.quiesced(["q1"], [], [], self.NOW, []))
+
     def test_failed_work_fails(self):
         for indexes, tasks in (([partition(1, failed=True)], []),
                                ([], [{"@type": "MergeThreads",

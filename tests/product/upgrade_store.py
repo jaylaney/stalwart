@@ -942,10 +942,12 @@ def verdict(record, failed):
 
 def quiesced(queued, indexes, tasks, now, direct=()):
     """No queued message, no index work, no task due now; a failed task fails. `direct` holds
-    the partitions an explicit read still found (external review F6): each is index work."""
+    the partitions an explicit read still found (external review F6): each is index work, and
+    a Failed one fails whether or not mail is queued (F6's follow-up)."""
     expect(isinstance(queued, list) and isinstance(indexes, list) and isinstance(tasks, list)
            and isinstance(direct, (list, tuple)), "a quiescence listing is malformed")
-    quiet = not queued and not queue_left(direct)
+    left = queue_left(direct)
+    quiet = not queued and not left
     for entry in indexes:
         expect(entry.get("status", {}).get("@type") != "Failed",
                f"index partition {entry.get('id')} failed: {dump(entry)}")
