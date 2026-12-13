@@ -123,8 +123,9 @@ converted at one startup under `STALWART_CONVERT_LEGACY_VACATION` (`check` on a 
 then `apply` on the first start that serves mail, with every other node stopped), and each key
 account's search index is rebuilt at its first keyed mail request, after which its clients resync
 once. Ordinary accounts' existing mail is reindexed by the operator's per-account task, with
-traffic held until the index queue is empty and a search recorded before the snapshot returns its
-recorded old message. A previously answered sender can get at most one
+traffic held until the index queue is drained (the queue query answers `total` 0 and a direct read of
+each reindexed account's Email partition answers `notFound`) and a search recorded before the snapshot
+returns its recorded old message. A previously answered sender can get at most one
 more vacation reply across the conversion. The [fork changelog](../CHANGELOG-fork.md) holds the
 procedures, the other operator actions (default-role permissions, rules 3.0.5, relay
 credentials, resource accounts) and the changes to authentication and sessions.
