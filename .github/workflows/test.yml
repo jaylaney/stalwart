@@ -844,6 +844,7 @@ jobs:
             --log-dir "$RUNNER_TEMP/upgrade-store-logs" \
             --output "$RUNNER_TEMP/upgrade-receipt/upgrade-receipt.json" \
             --old-sha256 f32b7c5c0c799ba77f78eba3583119743410f31ba502b1688b83ac913d3a3d10 \
+            --writer-source adb417777a40658ef54acaf06b527dce8c6f8682 \
             --writer-archive-sha256 ef9b4c81df9905f64c0ab5ae282b25cf1f52e179b276b0a0ae28f5825de5c7ef \
             --candidate-sha256 "$CANDIDATE_SHA256" --candidate-source "$CANDIDATE_SOURCE" \
             --candidate-run "$CANDIDATE_RUN" --harness-outcome "$HARNESS_OUTCOME"

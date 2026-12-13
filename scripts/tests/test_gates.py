@@ -1536,7 +1536,10 @@ class WorkflowTests(unittest.TestCase):
                  receipt + ".env.CANDIDATE_RUN"),
                 ("          HARNESS_OUTCOME: ${{ steps.harness.outcome }}\n",
                  "          HARNESS_OUTCOME: success\n", receipt + ".env.HARNESS_OUTCOME"),
-                (' --harness-outcome "$HARNESS_OUTCOME"', "", receipt + ".run")):
+                (' --harness-outcome "$HARNESS_OUTCOME"', "", receipt + ".run"),
+                # External review F10: the receipt checks the writer's source too.
+                ("--writer-source adb417777a40658ef54acaf06b527dce8c6f8682",
+                 "--writer-source " + "f" * 40, receipt + ".run")):
             with self.subTest(new=new):
                 self.assertReports(self.edited_job(self.UPGRADE_JOB, old, new), needle)
 

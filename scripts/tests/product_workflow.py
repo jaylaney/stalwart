@@ -34,6 +34,8 @@ PRODUCER = "product-build"
 CONSUMERS = ("caldav-client", "fresh-store", "upgrade-store")
 UPGRADE_JOB = "upgrade-store"
 WRITER_BINARY_SHA256 = "f32b7c5c0c799ba77f78eba3583119743410f31ba502b1688b83ac913d3a3d10"
+# The published writer's source commit (`ci_candidate.WRITER_COMMIT`), which the receipt requires.
+WRITER_SOURCE = "adb417777a40658ef54acaf06b527dce8c6f8682"
 WRITER_ARCHIVE_SHA256 = "ef9b4c81df9905f64c0ab5ae282b25cf1f52e179b276b0a0ae28f5825de5c7ef"
 BINARY = '"$RUNNER_TEMP/product/stalwart"'
 RELEASE = "needs.style.outputs.mode == 'release'"
@@ -193,6 +195,7 @@ def upgrade_job():
                     '  --log-dir "$RUNNER_TEMP/upgrade-store-logs" \\\n'
                     '  --output "$RUNNER_TEMP/upgrade-receipt/upgrade-receipt.json" \\\n'
                     f"  --old-sha256 {WRITER_BINARY_SHA256} \\\n"
+                    f"  --writer-source {WRITER_SOURCE} \\\n"
                     f"  --writer-archive-sha256 {WRITER_ARCHIVE_SHA256} \\\n"
                     '  --candidate-sha256 "$CANDIDATE_SHA256" '
                     '--candidate-source "$CANDIDATE_SOURCE" \\\n'

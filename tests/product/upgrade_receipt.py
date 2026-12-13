@@ -4,8 +4,10 @@
 
 Run after `upgrade_store.py` with
     python3 -I tests/product/upgrade_receipt.py --log-dir DIR --output FILE \\
-        --old-sha256 OLD --candidate-sha256 NEW --candidate-source SHA \\
+        --old-sha256 OLD --writer-source WRITER --candidate-sha256 NEW --candidate-source SHA \\
         --candidate-run RUN --harness-outcome OUTCOME [--writer-archive-sha256 ARCHIVE]
+
+WRITER and SHA are the commits the writer and the candidate were built from.
 
 RUN is the run that produced the candidate (`build:<run>/<attempt>`, `release:<run>`, or `local`
 for a run outside CI); OUTCOME is the harness step's outcome (`success`, `failure`, ...) or exit
@@ -21,8 +23,10 @@ typed (a string, an integer, a number or a boolean where one is expected; never 
 list), and every string must be in a small alphabet, matched whole, with no `Authorization`,
 `Basic` or `Bearer` and no run of 24 or more token characters, except the digest and commit
 fields, which must be exactly hexadecimal. It writes the receipt even for a failed run, and exits
-1 when the run or the harness step did not pass, when the pinned digests or source differ, or
-when any expected piece of evidence is missing (fail closed). Standard library only.
+1 when the run or the harness step did not pass, when either binary's identity (fork version,
+upstream tag and commit, source, clean state, digest) is missing or not the expected one, or
+when any expected piece of evidence is missing or incomplete (fail closed). Standard library
+only.
 """
 import argparse
 import json
@@ -55,6 +59,26 @@ BOUNDARIES = {
 }
 LEAK_LANES = ("production", "matrix")
 IDENTITY = ("fork", "upstream", "upstream_commit", "source", "state", "sha256")
+# upgrade_store.WRITER and CANDIDATE (a unit test keeps them equal): the fixed identity fields.
+# The sources and digests are the command's inputs.
+EXPECTED = {
+    "writer": {"fork": "0.4.0-beta.1", "upstream": "v1.0.3",
+               "upstream_commit": "8b32686532d34623e9ce8e1237cf2bed9554af38"},
+    "candidate": {"fork": "0.5.0-beta.1", "upstream": "v1.2.3",
+                  "upstream_commit": "a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e"},
+}
+ROLE_INPUTS = {"writer": ("writer_source", "old_sha256"),
+               "candidate": ("candidate_source", "candidate_sha256")}
+# The fields the harness writes for each row (upgrade_matrix.Matrix.row, upgrade_store's
+# reply_round and interrupted_apply), and the reply phases of the vacation lane.
+MATRIX_FIELDS = ("case", "control", "pending", "enrolled", "effects", "evidence")
+REPLY_FIELDS = (("phase", (str,)), ("responder", (str,)), ("sender", (str,)),
+                ("enabled", (bool,)), ("deliveries", (int,)), ("replies", (int,)))
+PROBE_FIELDS = (("probe", (int,)), ("delay_us", (int,)), ("ran_ms", (int, float)),
+                ("status", (int,)), ("summary_printed", (bool,)), ("remaining", (int,)),
+                ("outcome", (str,)))
+PHASES = {"writer", "recompile", "converted"}
+OUTCOMES = {"partial", "before", "complete"}
 WRITER_KEYS = ("k1", "k2", "k3")
 
 LINE = re.compile(r"^\S+ (?P<text>.*)$")
@@ -98,7 +122,7 @@ CREDENTIAL = re.compile(r"(?i)\b(authorization|basic|bearer)\b|[A-Za-z0-9+/=_-]{
 DIGEST_KEYS = {"sha256": (HEX,), "source": (COMMIT,), "upstream_commit": (COMMIT,),
                "digest": (HEX,), "negative_digest": (HEX,), "restored_digest": (HEX,),
                "old_sha256": (HEX,), "candidate_sha256": (HEX,), "candidate_source": (COMMIT,),
-               "writer_archive_sha256": (HEX,)}
+               "writer_source": (COMMIT,), "writer_archive_sha256": (HEX,)}
 STR, INT, NUM, BOOL = (str,), (int,), (int, float), (bool,)
 
 
@@ -292,23 +316,28 @@ def build(log_dir, inputs):
         "matrix": {"rows_passed": int((matches(lines, MATRIX_PASSED) or [{"rows": -1}])[-1]
                                       ["rows"]),
                    "cases": [{"case": take(row.get("case"), STR, "matrix.case"),
-                              "evidence": take(row.get("evidence"), STR, "matrix.evidence")}
+                              "evidence": take(row.get("evidence"), STR, "matrix.evidence"),
+                              # The other fields are free text; only their presence is copied.
+                              "complete": all(isinstance(row.get(key), str) and row[key]
+                                              for key in MATRIX_FIELDS)}
                              for row in rows(observations.get("matrix"))]},
         "leak_scans": {lane: leak_summary(observations.get(f"{lane} leak scan"), take, lane)
                        for lane in LEAK_LANES},
         "vacation": {
             "replies": [{key: take(row.get(key), kinds, f"vacation replies.{key}")
-                         for key, kinds in (("phase", STR), ("responder", STR),
-                                            ("sender", STR), ("enabled", BOOL),
-                                            ("deliveries", INT), ("replies", INT))}
+                         for key, kinds in REPLY_FIELDS}
                         for row in rows(observations.get("vacation replies"))],
+            "reply_rows": take.count(observations.get("vacation replies"),
+                                     "vacation replies"),
             "interrupted_apply": [{key: take(row.get(key), kinds,
                                              f"vacation interrupted apply.{key}")
-                                   for key, kinds in (("probe", INT), ("outcome", STR),
-                                                      ("remaining", INT))}
+                                   for key, kinds in PROBE_FIELDS}
                                   for row in rows(observations.get("vacation interrupted "
                                                                    "apply"))],
+            "probe_rows": take.count(observations.get("vacation interrupted apply"),
+                                     "vacation interrupted apply"),
             "partial_stop_observed": partial[-1]["seen"] == "yes" if partial else None,
+            "probes_logged": int(partial[-1]["probes"]) if partial else None,
         },
     }
     missing = [name for name, value in (("record.json", record or None),
@@ -335,12 +364,18 @@ def problems(receipt):
     need(isinstance(run, str) and RUN.fullmatch(run), "the producing run is missing")
     need(receipt["evidence"] == "pinned-digest", "the run's evidence class is not pinned-digest")
     inputs = receipt["inputs"]
-    for role, key in (("writer", "old_sha256"), ("candidate", "candidate_sha256")):
-        need(receipt["binaries"][role]["sha256"] == inputs.get(key),
-             f"the {role}'s digest is not the expected one")
-        need(receipt["binaries"][role]["state"] == "clean", f"the {role} is not clean")
-    need(receipt["binaries"]["candidate"]["source"] == inputs.get("candidate_source"),
-         "the candidate's source is not the expected one")
+    for role, (source_key, digest_key) in ROLE_INPUTS.items():
+        binary = receipt["binaries"][role]
+        for field, key, label, pattern in (("source", source_key, "source", COMMIT),
+                                           ("sha256", digest_key, "digest", HEX)):
+            expected = inputs.get(key)
+            if not (isinstance(expected, str) and pattern.fullmatch(expected)):
+                need(False, f"the {role}'s expected {label} was not given")
+            else:
+                need(binary[field] == expected, f"the {role}'s {label} is not the expected one")
+        need(binary["state"] == "clean", f"the {role} is not clean")
+        for key, value in EXPECTED[role].items():
+            need(binary[key] == value, f"the {role}'s {key} is not {value}")
     need(isinstance(receipt["seed"]["digest"], str)
          and HEX.fullmatch(receipt["seed"]["digest"]), "the seed digest is missing")
     need(isinstance(receipt["seed"]["negative_digest"], str)
@@ -401,6 +436,10 @@ def problems(receipt):
     matrix = receipt["matrix"]
     need(matrix["rows_passed"] > 0 and matrix["rows_passed"] == len(matrix["cases"]),
          "the control matrix's rows are missing")
+    for number, case in enumerate(matrix["cases"], 1):
+        need(isinstance(case["case"], str) and case["case"]
+             and isinstance(case["evidence"], str) and case["evidence"] and case["complete"],
+             f"the control matrix's row {number} is incomplete")
     for lane, scan in receipt["leak_scans"].items():
         need(isinstance(scan, dict) and scan["values"] > 0 and scan["unscanned"] == 0
              and scan["control_hits"] > 0 and scan["raw_files"] > 0
@@ -409,13 +448,29 @@ def problems(receipt):
              and scan["term_ordinary"] > 0 and scan["term_controls"] > 0
              and (lane != "production" or scan["sst_control"]),
              f"lane {lane}: the leak scan or raw pass is missing or incomplete")
-    phases = {row["phase"] for row in receipt["vacation"]["replies"]
-              if isinstance(row["phase"], str)}
-    need({"writer"} < phases and len(phases) >= 3, "the vacation reply counts are missing")
-    need(bool(receipt["vacation"]["interrupted_apply"]),
+    vacation = receipt["vacation"]
+    replies = vacation["replies"]
+    need(bool(replies) and len(replies) == vacation["reply_rows"],
+         "the vacation reply counts are missing")
+    for number, row in enumerate(replies, 1):
+        need(all(row[key] is not None for key, _ in REPLY_FIELDS),
+             f"the vacation reply row {number} is incomplete")
+    phases = {row["phase"] for row in replies}
+    need(phases == PHASES, "the vacation reply phases are not exactly "
+         + ", ".join(sorted(PHASES)))
+    probes = vacation["interrupted_apply"]
+    need(bool(probes) and len(probes) == vacation["probe_rows"],
          "the interrupted apply's probes are missing")
-    need(receipt["vacation"]["partial_stop_observed"] is not None,
-         "the interrupted apply's partial-stop line is missing")
+    for number, probe in enumerate(probes, 1):
+        need(all(probe[key] is not None for key, _ in PROBE_FIELDS)
+             and probe["outcome"] in OUTCOMES and probe["probe"] == number,
+             f"the interrupted apply's probe {number} is incomplete")
+    seen = vacation["partial_stop_observed"]
+    need(seen is not None, "the interrupted apply's partial-stop line is missing")
+    need(vacation["probes_logged"] == len(probes),
+         "the interrupted apply's logged probe count is not the recorded one")
+    need(seen is None or seen == any(probe["outcome"] == "partial" for probe in probes),
+         "the interrupted apply's partial-stop line contradicts its probes")
     found.extend(unsafe(receipt))
     return found
 
@@ -471,6 +526,7 @@ def main(argv=None):
     parser.add_argument("--log-dir", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--old-sha256", required=True)
+    parser.add_argument("--writer-source", required=True)
     parser.add_argument("--candidate-sha256", required=True)
     parser.add_argument("--candidate-source", required=True)
     parser.add_argument("--candidate-run")
@@ -480,6 +536,7 @@ def main(argv=None):
     try:
         inputs = {
             "old_sha256": checked(args.old_sha256, HEX, "--old-sha256"),
+            "writer_source": checked(args.writer_source, COMMIT, "--writer-source"),
             "candidate_sha256": checked(args.candidate_sha256, HEX, "--candidate-sha256"),
             "candidate_source": checked(args.candidate_source, COMMIT, "--candidate-source"),
             "candidate_run": checked(args.candidate_run, RUN, "--candidate-run"),

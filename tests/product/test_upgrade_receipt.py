@@ -21,17 +21,31 @@ import upgrade_store
 OLD = "67b04788560ad8e0b03a532d380838ff15305cc140205ee550397c3786cca2d6"
 NEW = "73e55be631c98b58059f6ae6d2ddee7873d1bc70f8bb7b3d3c0f58f08ceb05aa"
 SOURCE = "b93725d2846fdb7eba2a3750aaca26b407183fb2"
+WRITER_SOURCE = "adb417777a40658ef54acaf06b527dce8c6f8682"
 SEED = "bb" * 32
 SECRETS = ("Secret-Password-1", "o1@upgrade-store.test", "/home/runner/work/state",
            "grant-refresh-token", "private needle text")
-INPUTS = {"old_sha256": OLD, "candidate_sha256": NEW, "candidate_source": SOURCE,
+INPUTS = {"old_sha256": OLD, "writer_source": WRITER_SOURCE,
+          "candidate_sha256": NEW, "candidate_source": SOURCE,
           "candidate_run": "build:4455/1", "writer_archive_sha256": None,
           "harness_outcome": "success"}
 
 
-def identity(fork, upstream, source, sha):
-    return {"fork": fork, "upstream": upstream, "upstream_commit": "c" * 40, "source": source,
-            "state": "clean", "sha256": sha, "path": SECRETS[2] + "/stalwart"}
+def identity(role, source, sha):
+    return {**(upgrade_store.WRITER if role == "writer" else upgrade_store.CANDIDATE),
+            "source": source, "state": "clean", "sha256": sha,
+            "path": SECRETS[2] + "/stalwart"}
+
+
+def matrix_row(case, evidence="shipping binary"):
+    return {"case": case, "control": "served for " + SECRETS[1], "pending": "refused",
+            "enrolled": "refused", "effects": "none", "evidence": evidence}
+
+
+def probe(number, outcome, remaining):
+    return {"probe": number, "delay_us": 245674, "ran_ms": 252.1, "status": -9,
+            "summary_printed": outcome == "complete", "remaining": remaining,
+            "outcome": outcome}
 
 
 def record():
@@ -40,8 +54,8 @@ def record():
         accounts[name] = {"address": f"{name}@upgrade-store.test", "key": True, "number": number}
     return {
         "evidence": "pinned-digest",
-        "writer": identity("0.4.0-beta.1", "v1.0.3", "a" * 40, OLD),
-        "candidate": identity("0.5.0-beta.1", "v1.2.3", SOURCE, NEW),
+        "writer": identity("writer", WRITER_SOURCE, OLD),
+        "candidate": identity("candidate", SOURCE, NEW),
         "seed_digest": SEED,
         "negative": {"digest": "cc" * 32,
                      "accounts": {name: {"password": SECRETS[0]} for name in
@@ -59,15 +73,13 @@ def record():
         "keys": {name: {"needle": "eaaaaab"} for name in ("k1", "k2", "k3")},
         "production": {"grants": {"normal": {"refresh": SECRETS[3]}}},
         "observations": {
-            "matrix": [{"case": "MDN", "evidence": "shipping binary",
-                        "control": "served for " + SECRETS[1]}],
+            "matrix": [matrix_row("MDN")],
             "production leak scan": scan(), "matrix leak scan": scan(),
             "vacation replies": [
                 {"phase": phase, "responder": "v-on", "sender": "answered", "enabled": True,
                  "deliveries": 2, "replies": 1, "address": SECRETS[1]}
                 for phase in ("writer", "converted", "recompile")],
-            "vacation interrupted apply": [{"probe": 1, "outcome": "complete", "remaining": 0,
-                                            "delay_us": 1}],
+            "vacation interrupted apply": [probe(1, "complete", 0)],
             "untouched-v1 concurrent delivery": {"answers": 4, "unavailable": 2,
                                                  "unavailable_after": 1, "overlap": True},
         },
@@ -115,7 +127,7 @@ def log_lines():
             lines.append("v1-destroying: the candidate retried the reset: the marker and the 2 "
                          "old links are cleared")
         if lane == "vacation":
-            lines.append("vacation: interrupted apply: partial stop observed: no (40 probes); "
+            lines.append("vacation: interrupted apply: partial stop observed: no (1 probes); "
                          "a partial stop is not shown by this run")
         lines.append(f"seed unchanged after lane {lane}")
     lines.append("PASSED: seed and lanes " + ", ".join(upgrade_receipt.LANES)
@@ -173,6 +185,7 @@ class ReceiptTests(unittest.TestCase):
         logs = self.write()
         output = self.root / "receipt.json"
         arguments = ["--log-dir", str(logs), "--output", str(output), "--old-sha256", OLD,
+                     "--writer-source", WRITER_SOURCE,
                      "--candidate-run", "release:987", "--harness-outcome", "success",
                      "--candidate-sha256", NEW, "--candidate-source", SOURCE]
         with contextlib.redirect_stdout(io.StringIO()):
@@ -188,6 +201,14 @@ class ReceiptTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             upgrade_receipt.main(arguments[:-1] + ["not a commit"])
+        # External review F10: the writer's source is a required, well-formed commit.
+        at = arguments.index("--writer-source")
+        for edited in (arguments[:at] + arguments[at + 2:],
+                       arguments[:at + 1] + ["adb417777"] + arguments[at + 2:]):
+            with self.subTest(edited=edited[at:at + 2]), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                upgrade_receipt.main(edited)
 
     def test_missing_files_fail(self):
         for name in ("record.json", "upgrade-store.log", "evidence.jsonl"):
@@ -203,6 +224,10 @@ class ReceiptTests(unittest.TestCase):
                          "verdict is FAILED")
         self.assertFails(self.receipt(lines=lines[:-1]), "verdict is missing")
 
+    def test_the_identities_are_the_harness_constants(self):
+        self.assertEqual(upgrade_receipt.EXPECTED, {"writer": upgrade_store.WRITER,
+                                                    "candidate": upgrade_store.CANDIDATE})
+
     def test_another_binary_fails(self):
         for role, key, value in (("writer", "sha256", NEW), ("candidate", "sha256", OLD),
                                  ("candidate", "source", "f" * 40),
@@ -214,6 +239,43 @@ class ReceiptTests(unittest.TestCase):
         data = record()
         data["evidence"] = "development"
         self.assertFails(self.receipt(data=data), "evidence class")
+
+    def test_every_identity_field_of_both_binaries_is_checked(self):
+        # External review F10: each field absent, or another well-formed value.
+        others = {"fork": "0.4.0-beta.2", "upstream": "v1.2.2", "upstream_commit": "c" * 40,
+                  "source": "f" * 40, "state": "dirty", "sha256": "ee" * 32}
+        for role in ("writer", "candidate"):
+            for key in upgrade_receipt.IDENTITY:
+                for edit in ("missing", "other"):
+                    with self.subTest(role=role, key=key, edit=edit):
+                        data = record()
+                        if edit == "missing":
+                            del data[role][key]
+                        else:
+                            data[role][key] = others[key]
+                        self.assertFails(self.receipt(data=data), f"the {role}")
+        # The other role's value is not this role's.
+        for key in ("fork", "upstream", "upstream_commit"):
+            with self.subTest(swapped=key):
+                data = record()
+                data["writer"][key] = data["candidate"][key]
+                self.assertFails(self.receipt(data=data), f"the writer's {key}")
+
+    def test_the_writers_expected_source_is_required(self):
+        logs = self.write()
+        for value, problem in ((None, "the writer's expected source was not given"),
+                               ("adb417777", "the writer's expected source was not given"),
+                               ("f" * 40, "the writer's source is not the expected one")):
+            with self.subTest(value=value):
+                receipt = upgrade_receipt.build(logs, dict(INPUTS, writer_source=value))
+                self.assertFails(receipt, problem)
+        inputs = dict(INPUTS)
+        del inputs["writer_source"]
+        self.assertFails(upgrade_receipt.build(logs, inputs),
+                         "the writer's expected source was not given")
+        data = record()
+        del data["writer"]["source"]
+        self.assertFails(self.receipt(data=data), "the writer's source is not the expected one")
 
     def test_a_missing_lane_or_lane_check_fails(self):
         data = record()
@@ -325,6 +387,86 @@ class ReceiptTests(unittest.TestCase):
             "control-mail": ["blob"]}
         self.assertEqual(self.receipt(data=data)["problems"], [])
 
+    # External review F11: each row's fields, the phase set, the probe count and the
+    # partial-stop flag.
+    def test_an_incomplete_matrix_row_fails(self):
+        for change in ({}, {"case": None}, {"evidence": ""}, {"control": None},
+                       {"effects": ""}, {"pending": 3}):
+            with self.subTest(change=change):
+                data = record()
+                row = data["observations"]["matrix"][0]
+                if change:
+                    for key, value in change.items():
+                        if value is None:
+                            del row[key]
+                        else:
+                            row[key] = value
+                else:
+                    data["observations"]["matrix"] = [{}]
+                self.assertFails(self.receipt(data=data), "the control matrix's row 1")
+
+    def test_an_incomplete_reply_row_fails(self):
+        for key, _ in upgrade_receipt.REPLY_FIELDS:
+            with self.subTest(key=key):
+                data = record()
+                del data["observations"]["vacation replies"][1][key]
+                self.assertFails(self.receipt(data=data), "the vacation reply row 2")
+        data = record()
+        data["observations"]["vacation replies"] = [
+            {"phase": phase} for phase in ("writer", "converted", "recompile")]
+        self.assertFails(self.receipt(data=data), "the vacation reply row 1 is incomplete")
+        data = record()
+        data["observations"]["vacation replies"].append(7)
+        self.assertFails(self.receipt(data=data), "the vacation reply counts")
+
+    def test_the_reply_phases_are_exactly_the_harness_phases(self):
+        for phases in (("writer", "converted", "other"), ("writer", "converted", "converted"),
+                       ("writer", "converted", "recompile", "x")):
+            with self.subTest(phases=phases):
+                data = record()
+                template = data["observations"]["vacation replies"][0]
+                data["observations"]["vacation replies"] = [dict(template, phase=phase)
+                                                            for phase in phases]
+                self.assertFails(self.receipt(data=data), "vacation reply phases")
+
+    def test_an_incomplete_probe_fails(self):
+        for key, _ in upgrade_receipt.PROBE_FIELDS:
+            with self.subTest(key=key):
+                data = record()
+                del data["observations"]["vacation interrupted apply"][0][key]
+                self.assertFails(self.receipt(data=data), "probe 1 is incomplete")
+        for change in ({"outcome": "failed"}, {"probe": 2}):
+            with self.subTest(change=change):
+                data = record()
+                data["observations"]["vacation interrupted apply"][0].update(change)
+                self.assertFails(self.receipt(data=data), "probe 1 is incomplete")
+        data = record()
+        data["observations"]["vacation interrupted apply"] = [{}]
+        self.assertFails(self.receipt(data=data), "probe 1 is incomplete")
+
+    def test_the_probe_count_and_partial_flag_agree_with_the_probes(self):
+        line = "vacation: interrupted apply: partial stop observed: no (1 probes)"
+        for old, new, problem in (
+                ("(1 probes)", "(40 probes)", "logged probe count"),
+                ("(1 probes)", "(0 probes)", "logged probe count"),
+                ("observed: no", "observed: yes", "contradicts its probes")):
+            with self.subTest(new=new):
+                lines = [entry.replace(old, new) if entry.startswith(line) else entry
+                         for entry in log_lines()]
+                self.assertFails(self.receipt(lines=lines), problem)
+        data = record()
+        data["observations"]["vacation interrupted apply"] = [probe(1, "complete", 0),
+                                                              probe(2, "partial", 32)]
+        lines = [entry.replace("(1 probes)", "(2 probes)") for entry in log_lines()]
+        self.assertFails(self.receipt(data=data, lines=lines), "contradicts its probes")
+        # A run that observed a partial stop, and one that did not, both pass.
+        lines = [entry.replace("observed: no (1 probes)", "observed: yes (2 probes)")
+                 for entry in log_lines()]
+        self.assertEqual(self.receipt(data=data, lines=lines)["problems"], [])
+        receipt = self.receipt()
+        self.assertEqual(receipt["problems"], [])
+        self.assertIs(receipt["vacation"]["partial_stop_observed"], False)
+
     def test_a_value_outside_the_alphabet_is_refused_and_not_copied(self):
         data = record()
         data["observations"]["matrix"][0]["case"] = "MDN <x>"
@@ -356,12 +498,14 @@ class ReceiptTests(unittest.TestCase):
         self.assertFails(self.receipt(data=data), "the seed digest is missing")
         logs = self.write()
         for flag, value in (("--old-sha256", OLD + "\n"), ("--candidate-source", SOURCE + "\n"),
+                            ("--writer-source", WRITER_SOURCE + "\n"),
                             ("--candidate-run", "build:1/1\n"),
                             ("--harness-outcome", "success\n")):
             with self.subTest(flag=flag), contextlib.redirect_stdout(io.StringIO()), \
                     contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 upgrade_receipt.main(["--log-dir", str(logs), "--output",
                                       str(self.root / "unused.json"), "--old-sha256", OLD,
+                                      "--writer-source", WRITER_SOURCE,
                                       "--candidate-sha256", NEW, "--candidate-source", SOURCE,
                                       flag, value])
 
@@ -422,6 +566,7 @@ class ReceiptTests(unittest.TestCase):
                     contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 upgrade_receipt.main(["--log-dir", str(logs), "--output",
                                       str(self.root / "unused.json"), "--old-sha256", OLD,
+                                      "--writer-source", WRITER_SOURCE,
                                       "--candidate-sha256", NEW, "--candidate-source", SOURCE,
                                       "--candidate-run", run])
 
