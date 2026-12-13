@@ -46,7 +46,7 @@ def record():
         "negative": {"digest": "cc" * 32,
                      "accounts": {name: {"password": SECRETS[0]} for name in
                                   ("n-control", "n-edited", "n-include-managed",
-                                   "n-key-included")}},
+                                   "n-key-included", "n-reserved")}},
         "lanes": list(upgrade_receipt.LANES),
         "accounts": accounts,
         "base": {"accounts": ["keyalpha", "keybeta", "ordinary"]},
@@ -252,6 +252,11 @@ class ReceiptTests(unittest.TestCase):
         data = record()
         data["vacation"]["rollback"] = {}
         self.assertFails(self.receipt(data=data), "recorded views")
+
+    def test_a_negative_seed_without_every_account_fails(self):
+        data = record()
+        del data["negative"]["accounts"]["n-reserved"]
+        self.assertFails(self.receipt(data=data), "a seed fixture is missing accounts")
 
     def test_matrix_leak_and_vacation_evidence_is_required(self):
         lines = [line for line in log_lines() if "control matrix passed" not in line]

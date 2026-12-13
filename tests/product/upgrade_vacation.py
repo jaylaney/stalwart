@@ -31,11 +31,11 @@ import uuid
 from fresh_store import GateError, expect
 from upgrade_matrix import LineConn
 
-# The twelve fixed conflict kinds (crates/email/src/sieve/legacy_vacation.rs, as_str).
+# The thirteen fixed conflict kinds (crates/email/src/sieve/legacy_vacation.rs, as_str).
 CONFLICT_KINDS = ("multiple_legacy", "repurposed", "missing_source", "source_mismatch",
                   "unrepresentable", "unreadable_destination", "existing_managed_vacation",
                   "dormant_rules", "included_legacy", "included_managed", "unsafe_include",
-                  "uncompilable_script")
+                  "uncompilable_script", "reserved_name")
 SUMMARY = re.compile(r"legacy vacation (?P<mode>check|apply): accounts (?P<accounts>\d+) "
                      r"candidates (?P<candidates>\d+) converted (?P<converted>\d+) "
                      r"conflicts (?P<conflicts>\d+)")
@@ -62,7 +62,7 @@ def parse_conversion(text, mode):
             summaries.append(match)
         elif match := CONFLICT.fullmatch(line):
             expect(match[3] in CONFLICT_KINDS,
-                   "a conflict receipt names a kind outside the twelve fixed kinds")
+                   "a conflict receipt names a kind outside the thirteen fixed kinds")
             conflicts.append((int(match[1]), int(match[2]), match[3]))
         else:
             raise GateError("a conversion line carries more than counts, account and script "

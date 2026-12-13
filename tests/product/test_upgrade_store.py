@@ -15,6 +15,7 @@ import datetime
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import socket
@@ -1368,7 +1369,7 @@ CLEAN_CHECK = "legacy vacation check: accounts 9 candidates 4 converted 0 confli
 
 
 class ConversionOutputTests(unittest.TestCase):
-    """The conversion prints counts, account and script ids and one of the twelve fixed
+    """The conversion prints counts, account and script ids and one of the thirteen fixed
     kinds, nothing else (CHANGELOG-fork.md, vacation step 1; Task 7's output rule)."""
 
     def test_receipts_and_summary_parse(self):
@@ -1380,6 +1381,17 @@ class ConversionOutputTests(unittest.TestCase):
         self.assertEqual(summary, {"accounts": 9, "candidates": 4, "converted": 0,
                                    "conflicts": 2})
         self.assertEqual(conflicts, [(12, 3, "source_mismatch"), (14, 2, "included_legacy")])
+        text = ("legacy vacation conflict: account 15 script 1 kind reserved_name\n"
+                "legacy vacation check: accounts 9 candidates 0 converted 0 conflicts 1\n")
+        self.assertEqual(upgrade_vacation.parse_conversion(text, "check")[1],
+                         [(15, 1, "reserved_name")])
+
+    def test_the_kinds_are_the_conversions_own(self):
+        source = (Path(__file__).resolve().parents[2] / "crates" / "email" / "src" / "sieve"
+                  / "legacy_vacation.rs").read_text()
+        body = source.split("pub fn as_str(self) -> &'static str {", 1)[1].split("\n    }\n", 1)[0]
+        self.assertEqual(tuple(re.findall(r'=> "([a-z_]+)",', body)),
+                         upgrade_vacation.CONFLICT_KINDS)
 
     def test_a_conflict_line_carrying_more_than_ids_and_a_kind_fails(self):
         summary = "legacy vacation check: accounts 9 candidates 4 converted 0 conflicts 1\n"
@@ -1437,12 +1449,14 @@ class LegacyFieldTests(unittest.TestCase):
 
 
 def negative_case():
-    summary = {"accounts": 9, "candidates": 4, "converted": 0, "conflicts": 3}
-    conflicts = [(20, 3, "included_managed"), (21, 2, "source_mismatch"),
-                 (22, 2, "included_legacy")]
-    expected = {20: "included_managed", 21: "source_mismatch", 22: "included_legacy"}
+    summary = {"accounts": 10, "candidates": 3, "converted": 0, "conflicts": 4}
+    conflicts = [(20, 3, "reserved_name"), (21, 2, "source_mismatch"),
+                 (22, 2, "included_legacy"), (24, 1, "reserved_name")]
+    expected = {20: "reserved_name", 21: "source_mismatch", 22: "included_legacy",
+                24: "reserved_name"}
     state = {label: {"scripts": [[2, "vacation", False, "b" + label]], "converted": False}
-             for label in ("n-include-managed", "n-edited", "n-key-included", "n-control")}
+             for label in ("n-include-managed", "n-edited", "n-key-included", "n-control",
+                           "n-reserved")}
     return summary, conflicts, expected, state
 
 
@@ -1470,7 +1484,12 @@ class NegativeSeedTests(unittest.TestCase):
         with self.assertRaises(GateError):
             upgrade_vacation.negative_verdict(dict(summary, conflicts=2), conflicts[:2],
                                               expected, state, state)
-        changed = conflicts[:2] + [(22, 2, "unsafe_include")]
+        changed = conflicts[:2] + [(22, 2, "unsafe_include")] + conflicts[3:]
+        with self.assertRaises(GateError):
+            upgrade_vacation.negative_verdict(summary, changed, expected, state, state)
+        # A user script named `managed` reported as `included_managed` (the kind before
+        # external review F1) is another conflict.
+        changed = [(20, 3, "included_managed")] + conflicts[1:]
         with self.assertRaises(GateError):
             upgrade_vacation.negative_verdict(summary, changed, expected, state, state)
 

@@ -3486,15 +3486,26 @@ FILING = {"v-off": ("Filed", "file-me"), "v-rules": ("Ruled", "rule-me")}
 FILING_SCRIPT = 'require ["fileinto"];\r\nif header :contains "subject" "{word}" {{\r\n' \
                 '  fileinto "{mailbox}";\r\n}}\r\n'
 INCLUDE_SCRIPT = 'require ["include"];\r\ninclude :personal "{name}";\r\n'
-# The negative seed: one account per conflict the plan names, and a clean control. The
+# The negative seed: one account per conflict the plan names, and a clean control; label ->
+# (key account, legacy responder enabled), None for an account without a responder. The
 # writer allows one edit of a responder's script, a rename and then PUTSCRIPT under the new
 # name, which the conversion reports as `repurposed` (checked before the source); an edited
 # source under the name `vacation` (`source_mismatch`) cannot be written through the writer's
-# protocols and rests on Task 7's source tests.
+# protocols and rests on Task 7's source tests. A user script named `managed` in any case is
+# `reserved_name` whatever else the account holds (external review F1): `n-include-managed`
+# has a disabled responder, `n-reserved` none; `included_managed` (an include of `managed`
+# with no such script) rests on Task 7's include tests.
 NEGATIVE_ACCOUNTS = {"n-include-managed": (False, False), "n-edited": (False, False),
-                     "n-key-included": (True, False), "n-control": (False, True)}
-NEGATIVE_CONFLICTS = {"n-include-managed": "included_managed", "n-edited": "repurposed",
-                      "n-key-included": "included_legacy"}
+                     "n-key-included": (True, False), "n-control": (False, True),
+                     "n-reserved": (False, None)}
+NEGATIVE_CONFLICTS = {"n-include-managed": "reserved_name", "n-edited": "repurposed",
+                      "n-key-included": "included_legacy", "n-reserved": "reserved_name"}
+# The accounts that file through an include of their user script named `managed`: label ->
+# (the script's name, the filing mailbox, the subject word it files on). The remedy renames
+# the script to `RESERVED_REMEDY` and updates the include under the writer.
+RESERVED_FILING = {"n-include-managed": ("managed", "ManagedInclude", "managed-me"),
+                   "n-reserved": ("MaNaGeD", "ReservedInclude", "reserved-me")}
+RESERVED_REMEDY = "filing-rules"
 EDITED_NAME = "away-edited"
 NEGATIVE_LANE = "negative"
 # The interrupted apply's probes: bisections of the kill delay, then random delays across
@@ -3850,10 +3861,10 @@ SEED_STEPS.append(("part C's vacation fixture: responders, scripts, an answered 
 
 def seed_negative(run):
     """The negative seed under the writer, on a store of its own: one account per conflict
-    (a reachable include of a user script named `managed` while document 0 is absent, a
-    responder's script renamed and rewritten, a key account whose active script includes
-    the legacy script) and a clean control, each through JMAP and ManageSieve only; then
-    sealed."""
+    (a user script named `managed` that the active script includes, with a disabled
+    responder and, in mixed case, without one; a responder's script renamed and rewritten; a
+    key account whose active script includes the legacy script) and a clean control, each
+    through JMAP and ManageSieve only; then sealed."""
     root = run.work / "negative" / "state"
     root.mkdir(mode=0o700)
     server = fresh_store.FreshServer(run.args.old_binary, root)
@@ -3873,21 +3884,27 @@ def seed_negative(run):
         record["vacation"] = {"domain": NEGATIVE_DOMAIN, "ports": ports, "accounts": accounts}
         settings = {}
         for label, (_, enabled) in NEGATIVE_ACCOUNTS.items():
+            if enabled is None:
+                continue
             settings[label] = new_settings(run, label, enabled, html=False)
             set_vacation(mail, label, settings[label])
-        box = create_mailbox(mail, "n-include-managed", "ManagedInclude")
-        put_scripts(ports["managesieve"], users["n-include-managed"], "n-include-managed", [
-            ("managed", FILING_SCRIPT.format(word="managed-me", mailbox="ManagedInclude")),
-            ("main", INCLUDE_SCRIPT.format(name="managed"))], active="main")
+        boxes = {}
+        for label, (name, mailbox, word) in RESERVED_FILING.items():
+            boxes[label] = create_mailbox(mail, label, mailbox)
+            put_scripts(ports["managesieve"], users[label], label, [
+                (name, FILING_SCRIPT.format(word=word, mailbox=mailbox)),
+                ("main", INCLUDE_SCRIPT.format(name="managed"))], active="main")
         put_scripts(ports["managesieve"], users["n-edited"], "n-edited", [
             (EDITED_NAME, 'require ["vacation"];\r\nvacation :days 1 "Edited reply.";\r\n')],
             rename=("vacation", EDITED_NAME))
         put_scripts(ports["managesieve"], users["n-key-included"], "n-key-included", [
             ("main", INCLUDE_SCRIPT.format(name="vacation"))], active="main")
-        deliver(run, server, ports["lmtp"], users, "n-include-managed", OTHER_SENDER,
-                "Negative managed-me")
-        included = mailbox_total(mail, "n-include-managed", box)
-        expect(included == 1, "the writer did not file through the user script `managed`")
+        included = {}
+        for label, (_, _, word) in RESERVED_FILING.items():
+            deliver(run, server, ports["lmtp"], users, label, OTHER_SENDER, f"Negative {word}")
+            included[label] = mailbox_total(mail, label, boxes[label])
+            expect(included[label] == 1,
+                   f"{label}: the writer did not file through the user script `managed`")
         views = {label: vacation_view(mail, label) for label in NEGATIVE_ACCOUNTS}
         scripts = {label: sieve_view(server, mail, label, not NEGATIVE_ACCOUNTS[label][0])
                    for label in NEGATIVE_ACCOUNTS}
@@ -3900,15 +3917,16 @@ def seed_negative(run):
     digest = tree_digest(root)
     seal(root)
     check_sealed(root)
-    record["vacation"].update(scripts=scripts, included=included)
+    record["vacation"].update(scripts=scripts, included=included, mailboxes=boxes)
     run.negative = {"root": root, "record": record, "users": users, "admin": server.admin,
-                    "sealed": digest, "settings": views, "scripts": scripts}
+                    "sealed": digest, "settings": views, "scripts": scripts,
+                    "mailboxes": boxes}
     run.record["negative"] = {"digest": digest, "accounts": accounts, "scripts": scripts,
                               "included": included,
                               "settings": {label: view_digest(view)
                                            for label, view in views.items()}}
-    run.log(f"negative seed sealed: tree sha256 {digest}; the include of the user script "
-            "`managed` filed its message under the writer")
+    run.log(f"negative seed sealed: tree sha256 {digest}; the includes of the user scripts "
+            "named `managed` filed their messages under the writer")
 
 
 def conversion_on_copy(lane, source, mode, label, record=None, admin=None):
@@ -4206,9 +4224,9 @@ def lane_negative(lane):
         for mode, (summary, conflicts) in outcomes.items():
             upgrade_vacation.negative_verdict(summary, conflicts, expected,
                                               negative["scripts"], after)
-        lane.log(f"{lane.name}: check and apply each reported exactly the three seeded "
-                 "conflicts, converted nothing, and every account (the clean control "
-                 "included) reads back its writer scripts")
+        lane.log(f"{lane.name}: check and apply each reported exactly the "
+                 f"{len(NEGATIVE_CONFLICTS)} seeded conflicts, converted nothing, and every "
+                 "account (the clean control included) reads back its writer scripts")
         # The remedies, under the writer on a new copy (CHANGELOG-fork.md, vacation step 2).
         copy_lane(negative["root"], negative["root"], fixed, negative["sealed"])
         writer = LaneServer(run.args.old_binary, fixed, record, negative["admin"],
@@ -4219,8 +4237,14 @@ def lane_negative(lane):
             mail = Mail(writer, users, record, run.evidence)
             mail.step = lane.name
             port = record["vacation"]["ports"]["managesieve"]
-            for label in ("n-include-managed", "n-key-included"):
-                put_scripts(port, users[label], label, [("main", "keep;\r\n")])
+            # `reserved_name`: rename the user script and update the include, so the filing
+            # rule keeps running (CHANGELOG-fork.md, the remedy table).
+            for label, (name, _, _) in RESERVED_FILING.items():
+                put_scripts(port, users[label], label,
+                            [("main", INCLUDE_SCRIPT.format(name=RESERVED_REMEDY))],
+                            rename=(name, RESERVED_REMEDY))
+            put_scripts(port, users["n-key-included"], "n-key-included",
+                        [("main", "keep;\r\n")])
             edited = [script for script in negative["scripts"]["n-edited"]
                       if script[1] == EDITED_NAME]
             expect(len(edited) == 1, f"{lane.name}: n-edited holds no edited script")
@@ -4235,9 +4259,10 @@ def lane_negative(lane):
         finally:
             writer.close()
             run.servers.remove(writer)
-        lane.log(f"{lane.name}: remedies under the writer: the includes of `managed` and of "
-                 "the legacy script removed (ManageSieve), the renamed and edited legacy script "
-                 "destroyed (SieveScript/set destroy)")
+        lane.log(f"{lane.name}: remedies under the writer: the user scripts named `managed` "
+                 "renamed and their includes updated, the include of the legacy script removed "
+                 "(ManageSieve), the renamed and edited legacy script destroyed "
+                 "(SieveScript/set destroy)")
         status, summary, conflicts, _ = conversion_on_copy(
             lane, fixed, "check", f"{lane.name}-recheck", record, negative["admin"])
         expect(status == 0 and not conflicts and summary["candidates"] == 3,
@@ -4254,16 +4279,28 @@ def lane_negative(lane):
                    f"{lane.name}: the apply after the remedies reported {summary}")
             mail = Mail(candidate, users, record, run.evidence)
             mail.step = lane.name
-            converted = [label for label in NEGATIVE_ACCOUNTS if label != "n-edited"]
+            converted = [label for label, (_, enabled) in NEGATIVE_ACCOUNTS.items()
+                         if label != "n-edited" and enabled is not None]
             views = {label: vacation_view(mail, label) for label in converted}
             upgrade_vacation.legacy_fields_verdict(
                 {label: negative["settings"][label] for label in converted}, views)
+            # The renamed filing rules still file a delivered message after the upgrade.
+            for label, (_, mailbox, word) in RESERVED_FILING.items():
+                box = negative["mailboxes"][label]
+                before = mailbox_total(mail, label, box)
+                deliver(run, candidate, record["vacation"]["ports"]["lmtp"], users, label,
+                        OTHER_SENDER, f"Negative remedied {word}")
+                after = mailbox_total(mail, label, box)
+                expect(after == before + 1,
+                       f"{lane.name}: {label}'s renamed filing rule did not file a message "
+                       f"after the upgrade ({before} then {after} in {mailbox})")
             candidate.stop_clean()
         finally:
             candidate.close()
             run.servers.remove(candidate)
-        lane.log(f"{lane.name}: after the remedies the new copy checks clean and apply "
-                 "converts the three remaining responders with their settings")
+        lane.log(f"{lane.name}: after the remedies the new copy checks clean, apply converts "
+                 "the three remaining responders with their settings, and the renamed filing "
+                 "rules of " + ", ".join(RESERVED_FILING) + " each file a delivered message")
     finally:
         for root in (refused, fixed):
             shutil.rmtree(root, ignore_errors=True)

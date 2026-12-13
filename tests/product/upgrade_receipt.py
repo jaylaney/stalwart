@@ -355,7 +355,7 @@ def problems(receipt):
     accounts = receipt["accounts"]
     need(accounts["fixture"] == 4 and accounts["fixture_key"] == 3,
          "the search fixture does not hold O1 and three key accounts")
-    need(accounts["base"] >= 3 and accounts["vacation"] >= 5 and accounts["negative"] >= 4,
+    need(accounts["base"] >= 3 and accounts["vacation"] >= 5 and accounts["negative"] >= 5,
          "a seed fixture is missing accounts")
     ids = receipt["ids"]
     expected = ids["o1_expected"]
