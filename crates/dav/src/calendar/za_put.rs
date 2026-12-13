@@ -426,6 +426,9 @@ async fn za_put_existing(
         roles,
         ZaScheduling::On,
         Some(&old_ical),
+        // External review F4: the stored row's range end, as upstream's
+        // `EventWriter::update_locked` takes it.
+        event.inner.event_range_end(),
         &mut new_event,
         &mut new_content,
         account_id,

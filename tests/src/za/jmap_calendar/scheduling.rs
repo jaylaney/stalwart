@@ -40,22 +40,25 @@ use ::registry::{
     schema::{
         enums::Permission,
         prelude::{ObjectType, Property},
-        structs::{Permissions, PermissionsList},
+        structs::{Calendar as CalendarSettings, Permissions, PermissionsList},
     },
     types::map::Map,
 };
 use calcard::icalendar::ICalendarMethod;
 use common::{
+    BuildServer,
     auth::oauth::scope::OAuthScopes,
     za::{
         imip::ZA_IMIP_DROPPED,
         test_hooks::{self, Pause},
     },
 };
+use futures::FutureExt;
 use http::auth::oauth::TokenResponse;
 use hyper::{Method, StatusCode};
 use serde_json::{Value, json};
 use std::{
+    panic::AssertUnwindSafe,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -813,14 +816,27 @@ async fn truncate(
     new_rule: &str,
     new_jmap_rule: Value,
 ) -> (Vec<Scope>, Vec<Scope>) {
-    let (test, pair) = (s.test, s.pair);
+    create_series(s, organizer, uid, start, old_rule).await;
+    truncate_series(s, organizer, uid, route, start, new_rule, new_jmap_rule).await
+}
+
+/// `organizer`'s series `uid`, created over CalDAV, with its scheduling
+/// settled and the sink cleared.
+async fn create_series(
+    s: &Scheduling<'_>,
+    organizer: &Account,
+    uid: &str,
+    start: &str,
+    rule: &str,
+) {
+    let test = s.test;
     let path = format!("{}default/{uid}.ics", home(organizer));
     assert_eq!(
         put(
             organizer.name(),
             STRONG,
-            path.clone(),
-            series_ics(organizer.name(), uid, start, old_rule, 0),
+            path,
+            series_ics(organizer.name(), uid, start, rule, 0),
         )
         .await,
         StatusCode::CREATED.as_u16(),
@@ -828,13 +844,28 @@ async fn truncate(
     );
     settle(test).await;
     sink().clear();
+}
+
+/// Truncates `organizer`'s series `uid` over `route` to `new_rule`
+/// (`new_jmap_rule` for JMAP): what key2 and OUT received from it.
+async fn truncate_series(
+    s: &Scheduling<'_>,
+    organizer: &Account,
+    uid: &str,
+    route: Route,
+    start: &str,
+    new_rule: &str,
+    new_jmap_rule: Value,
+) -> (Vec<Scope>, Vec<Scope>) {
+    let (test, pair) = (s.test, s.pair);
+    sink().clear();
     let before = inbox_ids(test, pair.key2_id).await;
     match route {
         Route::Dav => assert_eq!(
             put(
                 organizer.name(),
                 STRONG,
-                path,
+                format!("{}default/{uid}.ics", home(organizer)),
                 series_ics(organizer.name(), uid, start, new_rule, 1),
             )
             .await,
@@ -856,6 +887,30 @@ async fn truncate(
     }
     settle(test).await;
     received(s, &before).await
+}
+
+/// The registry's `maxRecurrenceExpansions`, set and reloaded.
+async fn set_max_expansions(test: &TestServer, max_recurrence_expansions: u64) {
+    let admin = test.account("admin@example.com");
+    admin
+        .registry_update_setting(
+            CalendarSettings {
+                max_recurrence_expansions,
+                ..Default::default()
+            },
+            &[Property::MaxRecurrenceExpansions],
+        )
+        .await;
+    admin.reload_settings().await;
+    assert_eq!(
+        test.server
+            .inner
+            .build_server()
+            .core
+            .groupware
+            .max_ical_instances as u64,
+        max_recurrence_expansions
+    );
 }
 
 /// External review F4 (upstream 1.2.0's rule, `write.rs` and
@@ -970,6 +1025,8 @@ async fn truncated_series_schedules(s: &Scheduling<'_>) {
         s.leaves(pair.key_id, key_uid);
     }
 
+    truncated_after_limit_lowered(s, &plain_organizer).await;
+
     settle(test).await;
     wait_for_index_queue(
         test,
@@ -980,6 +1037,115 @@ async fn truncated_series_schedules(s: &Scheduling<'_>) {
     test.account("admin@example.com")
         .destroy_account(plain_organizer)
         .await;
+}
+
+/// External review F4, second round: the old end is the stored row's
+/// (`event_range_end()`, written at save time), not a re-expansion of the old
+/// tree under today's `maxRecurrenceExpansions`. A 52-week series that
+/// started 12 weeks ago is saved under the suite's limit; the limit is then
+/// lowered to 8, below the 12 instances already past, so a re-expansion of
+/// the old tree ends in the past too; the series is truncated to end
+/// yesterday. The key organizer still schedules, over CalDAV and JMAP, and
+/// sends key2 and OUT what the ordinary organizer's identical edit sends.
+/// The limit is restored before any assertion, even after a panic.
+async fn truncated_after_limit_lowered(s: &Scheduling<'_>, plain_organizer: &Account) {
+    const UIDS: [(Route, &str, &str); 2] = [
+        (
+            Route::Dav,
+            "jmapcal-sched-limit-dav",
+            "jmapcal-sched-limit-dav-plain",
+        ),
+        (
+            Route::Jmap,
+            "jmapcal-sched-limit-jmap",
+            "jmapcal-sched-limit-jmap-plain",
+        ),
+    ];
+    const LOWERED: u64 = 8;
+    let (test, pair) = (s.test, s.pair);
+    let original = test
+        .server
+        .inner
+        .build_server()
+        .core
+        .groupware
+        .max_ical_instances as u64;
+    assert!(original > 52, "the suite's limit is {original}");
+
+    let today = chrono::Utc::now().date_naive();
+    let start = (today - chrono::Duration::weeks(12))
+        .format("%Y%m%dT100000Z")
+        .to_string();
+    let yesterday = today - chrono::Duration::days(1);
+    let new_rule = format!("FREQ=WEEKLY;UNTIL={}", yesterday.format("%Y%m%dT235959Z"));
+    let new_jmap_rule = json!({
+        "@type": "RecurrenceRule",
+        "frequency": "weekly",
+        "until": yesterday.format("%Y-%m-%dT23:59:59").to_string(),
+    });
+
+    for (_, key_uid, plain_uid) in UIDS {
+        create_series(s, &pair.key, key_uid, &start, "FREQ=WEEKLY;COUNT=52").await;
+        s.leaves(pair.key_id, key_uid);
+        create_series(
+            s,
+            plain_organizer,
+            plain_uid,
+            &start,
+            "FREQ=WEEKLY;COUNT=52",
+        )
+        .await;
+    }
+
+    set_max_expansions(test, LOWERED).await;
+    let outcome = AssertUnwindSafe(async {
+        let mut sent = Vec::new();
+        for (route, key_uid, plain_uid) in UIDS {
+            let key = truncate_series(
+                s,
+                &pair.key,
+                key_uid,
+                route,
+                &start,
+                &new_rule,
+                new_jmap_rule.clone(),
+            )
+            .await;
+            let plain = truncate_series(
+                s,
+                plain_organizer,
+                plain_uid,
+                route,
+                &start,
+                &new_rule,
+                new_jmap_rule.clone(),
+            )
+            .await;
+            sent.push((route, key, plain));
+        }
+        sent
+    })
+    .catch_unwind()
+    .await;
+    set_max_expansions(test, original).await;
+    let sent = outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+
+    // Every route is printed before any assertion, so a failure shows both.
+    for (route, key, plain) in &sent {
+        println!(
+            "truncated_after_limit_lowered {route:?}: key organizer {key:?}, ordinary {plain:?}"
+        );
+    }
+    for (route, key, plain) in sent {
+        assert!(
+            !plain.0.is_empty() && !plain.1.is_empty(),
+            "{route:?}: the ordinary organizer's truncation sent nothing: {plain:?}"
+        );
+        assert_eq!(
+            key, plain,
+            "{route:?}: with the limit lowered, key and ordinary organizers differ"
+        );
+    }
 }
 
 /// Spec 3.3: a withheld and an unreachable attendee record their statuses
