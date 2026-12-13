@@ -1741,7 +1741,10 @@ fn calendar_ids(reply: &JmapResponse) -> Vec<u32> {
 ///   the switch lists `s` as updated and `a` as destroyed, as upstream does
 ///   in either serial order.
 /// - With no stored id, a destroy of the lowest calendar `s` (the fallback
-///   default) and a selection of the next lowest `x` writes and logs `x`.
+///   default) and a selection of the next lowest calendar `next`, which the
+///   fallback names once `s` is gone, writes and logs `next`: the destroy
+///   reports that it moved the fallback (`za_reset_default`), so the no-op
+///   rule does not fire.
 async fn default_follows_the_destroy(test: &mut TestServer) {
     let (key, owner) = key_account(test, "calendars-default", user_permissions()).await;
     let key = &key;
@@ -1813,11 +1816,18 @@ async fn default_follows_the_destroy(test: &mut TestServer) {
         "{after:?}"
     );
 
-    // No stored id: the destroy of the lowest calendar moves the fallback.
+    // No stored id: the destroy of the lowest calendar moves the fallback to
+    // the next lowest, which the call selects.
     set_stored_default(test, owner, None).await;
     let before = calendar_get(key, key).await;
+    let next = calendar_ids(&before)
+        .into_iter()
+        .filter(|id| *id != s)
+        .min()
+        .unwrap();
+    let next_id = Id::from(next).to_string();
     assert_eq!(
-        is_default(&before, &s_id, &x_id),
+        is_default(&before, &s_id, &next_id),
         (json!(true), json!(false)),
         "{before:?}"
     );
@@ -1825,19 +1835,23 @@ async fn default_follows_the_destroy(test: &mut TestServer) {
     let reply = calendar_set(
         key,
         key,
-        json!({ "destroy": [&s_id], "onSuccessSetIsDefault": &x_id }),
+        json!({ "destroy": [&s_id], "onSuccessSetIsDefault": &next_id }),
     )
     .await;
     assert_eq!(reply.error_type_at(0), None, "{reply:?}");
     assert_eq!(reply.destroyed().collect::<Vec<_>>(), [&s_id], "{reply:?}");
-    assert_eq!(stored_default(test, owner).await, Some(x));
     let changes = calendar_changes(key, key, &before_state).await;
     assert_eq!(
         changed(&changes),
-        [Vec::<String>::new(), vec![x_id.clone()], vec![s_id.clone()]],
+        [
+            Vec::<String>::new(),
+            vec![next_id.clone()],
+            vec![s_id.clone()]
+        ],
         "the changes after the fallback's destroy: {changes:?}"
     );
     assert_eq!(changes.new_state(), reply.new_state(), "{changes:?}");
+    assert_eq!(stored_default(test, owner).await, Some(next));
 }
 
 /// `default`'s and `other`'s `isDefault` in `reply`, a `Calendar/get`.
