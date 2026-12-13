@@ -82,6 +82,8 @@ VACATION_SUMMARY = re.compile(
     r"^legacy vacation (?P<mode>check|apply): accounts (?P<accounts>\d+) candidates "
     r"(?P<candidates>\d+) converted (?P<converted>\d+) conflicts (?P<conflicts>\d+)$", re.M)
 QUEUE_BUDGET = 10000
+# `SearchIndex::to_u8` of the Email index (crates/store/src/write/key.rs).
+EMAIL_INDEX = 0
 INSPECTOR_FORMAT = "upgrade-store-inspector 1"
 TERMINAL_TASK = ("Retry", "Failed", "Stalled")
 DEFAULT_TIMEOUT = 4 * 60 * 60
@@ -165,6 +167,26 @@ def decode_id(text):
     for char in text:
         value = value * 32 + ID_ALPHABET.index(char)
     return value
+
+
+def encode_id(value):
+    """An integer in types::id::Id's text form (encodify's numeral, no leading zero symbol)."""
+    expect(type(value) is int and 0 <= value < 1 << 64, "an id is not a 64-bit integer")
+    digits = [ID_ALPHABET[value % 32]]
+    while value >= 32:
+        value //= 32
+        digits.append(ID_ALPHABET[value % 32])
+    return "".join(reversed(digits))
+
+
+def email_partition(account):
+    """The id of an account's Email index queue partition: `QueuePartition::to_id`
+    (crates/jmap/src/registry/mapping/index_queue.rs, the same in both releases) puts the
+    index's code (`SearchIndex::to_u8`, Email 0) above the partition's 32 bits, and the
+    Email index is partitioned by account id (`BatchBuilder::queue_document_index`)."""
+    expect(type(account) is int and 0 <= account < 1 << 32,
+           "an account id is not a 32-bit integer")
+    return encode_id((EMAIL_INDEX << 32) | account)
 
 
 # State roots, seed sealing, lane copies.
@@ -740,6 +762,42 @@ def queue_counts(call, ids, page_size):
     return {"list": found, "notFound": missing}
 
 
+def partition_reads(call, partitions):
+    """x:IndexQueueStatus/get of each partition alone, one id per request (external review F6).
+
+    The listing and the query read only the partitions' control keys, which a worker's flush
+    can clear while a batch the reindex committed after its last read is still queued
+    (`process_items`, crates/services/src/index_queue/index.rs); an explicit id is answered
+    by counting the partition's queued items, so it is `notFound` only when none is queued and
+    no status is stored. One id per request keeps each count within the server's budget.
+    """
+    expect(isinstance(partitions, (list, tuple)) and partitions,
+           "no partition to read directly")
+    found, missing = [], []
+    for partition_id in partitions:
+        result = answered(*call("x:IndexQueueStatus/get", {"ids": [partition_id]}),
+                          "x:IndexQueueStatus/get")
+        entries = [queue_entry(entry, [partition_id]) for entry in result.get("list") or []]
+        absent = result.get("notFound") or []
+        expect(isinstance(absent, list) and len(entries) + len(absent) == 1
+               and {e["id"] for e in entries} | set(absent) == {partition_id},
+               f"x:IndexQueueStatus/get did not answer partition {partition_id} alone")
+        found.extend(entries)
+        missing.extend(absent)
+    return {"list": found, "notFound": missing}
+
+
+def queue_left(entries):
+    """The listed partitions' counts and statuses; a failed partition fails."""
+    for entry in entries:
+        if entry["status"].get("@type") == "Failed":
+            raise GateError(f"index partition {entry['id']} of account "
+                            f"{entry.get('partition')} failed: {dump(entry)}")
+    return [{"id": e["id"], "partition": e.get("partition"),
+             "queuedUpdates": e["queuedUpdates"], "queuedDeletions": e["queuedDeletions"],
+             "status": e["status"].get("@type")} for e in entries]
+
+
 def queue_ids(call, page_size, limit=100000):
     """Every id of the Email index queue, paged by position until a short page."""
     ids, position = [], 0
@@ -757,12 +815,15 @@ def queue_ids(call, page_size, limit=100000):
         position += len(page)
 
 
-def drain_index_queue(call, page_size, bound_rounds, bound_seconds, sleep=time.sleep,
-                      clock=time.monotonic):
-    """Page the Email index queue until a round collects no ids; a failed partition fails.
+def drain_index_queue(call, partitions, page_size, bound_rounds, bound_seconds,
+                      sleep=time.sleep, clock=time.monotonic):
+    """Page the Email index queue until a round collects no ids and a direct read of each of
+    `partitions` (the reindexed accounts' Email partitions) answers `notFound`; a failed
+    partition fails.
 
     Every round reads every page and every listed status; any id left (running, queued,
-    changed or gone between query and get) is another round, up to the bounds.
+    changed or gone between query and get), or a partition the direct reads still find, is
+    another round, up to the bounds.
     """
     started = clock()
     transcript = []
@@ -771,16 +832,19 @@ def drain_index_queue(call, page_size, bound_rounds, bound_seconds, sleep=time.s
         rounds += 1
         ids = queue_ids(call, page_size)
         if not ids:
-            transcript.append({"round": rounds, "ids": []})
-            return {"rounds": rounds, "transcript": transcript}
+            direct = partition_reads(call, partitions)
+            left = queue_left(direct["list"])
+            transcript.append({"round": rounds, "ids": [], "direct": len(partitions),
+                               "left": left})
+            if not left:
+                return {"rounds": rounds, "transcript": transcript}
+            expect(rounds < bound_rounds and clock() - started < bound_seconds,
+                   f"the Email index queue did not drain in {rounds} rounds; the last round "
+                   f"listed no partition, but the direct reads found {dump(left)}")
+            sleep(1)
+            continue
         counts = queue_counts(call, ids, page_size)
-        for entry in counts["list"]:
-            if entry["status"].get("@type") == "Failed":
-                raise GateError(f"index partition {entry['id']} of account "
-                                f"{entry.get('partition')} failed: {dump(entry)}")
-        left = [{"id": e["id"], "partition": e.get("partition"),
-                 "queuedUpdates": e["queuedUpdates"], "queuedDeletions": e["queuedDeletions"],
-                 "status": e["status"].get("@type")} for e in counts["list"]]
+        left = queue_left(counts["list"])
         transcript.append({"round": rounds, "ids": ids, "left": left,
                            "notFound": counts["notFound"]})
         expect(rounds < bound_rounds and clock() - started < bound_seconds,
@@ -789,8 +853,9 @@ def drain_index_queue(call, page_size, bound_rounds, bound_seconds, sleep=time.s
         sleep(1)
 
 
-def final_total_check(call):
-    """A fresh calculateTotal query must answer an integer total 0 and no ids."""
+def final_total_check(call, partitions):
+    """A fresh calculateTotal query must answer an integer total 0 and no ids, and a direct
+    read of each of `partitions` must answer `notFound` (external review F6)."""
     result = answered(*call("x:IndexQueueStatus/query", {
         "filter": {"index": "email"}, "sort": [{"property": "id"}], "calculateTotal": True}),
         "x:IndexQueueStatus/query")
@@ -800,6 +865,25 @@ def final_total_check(call):
     expect(isinstance(ids, list), "the final index queue query returned no ids")
     expect(total == 0 and not ids,
            f"the final index queue query answered total {total} with {len(ids)} ids")
+    found = partition_reads(call, partitions)["list"]
+    expect(not found, "after the final index queue query answered total 0, the direct reads "
+           f"found {dump(queue_left(found))}")
+
+
+def server_call(server):
+    """A server's admin JMAP call in the registry checkers' form: (method name, result)."""
+    return lambda method, arguments: (method, server.jmap(method, arguments))
+
+
+def account_partitions(server):
+    """The Email partition of every account the server lists."""
+    accounts = server.objects("Account")
+    expect(accounts, "the server lists no account")
+    return sorted({email_partition(decode_id(account["id"])) for account in accounts})
+
+
+def target_partitions(record, targets):
+    return [email_partition(account_record(record, target)["number"]) for target in targets]
 
 
 FIXTURE = {
@@ -856,11 +940,12 @@ def verdict(record, failed):
     return 0, "PASSED"
 
 
-def quiesced(queued, indexes, tasks, now):
-    """No queued message, no index work, no task due now; a failed task fails."""
-    expect(isinstance(queued, list) and isinstance(indexes, list) and isinstance(tasks, list),
-           "a quiescence listing is malformed")
-    quiet = not queued
+def quiesced(queued, indexes, tasks, now, direct=()):
+    """No queued message, no index work, no task due now; a failed task fails. `direct` holds
+    the partitions an explicit read still found (external review F6): each is index work."""
+    expect(isinstance(queued, list) and isinstance(indexes, list) and isinstance(tasks, list)
+           and isinstance(direct, (list, tuple)), "a quiescence listing is malformed")
+    quiet = not queued and not queue_left(direct)
     for entry in indexes:
         expect(entry.get("status", {}).get("@type") != "Failed",
                f"index partition {entry.get('id')} failed: {dump(entry)}")
@@ -1573,11 +1658,13 @@ class Run:
 
     def quiesce(self, server, bound=300):
         deadline = time.monotonic() + bound
+        partitions = account_partitions(server)
         while True:
             queued = server.jmap("x:QueuedMessage/query", {}).get("ids")
             indexes = server.objects("IndexQueueStatus")
+            direct = partition_reads(server_call(server), partitions)["list"]
             tasks = server.objects("Task")
-            if quiesced(queued, indexes, tasks, rfc3339(utcnow())):
+            if quiesced(queued, indexes, tasks, rfc3339(utcnow()), direct):
                 later = sorted(task.get("@type", "?") for task in tasks)
                 self.log("quiesced: no queued message, no index work, no task due"
                          + (f"; scheduled later: {', '.join(later)}" if later else ""))
@@ -1934,13 +2021,14 @@ def reindex(lane, targets):
     lane.log(f"{lane.name}: every reindex task seen pending before its due time")
     polls = wait_retired(call, tasks, lane.args.task_bound)
     lane.log(f"{lane.name}: every reindex task retired after {polls} polls")
-    drained = drain_index_queue(call, lane.args.page_size, lane.args.drain_rounds,
+    partitions = target_partitions(lane.record, targets)
+    drained = drain_index_queue(call, partitions, lane.args.page_size, lane.args.drain_rounds,
                                 lane.args.drain_bound)
     lane.run.evidence.note(f"{lane.name}: queue drain", page_size=lane.args.page_size,
                            rounds=drained["rounds"], transcript=drained["transcript"])
     lane.log(f"{lane.name}: Email index queue drained in {drained['rounds']} rounds "
              f"(P = {lane.args.page_size})")
-    final_total_check(call)
+    final_total_check(call, partitions)
     lane.log(f"{lane.name}: final calculateTotal query answered total 0")
     return tasks
 
@@ -3432,9 +3520,13 @@ def lane_matrix(lane):
     # scans read what the server wrote for them (review A5).
     run.step(f"{lane.name}: quiesce after the matrix", run.quiesce, lane.server)
     call = lane.registry("matrix-drain")
-    drained = drain_index_queue(call, lane.args.page_size, lane.args.drain_rounds,
+    # The reindexed accounts' partitions and the matrix's own accounts': every listed account.
+    partitions = account_partitions(lane.server)
+    expect(set(target_partitions(lane.record, (O1, *KEY_ACCOUNTS, *PRODUCTION_ACCOUNTS)))
+           <= set(partitions), f"{lane.name}: a reindexed account is not listed")
+    drained = drain_index_queue(call, partitions, lane.args.page_size, lane.args.drain_rounds,
                                 lane.args.drain_bound)
-    final_total_check(call)
+    final_total_check(call, partitions)
     lane.log(f"{lane.name}: quiesced after the matrix; Email index queue drained in "
              f"{drained['rounds']} rounds; final calculateTotal query answered total 0")
     lane.stop()

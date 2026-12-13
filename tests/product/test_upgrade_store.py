@@ -117,10 +117,10 @@ def page_one_only(call, page_size):
 
 
 class QueuePagerTests(unittest.TestCase):
-    def drain(self, script, page_size=1, rounds=50, seconds=600):
+    def drain(self, script, page_size=1, rounds=50, seconds=600, partitions=("p1",)):
         clock = Clock()
-        return upgrade_store.drain_index_queue(script, page_size, rounds, seconds,
-                                               sleep=clock.sleep, clock=clock)
+        return upgrade_store.drain_index_queue(script, list(partitions), page_size, rounds,
+                                               seconds, sleep=clock.sleep, clock=clock)
 
     def test_failed_partition_beyond_page_one(self):
         statuses = {"p1": partition(1), "p2": partition(2, failed=True)}
@@ -181,6 +181,65 @@ class QueuePagerTests(unittest.TestCase):
         with self.assertRaises(GateError):
             upgrade_store.queue_counts(script, ["p1"], 2)
 
+    # External review F6: the listing reads only control keys, which a worker's flush can clear
+    # while a later batch of the same partition is still queued. After an empty listing every
+    # reindexed account's partition is read directly, one id per request.
+    def test_an_empty_listing_with_a_queued_partition_does_not_finish(self):
+        pages = [[], [], []]
+        statuses = [{"p2": partition(2, updates=3)}, {"p2": partition(2, updates=1)}, {}]
+        script = Script(queue(pages, statuses), limit=60)
+        result = self.drain(script, partitions=("p1", "p2"))
+        self.assertEqual(result["rounds"], 3)
+        self.assertEqual([entry.get("left") for entry in result["transcript"]],
+                         [[{"id": "p2", "partition": 2, "queuedUpdates": 3,
+                            "queuedDeletions": 0, "status": "Running"}],
+                          [{"id": "p2", "partition": 2, "queuedUpdates": 1,
+                            "queuedDeletions": 0, "status": "Running"}], []])
+        gets = [call[1]["ids"] for call in script.calls if call[0] == "x:IndexQueueStatus/get"]
+        self.assertEqual(gets, [["p1"], ["p2"]] * 3)
+        self.assertEqual(result["transcript"][-1]["ids"], [])
+        # The control: the drain before this fix returned at the first empty listing.
+        self.assertEqual(script.calls[0][0], "x:IndexQueueStatus/query")
+
+    def test_a_partition_queued_under_an_empty_listing_fails_at_the_bound(self):
+        script = Script(queue([[]], [{"p1": partition(1, deletions=2)}]), limit=400)
+        with self.assertRaises(GateError) as caught:
+            self.drain(script, rounds=5)
+        self.assertIn("direct reads found", str(caught.exception))
+        self.assertIn("p1", str(caught.exception))
+
+    def test_a_failed_partition_under_an_empty_listing_fails(self):
+        script = Script(queue([[]], [{"p1": partition(1, failed=True)}]), limit=20)
+        with self.assertRaises(GateError) as caught:
+            self.drain(script)
+        self.assertIn("p1", str(caught.exception))
+
+    def test_a_direct_read_must_answer_its_id_alone(self):
+        for reply in ({"list": [], "notFound": []},
+                      {"list": [partition(1)], "notFound": ["p1"]},
+                      {"list": [], "notFound": ["p9"]},
+                      {"list": [partition(9)], "notFound": []}):
+            def handler(method, arguments, count, reply=reply):
+                if method == "x:IndexQueueStatus/query":
+                    return method, {"ids": []}
+                return method, reply
+            with self.subTest(reply=reply), self.assertRaises(GateError):
+                self.drain(Script(handler, limit=10))
+        with self.assertRaises(GateError):
+            self.drain(Script(queue([[]], [{}]), limit=10), partitions=())
+
+    def test_partition_ids_are_the_accounts_ids(self):
+        # QueuePartition::to_id with the Email index's code 0: the account id's own text.
+        for number in (0, 1, 4, 31, 32, 1023, 1 << 31, (1 << 32) - 1):
+            with self.subTest(number=number):
+                text = upgrade_store.email_partition(number)
+                self.assertEqual(upgrade_store.decode_id(text), number)
+        self.assertEqual(upgrade_store.email_partition(4), "e")
+        self.assertEqual(upgrade_store.email_partition(32), "ba")
+        for bad in (-1, 1 << 32, "4", None):
+            with self.subTest(bad=bad), self.assertRaises(GateError):
+                upgrade_store.email_partition(bad)
+
     def test_method_errors_fail(self):
         for kind in ("unsupportedSort", "invalidArguments"):
             script = Script(lambda method, arguments, count, kind=kind: (
@@ -198,10 +257,28 @@ class QueuePagerTests(unittest.TestCase):
 
 
 class FinalTotalTests(unittest.TestCase):
-    def check(self, reply, name="x:IndexQueueStatus/query"):
-        script = Script(lambda method, arguments, count: (name, reply), limit=3)
-        upgrade_store.final_total_check(script)
+    def check(self, reply, name="x:IndexQueueStatus/query", direct=None):
+        direct = direct or {}
+
+        def handler(method, arguments, count):
+            if method == "x:IndexQueueStatus/get":
+                (partition_id,) = arguments["ids"]
+                if partition_id in direct:
+                    return method, {"list": [direct[partition_id]], "notFound": []}
+                return method, {"list": [], "notFound": [partition_id]}
+            return name, reply
+        script = Script(handler, limit=5)
+        upgrade_store.final_total_check(script, ["p1", "p2"])
         return script
+
+    def test_a_queued_partition_under_total_zero_fails(self):
+        # External review F6: total 0 from the control keys, the items still queued.
+        for entry in (partition(2, updates=1), partition(2, deletions=4),
+                      partition(2, failed=True)):
+            with self.subTest(entry=entry), self.assertRaises(GateError):
+                self.check({"ids": [], "total": 0}, direct={"p2": entry})
+        script = self.check({"ids": [], "total": 0})
+        self.assertEqual([call[1].get("ids") for call in script.calls[1:]], [["p1"], ["p2"]])
 
     def test_total_zero_and_no_ids_passes(self):
         script = self.check({"ids": [], "total": 0})
@@ -610,6 +687,14 @@ class QuiesceTests(unittest.TestCase):
                                        ([], [], [{"@type": "MergeThreads"}])):
             with self.subTest(queued=queued, indexes=indexes, tasks=tasks):
                 self.assertFalse(upgrade_store.quiesced(queued, indexes, tasks, self.NOW))
+
+    def test_a_partition_found_directly_is_not_quiet(self):
+        # External review F6: the listing is empty, the explicit read still finds work.
+        self.assertFalse(upgrade_store.quiesced([], [], [], self.NOW,
+                                                [partition(1, updates=1)]))
+        with self.assertRaises(GateError):
+            upgrade_store.quiesced([], [], [], self.NOW, [partition(1, failed=True)])
+        self.assertTrue(upgrade_store.quiesced([], [], [], self.NOW, []))
 
     def test_failed_work_fails(self):
         for indexes, tasks in (([partition(1, failed=True)], []),
