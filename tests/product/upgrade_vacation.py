@@ -283,6 +283,41 @@ def lmtp_deliver(port, sender, recipient, subject):
     expect(not refused, "LMTP refused a vacation fixture recipient")
 
 
+LITERAL = re.compile(r"\{([0-9]{1,9})\+?\}")
+LISTED = re.compile(r'"((?:[^"\\]|\\.)*)"( ACTIVE)?')
+
+
+def read_literal(conn, what):
+    """A `{n}` line and the n bytes after it, from a `LineConn`, as text."""
+    head = conn.line()
+    match = LITERAL.fullmatch(head) if isinstance(head, str) else None
+    expect(match is not None, f"{what} was refused")
+    size = int(match.group(1))
+    while len(conn.buffer) < size:
+        expect(conn.fill(15) is True, f"{what}: the connection ended before the script")
+    data, conn.buffer = conn.buffer[:size], conn.buffer[size:]
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise GateError(f"{what}: the script is not UTF-8") from None
+
+
+def script_entry(line, label):
+    """One LISTSCRIPTS line: (name, active). Quoted names only (no literal names)."""
+    match = LISTED.fullmatch(line)
+    expect(match is not None, f"{label}: LISTSCRIPTS answered an unexpected line")
+    return re.sub(r"\\(.)", r"\1", match.group(1)), match.group(2) is not None
+
+
+def includes_name(source, name):
+    """Whether a script's `include` command names `name`, in any case (the runbook's step 3:
+    no script still includes `managed`). The include's argument is a quoted string; the
+    fixture's scripts carry no comments or multi-line strings."""
+    return any(argument[1:-1].lower() == name.lower()
+               for command in re.findall(r"(?im)^\s*include\b([^;]*);", source)
+               for argument in re.findall(r'"(?:[^"\\]|\\.)*"', command))
+
+
 class SieveSession:
     """A ManageSieve session over implicit TLS, authenticated with PLAIN."""
 
@@ -309,6 +344,30 @@ class SieveSession:
 
     def activate(self, name):
         self.command(f'SETACTIVE "{name}"', f"SETACTIVE {name}")
+
+    def get(self, name):
+        """GETSCRIPT: the script's source (RFC 5804 2.9, a literal and then OK)."""
+        self.conn.send(f'GETSCRIPT "{name}"\r\n')
+        source = read_literal(self.conn, f"{self.label}: GETSCRIPT {name}")
+        answer = self.conn.until(["OK", "NO", "BYE"], self.label)
+        expect(answer.startswith("OK"), f"{self.label}: GETSCRIPT {name} was refused")
+        return source
+
+    def scripts(self):
+        """LISTSCRIPTS: [(name, active)] (RFC 5804 2.7)."""
+        self.conn.send("LISTSCRIPTS\r\n")
+        listed = []
+        while True:
+            line = self.conn.line()
+            expect(isinstance(line, str),
+                   f"{self.label}: the connection ended or went quiet in LISTSCRIPTS")
+            if line.startswith(("OK", "NO", "BYE")):
+                expect(line.startswith("OK"), f"{self.label}: LISTSCRIPTS was refused")
+                return listed
+            listed.append(script_entry(line, self.label))
+
+    def delete(self, name):
+        self.command(f'DELETESCRIPT "{name}"', f"DELETESCRIPT {name}")
 
     def close(self):
         try:

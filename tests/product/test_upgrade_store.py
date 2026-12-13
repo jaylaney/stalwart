@@ -1591,6 +1591,109 @@ class NegativeSeedTests(unittest.TestCase):
             upgrade_vacation.negative_verdict(summary, changed, expected, state, state)
 
 
+def buffered_conn(data):
+    """A `LineConn` reading `data` and then the peer's close, with no socket."""
+    conn = object.__new__(upgrade_matrix.LineConn)
+    conn.buffer, conn.closed = data, True
+    return conn
+
+
+class FakeSieve:
+    """A ManageSieve session over a dict of scripts, recording each call in `calls`."""
+
+    def __init__(self, calls, scripts, active, stale=False):
+        self.calls, self.scripts_, self.active, self.stale = calls, scripts, active, stale
+
+    def get(self, name):
+        self.calls.append(("GETSCRIPT", name))
+        return self.scripts_[name]
+
+    def put(self, name, source):
+        self.calls.append(("PUTSCRIPT", name))
+        if name == "main" and self.stale:
+            source += upgrade_store.INCLUDE_SCRIPT.format(name="managed")
+        self.scripts_[name] = source
+
+    def scripts(self):
+        self.calls.append(("LISTSCRIPTS",))
+        return [(name, name == self.active) for name in self.scripts_]
+
+    def delete(self, name):
+        self.calls.append(("DELETESCRIPT", name))
+        del self.scripts_[name]
+
+    def close(self):
+        self.calls.append(("LOGOUT",))
+
+
+class ReservedRemedyTests(unittest.TestCase):
+    """External review S4: the negative lane resolves `reserved_name` by CHANGELOG-fork.md's
+    copy-first procedure: copy, re-point the include, verify, delete the old script last."""
+
+    def remedy(self, calls, stale=False, filed=1):
+        name, mailbox, word = upgrade_store.RESERVED_FILING["n-reserved"]
+        scripts = {name: upgrade_store.FILING_SCRIPT.format(word=word, mailbox=mailbox),
+                   "main": upgrade_store.INCLUDE_SCRIPT.format(name="managed")}
+        session = FakeSieve(calls, scripts, "main", stale)
+        totals = iter([4, 4 + filed])
+        run = type("Run", (), {"negative": {
+            "record": {"vacation": {"ports": {"managesieve": 1, "lmtp": 2}}},
+            "mailboxes": {"n-reserved": "box"}}})()
+        with patch.object(upgrade_vacation, "SieveSession", lambda *_: session), \
+                patch.object(upgrade_store, "mailbox_total", lambda *_: next(totals)), \
+                patch.object(upgrade_store, "deliver",
+                             lambda *_: calls.append(("DELIVER",))):
+            upgrade_store.rename_reserved(run, None, None, {"n-reserved": ("u", "p")},
+                                          "n-reserved")
+        return name, scripts
+
+    def test_the_steps_run_in_the_runbooks_order(self):
+        calls = []
+        name, scripts = self.remedy(calls)
+        remedy = upgrade_store.RESERVED_REMEDY
+        steps = [call for call in calls if call[0] != "GETSCRIPT" or call[1] == name][:4]
+        self.assertEqual(steps, [("GETSCRIPT", name), ("PUTSCRIPT", remedy),
+                                 ("PUTSCRIPT", "main"), ("LISTSCRIPTS",)])
+        self.assertLess(calls.index(("DELIVER",)), calls.index(("DELETESCRIPT", name)))
+        self.assertNotIn(("RENAMESCRIPT", name), calls)
+        self.assertEqual(sorted(scripts), sorted(["main", remedy]))
+        self.assertTrue(upgrade_vacation.includes_name(scripts["main"], remedy))
+
+    def test_a_stale_include_or_an_unfiled_message_deletes_nothing(self):
+        for stale, filed in ((True, 1), (False, 0)):
+            calls = []
+            with self.assertRaises(GateError):
+                self.remedy(calls, stale=stale, filed=filed)
+            self.assertFalse([call for call in calls if call[0] == "DELETESCRIPT"], calls)
+            self.assertEqual(calls[-1], ("LOGOUT",))
+
+    def test_getscript_reads_the_literal(self):
+        conn = buffered_conn("{7}\r\nkeep;\u00e9\r\nOK\r\n".encode())
+        self.assertEqual(upgrade_vacation.read_literal(conn, "get"), "keep;\u00e9")
+        self.assertEqual(conn.until(["OK"], "get"), "OK")
+        for data in (b'NO "no such script"\r\n', b"{9}\r\nkeep;\r\n",
+                     b"{6}\r\nkeep;\xc3\r\nOK\r\n"):
+            with self.assertRaises(GateError):
+                upgrade_vacation.read_literal(buffered_conn(data), "get")
+
+    def test_listscripts_lines(self):
+        self.assertEqual(upgrade_vacation.script_entry('"main" ACTIVE', "l"), ("main", True))
+        self.assertEqual(upgrade_vacation.script_entry('"a\\"b"', "l"), ('a"b', False))
+        with self.assertRaises(GateError):
+            upgrade_vacation.script_entry("{4}", "l")
+
+    def test_includes_name(self):
+        include = upgrade_store.INCLUDE_SCRIPT
+        self.assertTrue(upgrade_vacation.includes_name(include.format(name="managed"),
+                                                       "managed"))
+        self.assertTrue(upgrade_vacation.includes_name(include.format(name="MaNaGeD"),
+                                                       "managed"))
+        self.assertFalse(upgrade_vacation.includes_name(include.format(name="filing-rules"),
+                                                        "managed"))
+        self.assertFalse(upgrade_vacation.includes_name(
+            upgrade_store.FILING_SCRIPT.format(word="managed", mailbox="managed"), "managed"))
+
+
 def rollback_case():
     expected = {"logins": ["o1@upgrade-store.test", "k1@upgrade-store.test"],
                 "mail": {"o1": ["a", "b"]}, "keyed": {"k1": "c"}, "calendar": {"uid": "u1"},

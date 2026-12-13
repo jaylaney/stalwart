@@ -3595,8 +3595,11 @@ NEGATIVE_ACCOUNTS = {"n-include-managed": (False, False), "n-edited": (False, Fa
 NEGATIVE_CONFLICTS = {"n-include-managed": "reserved_name", "n-edited": "repurposed",
                       "n-key-included": "included_legacy", "n-reserved": "reserved_name"}
 # The accounts that file through an include of their user script named `managed`: label ->
-# (the script's name, the filing mailbox, the subject word it files on). The remedy renames
-# the script to `RESERVED_REMEDY` and updates the include under the writer.
+# (the script's name, the filing mailbox, the subject word it files on). The remedy, under the
+# writer, follows CHANGELOG-fork.md's copy-first procedure (`rename_reserved`): a copy named
+# `RESERVED_REMEDY`, the include re-pointed, a verification, and the old script deleted last.
+# Each account holds at most three scripts against the writer's default limit of 100, so the
+# copy's and the include's `PUTSCRIPT` both have a free slot.
 RESERVED_FILING = {"n-include-managed": ("managed", "ManagedInclude", "managed-me"),
                    "n-reserved": ("MaNaGeD", "ReservedInclude", "reserved-me")}
 RESERVED_REMEDY = "filing-rules"
@@ -3781,6 +3784,48 @@ def put_scripts(port, auth, label, scripts, active=None, rename=None):
             session.put(name, source)
         if active is not None:
             session.activate(active)
+    finally:
+        session.close()
+
+
+def rename_reserved(run, server, mail, users, label):
+    """The `reserved_name` remedy of CHANGELOG-fork.md (vacation step 2), on the writer while
+    it serves, with the protocol calls the runbook names: 1. `GETSCRIPT` the script and
+    `PUTSCRIPT` its text as `RESERVED_REMEDY`; 2. `PUTSCRIPT main`, re-pointing the include;
+    3. read every script back (`LISTSCRIPTS`, `GETSCRIPT`), none still including `managed`
+    in any case, and deliver a message the rule files, which must land in its mailbox; 4. only
+    then `DELETESCRIPT` the old script, which is not the active one."""
+    name, mailbox, word = RESERVED_FILING[label]
+    ports = run.negative["record"]["vacation"]["ports"]
+    box = run.negative["mailboxes"][label]
+    session = upgrade_vacation.SieveSession(ports["managesieve"], *users[label],
+                                            f"{label} ManageSieve")
+    try:
+        source = session.get(name)
+        session.put(RESERVED_REMEDY, source)
+        session.put("main", INCLUDE_SCRIPT.format(name=RESERVED_REMEDY))
+        listed = dict(session.scripts())
+        expect(RESERVED_REMEDY in listed and name in listed and listed.get("main") is True,
+               f"{label}: the scripts after the copy are not the old script, its copy and the "
+               "active main")
+        expect(session.get(RESERVED_REMEDY) == source,
+               f"{label}: the copy does not read back as the old script's text")
+        stale = [script for script in listed
+                 if upgrade_vacation.includes_name(session.get(script), "managed")]
+        expect(not stale, f"{label}: {len(stale)} scripts still include `managed`")
+        before = mailbox_total(mail, label, box)
+        deliver(run, server, ports["lmtp"], users, label, OTHER_SENDER,
+                f"Negative copied {word}")
+        after = mailbox_total(mail, label, box)
+        expect(after == before + 1,
+               f"{label}: the copied filing rule did not file a message under the writer "
+               f"({before} then {after} in {mailbox})")
+        expect(listed[name] is False, f"{label}: the script to delete is the active one")
+        session.delete(name)
+        remaining = dict(session.scripts())
+        expect(name not in remaining and remaining.get("main") is True
+               and RESERVED_REMEDY in remaining,
+               f"{label}: the scripts after the delete are not the copy and the active main")
     finally:
         session.close()
 
@@ -4331,12 +4376,11 @@ def lane_negative(lane):
             mail = Mail(writer, users, record, run.evidence)
             mail.step = lane.name
             port = record["vacation"]["ports"]["managesieve"]
-            # `reserved_name`: rename the user script and update the include, so the filing
-            # rule keeps running (CHANGELOG-fork.md, the remedy table).
-            for label, (name, _, _) in RESERVED_FILING.items():
-                put_scripts(port, users[label], label,
-                            [("main", INCLUDE_SCRIPT.format(name=RESERVED_REMEDY))],
-                            rename=(name, RESERVED_REMEDY))
+            # `reserved_name`: copy the user script, re-point the include, verify, delete the
+            # old script last, so the filing rule runs at every moment (CHANGELOG-fork.md,
+            # "Resolving `reserved_name` while filing keeps working").
+            for label in RESERVED_FILING:
+                rename_reserved(run, writer, mail, users, label)
             put_scripts(port, users["n-key-included"], "n-key-included",
                         [("main", "keep;\r\n")])
             edited = [script for script in negative["scripts"]["n-edited"]
@@ -4354,8 +4398,10 @@ def lane_negative(lane):
             writer.close()
             run.servers.remove(writer)
         lane.log(f"{lane.name}: remedies under the writer: the user scripts named `managed` "
-                 "renamed and their includes updated, the include of the legacy script removed "
-                 "(ManageSieve), the renamed and edited legacy script destroyed "
+                 f"copied to `{RESERVED_REMEDY}`, their includes re-pointed, verified (no "
+                 "script includes `managed`, a delivered message filed through the copy) and "
+                 "the old scripts deleted last (ManageSieve), the include of the legacy script "
+                 "removed (ManageSieve), the renamed and edited legacy script destroyed "
                  "(SieveScript/set destroy)")
         status, summary, conflicts, _ = conversion_on_copy(
             lane, fixed, "check", f"{lane.name}-recheck", record, negative["admin"])
