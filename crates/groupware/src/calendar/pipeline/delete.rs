@@ -397,9 +397,13 @@ pub async fn za_delete_calendar(
     // PR #90 review C4617611521: the calendar and every event are deleted in
     // one transaction, or nothing is (the per-event commit points become
     // no-ops).
+    // External review S1: set by the default reset in the delete's own
+    // transaction, so `Calendar/set` knows whether this delete moved the
+    // account's effective default calendar.
+    let moved_default = Arc::new(AtomicBool::new(false));
     let fence = fenced.then(|| {
         batch.za_one_transaction();
-        ZaChildFence::new(token, calendar_id, &children)
+        ZaChildFence::new(token, calendar_id, &children, moved_default.clone())
     });
     let built = DestroyArchive(
         target
@@ -440,7 +444,8 @@ pub async fn za_delete_calendar(
             return Err(ZaPipelineError::Busy(ZaBusy::CalendarChanged));
         }
         // The default calendar id is reset by the fence's merge operation
-        // (`ZaChildFence::assert_in`), in the same transaction.
+        // (`ZaChildFence::assert_in`, `za_reset_default`), in the same
+        // transaction.
         // A cap on the size of the one transaction, by the builder's own
         // count (which leaves out assertions and the change-log record),
         // checked before the fan-out so a refusal sends no cancellation.
@@ -450,15 +455,21 @@ pub async fn za_delete_calendar(
             return Err(ZaPipelineError::CalendarTooLarge);
         }
     } else {
-        // Reset default calendar id
+        // Reset default calendar id (upstream's `clear_if_equals`, with the
+        // moved flag). Without the fence the lowest calendar is the
+        // snapshot's, read before the commit.
+        let is_lowest = resources.document_ids(true).min() == Some(calendar_id);
+        let moved = moved_default.clone();
         batch
             .with_account_id(owner_id)
             .with_collection(Collection::Principal)
             .with_document(0)
-            .clear_if_equals(PrincipalField::DefaultCalendarId, calendar_id);
+            .merge_fnc(PrincipalField::DefaultCalendarId, move |_, bytes| {
+                za_reset_default(bytes, calendar_id, is_lowest, &moved)
+            });
     }
 
-    za_commit_delete(
+    let mut deleted = za_commit_delete(
         server,
         keys,
         roles,
@@ -469,7 +480,31 @@ pub async fn za_delete_calendar(
         target.deleted_grantees,
         fence,
     )
-    .await
+    .await?;
+    deleted.moved_default = moved_default.load(Ordering::Relaxed);
+    Ok(deleted)
+}
+
+/// Upstream's reset of the default calendar id on a calendar delete
+/// (`clear_if_equals`): the stored id is removed when it names
+/// `calendar_id`. External review S1: `moved` records, for the attempt that
+/// commits (a store that retries its transaction runs this again and the
+/// last run stands), whether the delete removed the effective default: the
+/// stored id named the calendar, or no id was stored and the calendar was
+/// the lowest, which `Calendar/get` then names.
+fn za_reset_default(
+    bytes: Option<&[u8]>,
+    calendar_id: u32,
+    is_lowest: bool,
+    moved: &AtomicBool,
+) -> trc::Result<MergeResult> {
+    let (result, was_default) = match bytes {
+        Some(bytes) if u32::deserialize(bytes)? == calendar_id => (MergeResult::Delete, true),
+        Some(_) => (MergeResult::Skip, false),
+        None => (MergeResult::Skip, is_lowest),
+    };
+    moved.store(was_default, Ordering::Relaxed);
+    Ok(result)
 }
 
 /// PR #90 second review C4633314503: every event document with a name under
@@ -522,6 +557,8 @@ struct ZaChildFence<'x> {
     calendar_id: u32,
     children: Vec<u32>,
     lost: Arc<AtomicBool>,
+    /// External review S1: whether the committed delete moved the default.
+    moved_default: Arc<AtomicBool>,
 }
 
 impl<'x> ZaChildFence<'x> {
@@ -538,7 +575,12 @@ impl<'x> ZaChildFence<'x> {
         Self::operation_class().key_len_hint()
     }
 
-    fn new(token: &'x AccessToken, calendar_id: u32, children: &[u32]) -> Self {
+    fn new(
+        token: &'x AccessToken,
+        calendar_id: u32,
+        children: &[u32],
+        moved_default: Arc<AtomicBool>,
+    ) -> Self {
         let mut children = children.to_vec();
         children.sort_unstable();
         children.dedup();
@@ -547,12 +589,19 @@ impl<'x> ZaChildFence<'x> {
             calendar_id,
             children,
             lost: Arc::new(AtomicBool::new(false)),
+            moved_default,
         }
     }
 
     /// The counter's value once the child list is checked against a snapshot
-    /// that holds every change up to it; `Busy` when the lists differ.
-    async fn current(&self, server: &Server, owner_id: u32) -> Result<u64, ZaPipelineError> {
+    /// that holds every change up to it, with that snapshot's lowest calendar
+    /// id (the fallback default, external review S1); `Busy` when the lists
+    /// differ.
+    async fn current(
+        &self,
+        server: &Server,
+        owner_id: u32,
+    ) -> Result<(u64, Option<u32>), ZaPipelineError> {
         let counter = server
             .store()
             .get_counter(ValueKey {
@@ -577,14 +626,17 @@ impl<'x> ZaChildFence<'x> {
         if za_calendar_members(&resources, self.calendar_id) != self.children {
             return Err(ZaPipelineError::Busy(ZaBusy::CalendarChanged));
         }
-        Ok(tip)
+        Ok((tip, resources.document_ids(true).min()))
     }
 
     /// The merge operation on the account's default calendar id: it fails
     /// the commit unless the batch's Calendar change id is `tip + 1`, and
-    /// otherwise clears the id when it names the deleted calendar.
-    fn assert_in(&self, owner_id: u32, tip: u64, batch: &mut BatchBuilder) {
+    /// otherwise clears the id when it names the deleted calendar
+    /// (`za_reset_default`, with `lowest` read at `tip`: the fence keeps it
+    /// current at the commit).
+    fn assert_in(&self, owner_id: u32, tip: u64, lowest: Option<u32>, batch: &mut BatchBuilder) {
         let (calendar_id, lost) = (self.calendar_id, self.lost.clone());
+        let (is_lowest, moved) = (lowest == Some(calendar_id), self.moved_default.clone());
         let expected = tip + 1;
         batch
             .with_account_id(owner_id)
@@ -595,12 +647,7 @@ impl<'x> ZaChildFence<'x> {
                     lost.store(true, Ordering::Relaxed);
                     return Err(trc::StoreEvent::AssertValueFailed.into_err());
                 }
-                match bytes {
-                    Some(bytes) if u32::deserialize(bytes)? == calendar_id => {
-                        Ok(MergeResult::Delete)
-                    }
-                    _ => Ok(MergeResult::Skip),
-                }
+                za_reset_default(bytes, calendar_id, is_lowest, &moved)
             });
     }
 
@@ -697,7 +744,7 @@ where
     // immediately before the commit, and its change-id fence.
     if let Some(fence) = &fence {
         match fence.current(server, owner_id).await {
-            Ok(tip) => fence.assert_in(owner_id, tip, &mut batch),
+            Ok((tip, lowest)) => fence.assert_in(owner_id, tip, lowest, &mut batch),
             Err(error) => {
                 za_mail.dropped();
                 return Err(error);
@@ -763,5 +810,6 @@ where
         change_id: ids
             .change_id(owner_id, SyncCollection::Calendar)
             .unwrap_or_default(),
+        moved_default: false,
     })
 }

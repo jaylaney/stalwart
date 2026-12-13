@@ -1097,8 +1097,10 @@ async fn truncated_after_limit_lowered(s: &Scheduling<'_>, plain_organizer: &Acc
         .await;
     }
 
-    set_max_expansions(test, LOWERED).await;
+    // External review S13: the lowering runs inside the guard, so a failure
+    // while setting it still restores the limit.
     let outcome = AssertUnwindSafe(async {
+        set_max_expansions(test, LOWERED).await;
         let mut sent = Vec::new();
         for (route, key_uid, plain_uid) in UIDS {
             let key = truncate_series(

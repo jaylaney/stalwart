@@ -149,19 +149,6 @@ pub(super) async fn za_calendar_set(
         Err(ZaPipelineError::Store(error)) => return Err(error),
         Ok(None) | Err(_) => return Err(za_calendar_keyless_refusal().account_id(account_id)),
     };
-    // External review F3: upstream reads the stored default inside its one
-    // batch, before any object commits. Here each object commits first (D3),
-    // and a destroy of the default clears the field, so the default the call
-    // started with is read now. The default write reads the effective default
-    // again (`za_write_default`); this read only tells it whether this call's
-    // own destroy moved the default in between.
-    let head_default = if request.arguments.on_success_set_is_default.is_some() && !is_shared {
-        za_stored_default(server, account_id)
-            .await?
-            .or_else(|| cache.document_ids(true).min())
-    } else {
-        None
-    };
     let roles = if will_destroy.is_empty() {
         None
     } else {
@@ -193,6 +180,9 @@ pub(super) async fn za_calendar_set(
     let mut set_default: Option<u32> = None;
     let mut created_server_set = Vec::new();
     let mut destroyed_calendars: Vec<u32> = Vec::new();
+    // External review S1: a destroy of this call removed the effective
+    // default, as the destroy's own transaction read it.
+    let mut destroy_moved_default = false;
 
     // Process creates
     for (id, object) in request.unwrap_create() {
@@ -266,8 +256,9 @@ pub(super) async fn za_calendar_set(
                 continue;
             }
             match writer.destroy(roles, id, on_destroy_remove_events).await {
-                Ok(Ok(change_id)) => {
+                Ok(Ok((change_id, moved_default))) => {
                     last_change_id = Some(change_id);
+                    destroy_moved_default |= moved_default;
                     destroyed_calendars.push(id.document_id());
                     response.destroyed.push(id);
                 }
@@ -310,7 +301,7 @@ pub(super) async fn za_calendar_set(
             server,
             access_token,
             account_id,
-            head_default.is_some_and(|id| destroyed_calendars.contains(&id)),
+            destroy_moved_default,
             default_calendar_id,
             &destroyed_calendars,
         )
@@ -678,7 +669,7 @@ impl ZaCalendarWriter<'_> {
         roles: &ZaRoles,
         id: Id,
         on_destroy_remove_events: bool,
-    ) -> Answer<u64> {
+    ) -> Answer<(u64, bool)> {
         let account_id = self.account_id;
         let cache = self.cache;
         let document_id = id.document_id();
@@ -813,7 +804,7 @@ impl ZaCalendarWriter<'_> {
         )
         .await
         {
-            Ok(deleted) => Ok(Ok(deleted.change_id)),
+            Ok(deleted) => Ok(Ok((deleted.change_id, deleted.moved_default))),
             Err(err) => za_calendar_set_error(err).map(Err),
         }
     }
@@ -856,10 +847,14 @@ const ZA_DEFAULT_WRITE_ATTEMPTS: usize = 3;
 ///   (the change log folds the create and this update for a reader that
 ///   started before the create).
 /// - The previous default is logged unless this call destroyed it.
-/// - `moved_by_destroy`: this call's own destroy removed the default it
-///   started with (the destroy clears the stored id). Upstream read its
-///   previous default before that destroy, so it writes even when the
-///   fallback now names the selected calendar; so does this.
+/// - `moved_by_destroy`: one of this call's destroys removed the effective
+///   default as that destroy's own transaction read it (it cleared the stored
+///   id naming the calendar, or no id was stored and the calendar was the
+///   lowest; `ZaDeleted::moved_default`, external review S1). Upstream read
+///   its previous default before its destroy, so it writes even when the
+///   fallback now names the selected calendar; so does this. The flag comes
+///   from the destroy's commit, not from a read at the call's head, so a
+///   switch by another call before the destroy is seen.
 /// - The read is guarded: the batch asserts the stored id it read (or its
 ///   absence) and, for the fallback, that the lowest calendar still exists.
 ///   A concurrent switch or destroy fails the assertion and the read is

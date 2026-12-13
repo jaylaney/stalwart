@@ -47,4 +47,8 @@ pub struct ZaDeleted {
     /// The assigned Calendar change id, or 0 for an assertion-only CalDAV no-op
     /// when a concurrent unlink already removed the addressed parent.
     pub change_id: u64,
+    /// A calendar delete only (`za_delete_calendar`): the committed delete
+    /// removed the account's effective default calendar, as its own
+    /// transaction read it (external review S1). Always `false` for an event.
+    pub moved_default: bool,
 }
