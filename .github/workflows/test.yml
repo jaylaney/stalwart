@@ -508,8 +508,8 @@ jobs:
           ZA_KEY_ACCOUNTS: "1"
 
   # Builds the shipping binary (RocksDB, no enterprise or test mode) once, for
-  # the two jobs that test it: caldav-client and fresh-store. It starts as soon
-  # as style passes, so neither job waits for a build of its own.
+  # the three jobs that test it: caldav-client, fresh-store and upgrade-store.
+  # It starts as soon as style passes, so no job waits for a build of its own.
   product-build:
     name: Build Product
     needs: style
