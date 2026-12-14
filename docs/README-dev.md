@@ -264,13 +264,16 @@ what an ordinary account sees:
 | `RuleExpansionError` carries ids, not the stored tree | keep | The trace names the account and document ids |
 | Reads holding an RCPT and a DATA or BDAT command masked (R41) | keep | Such a pipelined read traces `[redacted]` |
 | Vacation compile reason names its position only | keep | The reason reads `compile error at line N, column M` |
-| Vault-absence assertion on every ordinary writer | keep, and extended to upstream's shared CalDAV writer | One assertion read per commit chunk |
+| Vault-absence assertion on every ordinary writer | keep, and extended to upstream's shared CalDAV writer and, from the whole-branch review (B1), the HTTP RSVP's attendee-copy sync | One assertion read per commit chunk; an RSVP copy sync that loses to setup is skipped and the RSVP answers `Recorded` |
 | `CalendarIdentity` (250) log record beside each calendar or event deletion, rename or move | keep | One extra `Logs` row per such change |
 | `~` suffix stripped from a token with the server's header | keep | An ordinary token with a `~` suffix opens as the token without it, then meets upstream's checks (401 on a forged suffix) |
 | A successful token-endpoint answer is untraced | keep | Granted token answers are not traced |
 | `code` query values masked in traced URLs and `Referer` | keep | Traced URLs read `code=[redacted]` |
+| JMAP download name and `accept` type masked in traced URLs and `Referer` (whole-branch review B2, the project owner's decision of 2026-12-13) | keep, new | A traced `/jmap/download/{accountId}/{blobId}/{name}` path reads `[redacted]` for the name and any later segment, and every `accept` value reads `[redacted]`; operators no longer see a downloaded file's name or type in traces |
 | `is_server_code` shape check | retire | A malformed device code answers upstream's `invalid_grant` instead of `expired_token`; a well-formed missing device code still answers `expired_token`, a missing authorization code `invalid_grant`, a valid pending device code `authorization_pending` |
 | A consent token with a 43-character suffix accepted for an ordinary account (FA-11) | keep, as a residual | The suffix is stripped and the consent token accepted |
+
+The whole-branch review's A1 adds one cost for every account, listed after the exceptions in `CLAUDE.md`: a cached `account()` lookup per renewal of a session opened with an app password or API key that holds no verified credential and is not impersonated.
 
 The upgrade adds three exceptions, each in `CLAUDE.md` with its reason and removal condition:
 the legacy vacation conversion (temporary; every account's legacy vacation script is converted at
@@ -294,7 +297,8 @@ module before adding one. Allocated so far:
   `dmarc-masked-refresh` at `remote.test`; the product check `tests/product/upgrade_passkey_masked.py`.
 - `upgrade-auth-*`: `tests/src/za/upgrade_http_auth_cache.rs`,
   `upgrade_open_session_renewal.rs` and `upgrade_stream_renewal.rs` (`-key`, `-plain` and
-  `-target` roles per case).
+  `-target` roles per case; the whole-branch review's `secondary_across_setup` uses
+  `upgrade-auth-secondary-setup@example.com`).
 - `wh-*` (working hours, Task 4, before the naming rule was applied; kept by the project owner's
   decision of 2026-12-12): `tests/src/za/upgrade_working_hours.rs` and its `upgrade_working_hours/`
   modules.
@@ -306,8 +310,8 @@ module before adding one. Allocated so far:
   `keymail69` to `keymail75` and `plainmail60` are the search upgrade cases in
   `tests/src/za/mail/{search,index}.rs`; the legacy vacation cases in
   `tests/src/jmap/mail/legacy_vacation.rs` use the suite's own users with senders at
-  `remote.org`. The next free `keymail` and `plainmail` numbers are 78 and 66 (`CLAUDE.md` lists
-  who holds 61 to 65, 76 and 77).
+  `remote.org`. The next free `keymail` and `plainmail` numbers are 78 and 68 (`CLAUDE.md` lists
+  who holds 61 to 67, 76 and 77).
 
 ## Merging upstream
 

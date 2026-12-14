@@ -403,7 +403,10 @@ credentials`, or an earlier data blocker) and withdraws the stale record.
   master-user and impersonated sessions included. A session also ends when its account's key
   record cannot be read. Ordinary accounts follow upstream: a revoked grant or an expired app
   password or API key ends the session, and an account change that leaves the permissions
-  unchanged renews it once.
+  unchanged renews it once. A session opened with an app password or API key before the account
+  was set up also ends at its next renewal, even if the credential was removed and a new one took
+  its id; an ordinary account's app-password or API-key session pays one cached account read at
+  each renewal for this.
 - **Traces stay quiet across a credential change.** From the moment an account's cached
   credentials are invalidated until an open session has renewed, the session's raw input is traced
   as `[redacted]`, for every account.
@@ -443,6 +446,10 @@ decision, 2026-12-07.)
 
 The owner accepted these upstream changes for every account:
 
+- Traced request URLs and `Referer` headers print `[redacted]` for the name of a JMAP download
+  (`/jmap/download/{accountId}/{blobId}/{name}`) and for every `accept` value, so an operator's
+  traces no longer show a downloaded file's name or type. A key account's attachment names are
+  values of its sealed messages' headers, and the URL is traced before the account is known.
 - Free/busy is shared by default within a tenant (`shareFreeBusy`), over CalDAV scheduling and
   JMAP `Principal/getAvailability`. Key accounts still answer 3.7 and contribute no periods.
 - Local delivery adds a `Return-Path` header (about 33 bytes), which counts toward quota.
@@ -475,6 +482,9 @@ The owner accepted these upstream changes for every account:
   delivery-status part is 7-bit.
 - POP3's NOOP, CAPA and QUIT skip the access check, so QUIT still commits deletions marked before a
   credential change.
+- An HTTP RSVP from an outside attendee updates an ordinary local attendee's copy of the event
+  under the provisioning fence: if that account is set up as a key account at the same moment, the
+  copy is left alone and the RSVP is still recorded on the organizer's copy.
 
 ### Changes for key accounts
 
@@ -482,7 +492,8 @@ The owner accepted these upstream changes for every account:
   new state: both the new and the previous default are listed as updated, as upstream 1.2.2 does
   for ordinary accounts, and the switch logs them at its own final commit, including a calendar
   created in the same call, so a client that read between the create and the switch still sees
-  both calendars change. A concurrent switch is detected and the write is retried. Selecting the
+  both calendars change. A concurrent switch is detected and the write is retried; a call whose
+  selected calendar is destroyed by another call meanwhile leaves the default as it was. Selecting the
   calendar that is already the default writes nothing and leaves the state as it was, unless a
   destroy in the same call removed the effective default (the stored id it cleared, or the lowest
   calendar when none was stored).

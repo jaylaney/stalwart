@@ -1318,6 +1318,14 @@ an open question of the plan 13 outcome.
 - JMAP and HTTP body traces are already withheld for key accounts
   (release 1); `Email/query` refusals carry the filter property names, not
   values.
+- A JMAP download URL names the attachment (`/jmap/download/{accountId}/{blobId}/{name}?accept={type}`),
+  and a client fills the name and the type from the sealed message's
+  headers. The request URL is traced before authentication, so no account
+  is known. The traced URL and a traced `Referer` of such a path therefore
+  read `[redacted]` for the name (and any later segment) and for every
+  `accept` value, for every account (the whole-branch review's B2, the
+  project owner's decision of 2026-12-13; `traced_url`,
+  `crates/http-proto/src/request.rs`; an invariant 9 exception).
 
 ## 11. Testing
 
