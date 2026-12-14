@@ -446,10 +446,6 @@ decision, 2026-12-07.)
 
 The owner accepted these upstream changes for every account:
 
-- Traced request URLs and `Referer` headers print `[redacted]` for the name of a JMAP download
-  (`/jmap/download/{accountId}/{blobId}/{name}`) and for every `accept` value, so an operator's
-  traces no longer show a downloaded file's name or type. A key account's attachment names are
-  values of its sealed messages' headers, and the URL is traced before the account is known.
 - Free/busy is shared by default within a tenant (`shareFreeBusy`), over CalDAV scheduling and
   JMAP `Principal/getAvailability`. Key accounts still answer 3.7 and contribute no periods.
 - Local delivery adds a `Return-Path` header (about 33 bytes), which counts toward quota.
@@ -482,9 +478,16 @@ The owner accepted these upstream changes for every account:
   delivery-status part is 7-bit.
 - POP3's NOOP, CAPA and QUIT skip the access check, so QUIT still commits deletions marked before a
   credential change.
-- An HTTP RSVP from an outside attendee updates an ordinary local attendee's copy of the event
-  under the provisioning fence: if that account is set up as a key account at the same moment, the
-  copy is left alone and the RSVP is still recorded on the organizer's copy.
+
+The fork adds, for every account:
+
+- Traced request URLs and `Referer` headers print `[redacted]` for the name of a JMAP download
+  (`/jmap/download/{accountId}/{blobId}/{name}`) and for every `accept` value, so an operator's
+  traces no longer show a downloaded file's name or type. A key account's attachment names are
+  values of its sealed messages' headers, and the URL is traced before the account is known.
+- An HTTP RSVP by an attendee who is an ordinary local account also updates that account's own
+  copy of the event, under the provisioning fence: if the account is set up as a key account at
+  the same moment, its copy is left alone and the RSVP is still recorded on the organizer's copy.
 
 ### Changes for key accounts
 

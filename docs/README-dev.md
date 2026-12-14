@@ -269,18 +269,20 @@ what an ordinary account sees:
 | `~` suffix stripped from a token with the server's header | keep | An ordinary token with a `~` suffix opens as the token without it, then meets upstream's checks (401 on a forged suffix) |
 | A successful token-endpoint answer is untraced | keep | Granted token answers are not traced |
 | `code` query values masked in traced URLs and `Referer` | keep | Traced URLs read `code=[redacted]` |
-| JMAP download name and `accept` type masked in traced URLs and `Referer` (whole-branch review B2, the project owner's decision of 2026-12-13) | keep, new | A traced `/jmap/download/{accountId}/{blobId}/{name}` path reads `[redacted]` for the name and any later segment, and every `accept` value reads `[redacted]`; operators no longer see a downloaded file's name or type in traces |
+| JMAP download name and `accept` type masked in traced URLs and `Referer` (whole-branch review B2, the project owner's decision of 2026-12-13) | keep, new | A traced `/jmap/download/{accountId}/{blobId}/{name}` path reads `[redacted]` for the name and any later segment, and every `accept` value reads `[redacted]`; operators no longer see a downloaded file's name or type in traces. A `Referer` that is neither an origin form nor `scheme://`, a download URL percent-encoded inside another parameter and other spellings of `accept` pass unmasked; none is a URL the router serves as a download |
 | `is_server_code` shape check | retire | A malformed device code answers upstream's `invalid_grant` instead of `expired_token`; a well-formed missing device code still answers `expired_token`, a missing authorization code `invalid_grant`, a valid pending device code `authorization_pending` |
 | A consent token with a 43-character suffix accepted for an ordinary account (FA-11) | keep, as a residual | The suffix is stripped and the consent token accepted |
 
-The whole-branch review's A1 adds one cost for every account, listed after the exceptions in `CLAUDE.md`: a cached `account()` lookup per renewal of a session opened with an app password or API key that holds no verified credential and is not impersonated.
+The whole-branch review's A1 adds one cost for every account, listed after the exceptions in `CLAUDE.md`: a cached `account()` lookup per renewal of a session opened with an app password or API key that holds no verified credential and is not impersonated. IMAP renews the token on most mailbox commands (`SessionData::refresh_access_token`), so an ordinary account's app-password or API-key IMAP session pays that lookup on most mailbox commands, not only after an invalidation.
 
-The upgrade adds three exceptions, each in `CLAUDE.md` with its reason and removal condition:
+The upgrade adds four exceptions, each in `CLAUDE.md` with its reason and removal condition:
 the legacy vacation conversion (temporary; every account's legacy vacation script is converted at
 an `apply` start), stale-read trace redaction (a session's raw reads trace `[redacted]` between an
 invalidation of its account's credentials and its renewal), and the registry fence of masked
 addresses and working hours (an ordinary write that loses the race to setup is refused; each
-working-hours write pays a fresh vault read and an uncached Account read). Task 5's per-request
+working-hours write pays a fresh vault read and an uncached Account read), and, from the
+whole-branch review's B2, the mask on a JMAP download's name and `accept` value in traced URLs and
+`Referer` headers. Task 5's per-request
 costs for every account are listed after the exceptions in `CLAUDE.md`.
 
 ### Test accounts of the 1.2.3 upgrade
