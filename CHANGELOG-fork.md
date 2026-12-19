@@ -12,10 +12,11 @@ Nothing beyond the `0.5.0-beta.1` candidate below.
 
 Tag on publication: `fork-v0.5.0-beta.1`. A prerelease candidate that moves the fork from upstream
 Stalwart `v1.0.3` to `v1.2.3` and supports a direct in-place upgrade of a store written by
-`0.4.0-beta.1`. Its date, source commit and verification results are added at publication. Until
-the two-binary upgrade test and the candidate's final qualification have run, the upgrade below is
-specified but **its compatibility is pending**, and no claim of general client or production
-readiness is made.
+`0.4.0-beta.1`. Its date, source commit and verification results are added at publication. The
+two-binary upgrade test on Linux passed on the candidate `baa0b5ca3` (`test.yml` run
+49336304431, attempt 3; the two earlier attempts fit a stalled download in the harness, not a
+candidate defect, filed as #143). The upgrade below is supported from the one source it names,
+and no claim of native client, other-backend, cluster, production or general readiness is made.
 
 ### Provenance
 
@@ -43,9 +44,13 @@ responses and search indexes). Earlier releases, the enterprise edition, other s
 clusters are not supported sources for this release; each would need its own evidence. Fresh
 stores are supported.
 
-**Compatibility is pending.** The direct upgrade is to be proven by a two-binary test (the
-`0.4.0-beta.1` artifact writes a seeded store, this candidate opens it) and by the candidate's
-final qualification. Until both report, treat the upgrade as untested.
+**Compatibility is shown for one case.** The two-binary test on Linux passed on the candidate
+`baa0b5ca3` (the `0.4.0-beta.1` artifact wrote a seeded store, the candidate opened it): `test.yml`
+run 49336304431, attempt 3, ten lanes, receipt verdict `PASSED`. The two earlier attempts failed
+in the harness's wait for a fresh server (a stalled web bundle download, filed as #143), with no
+candidate defect involved. The test covers a `0.4.0-beta.1` OSS store on a single RocksDB node,
+as tested, and nothing else: native clients, other store backends, clusters and a real deployed
+store are not verified, so rehearse the upgrade on a restored copy of yours.
 
 ### Before the upgrade
 
@@ -80,10 +85,13 @@ Follow these steps in order. The sections below give the detail of each.
 1. While `0.4.0-beta.1` still serves production, run the vacation `check` with the candidate on a
    restored copy of a production snapshot, resolve each conflict on production, and repeat on a
    fresh copy until `check` exits zero (vacation steps 1 and 2). A `reserved_name` remedy that
-   needs the mail hold (an account at its script-count limit) is made in step 2 instead.
+   needs the mail hold (an account at its script-count limit) is made in step 2 instead, with the
+   MTA queue paused (queue-wide) while the scripts change.
 2. Hold inbound mail and client traffic. Allow the outbound queue a short drain, record the
    remaining queue depth, then block outbound SMTP and other external deliveries and verify the
-   block (Before the upgrade). Stop every node, take the complete snapshot and wait until it has
+   block (Before the upgrade). The hold does not stop the queue's local deliveries: a
+   `reserved_name` remedy made here pauses the queue first (see its procedure). Stop every node,
+   take the complete snapshot and wait until it has
    completed. Keep the `0.4.0-beta.1` binary and configuration with it.
 3. If your deployment provisions through recovery mode, do it now, with the holds in place.
    Recovery mode ignores `STALWART_CONVERT_LEGACY_VACATION` and does not apply
@@ -162,7 +170,7 @@ Starting again with `apply` is safe: converted accounts scan clean, and the rest
 | `included_managed` | A script the active one reaches includes `managed` while no script has that name: today the include runs nothing, and after the conversion it would run the managed script | Remove the include, or change it to name the script it is meant to run |
 | `unsafe_include` | An include the active script reaches has a computed name, names a script that is gone, or cannot be decoded | Replace it with a literal name, or remove it |
 | `uncompilable_script` | The active script, or one it reaches, no longer compiles | Fix or destroy that script, or deactivate it |
-| `reserved_name` | A user script is named `managed` (in any case), the name 1.2.3 reserves for the managed script: every include of that name would run the managed script instead, and 1.2.3 refuses to rename or update the user's script. Reported for every account, with or without a vacation response; the receipt names the script | On 0.4.0-beta.1, give the script a new name by the procedure below (copy it, point every include at the copy, verify, then delete the old script), so filing keeps working throughout; at the script-count limit the procedure runs in the mail hold. Then run `check` again |
+| `reserved_name` | A user script is named `managed` (in any case), the name 1.2.3 reserves for the managed script: every include of that name would run the managed script instead, and 1.2.3 refuses to rename or update the user's script. Reported for every account, with or without a vacation response; the receipt names the script | On 0.4.0-beta.1, give the script a new name by the procedure below (copy it, point every include at the copy, verify, then delete the old script), so filing keeps working throughout; at the script-count limit the procedure runs in the mail hold with the MTA queue paused (queue-wide). Then run `check` again |
 
 Destroy scripts with `SieveScript/set` destroy: an update keeps the vacation settings archived
 with the script, so editing or renaming a script that carries them does not clear its conflict.
@@ -195,16 +203,25 @@ names are unique ignoring case.
 3. Verify before deleting anything. Read each script back and confirm that none includes
    `managed` in any case. Then deliver a test message that a rule behind one of those includes
    files, and confirm where it landed.
-4. Only then delete the old script (`DELETESCRIPT managed`, or `SieveScript/set` destroy).
+4. Only then delete the old script (`DELETESCRIPT managed`, or `SieveScript/set` destroy). A
+   delivery loads the active script once and looks up its includes later, so wait briefly after
+   step 3's test delivery for deliveries already running on the old script to finish.
    0.4.0-beta.1 refuses to delete the active script (ManageSieve: "You may not delete an active
    script"; JMAP: `scriptIsActive`). If `managed` is the active script, make the new one active
    first (`SETACTIVE <new>`, or `isActive` over JMAP), and repeat the filing test from step 3.
 
-If a write fails in steps 1 to 3, nothing has changed for mail: the old script and the old
-includes are as they were. Fix the cause and retry, or delete the copy to abandon the change. A
-JMAP `SieveScript/set` that updates several scripts writes them in separate chunks, so read its
-`updated` and `notUpdated` and read every script back before going on. If step 4 fails, the old
-script stays and `check` still reports it; retry the delete.
+If a write fails in step 1, nothing has changed for mail: the old script and the old includes are
+as they were. A failure in step 2 can leave some scripts including the copy: each script
+replacement commits on its own (a ManageSieve `PUTSCRIPT`, and a JMAP `SieveScript/set` that
+updates several scripts writes them in separate chunks), and 0.4.0-beta.1 checks no includes when
+it deletes a script. Do not delete the copy then: if the active script already includes it,
+delivery stops filing until the include is repaired, because the include is looked up by name at
+run time. Keep both names until you either finish forward (retry the failed updates, read every
+script back, then go on), or revert each script already updated to include `managed` and read
+every script back with none including the copy. Read a JMAP `updated` and `notUpdated` before
+going on. Delete the copy only when the read-back shows that no script includes it (to abandon
+the change). If step 4 fails, the old script stays and `check` still reports it; retry the
+delete.
 
 At the script-count limit the copy is refused. `PUTSCRIPT` counts every call against the limit
 before it looks at the name, so a replacement is refused too, and a JMAP create is counted;
@@ -213,15 +230,21 @@ step 1's copy takes one, and with only one free slot the account is then at its 
 2's `PUTSCRIPT` of a replacement is refused. With one free slot, make step 2 with JMAP
 `SieveScript/set` updates (each takes a new `blobId`), which are not counted. With no free slot,
 deleting another script the user does not need frees one slot, which the copy then takes, so step
-2 is again made with JMAP updates. Or do the rename while inbound mail is held, in Cutover step 2
-after the hold and before the stop, so no message arrives between the writes (make the writes
-with the operator's own access, which the client hold must leave open): rename the script
-(`RENAMESCRIPT managed <new>`, or a JMAP update of its `name`), change every include with a JMAP
-update (a `PUTSCRIPT` is refused at the limit), then read every script back. Delivery cannot be
-tested while mail is held, so run the filing test of step 3 after the cutover, with the local
-checks of Cutover step 7. If the include update fails, no mail was lost, because mail is held:
-retry it, or rename the script back (`RENAMESCRIPT <new> managed`; 0.4.0-beta.1 does not reserve
-the name) and keep the hold until it is fixed. Step 1 of the cutover ran `check` before this
+2 is again made with JMAP updates. Or do the rename in the mail hold, in Cutover step 2 after the
+hold and before the stop (make the writes with the operator's own access, which the client hold
+must leave open). The hold stops
+inbound mail, client traffic and outbound network traffic, but the 0.4.0-beta.1 queue keeps
+running: a message already queued for a local route, and mail the server generates for local
+users (delay notices, alarm mail), can still be delivered between the writes. So first pause the
+queue with the `PauseMtaQueue` action (it pauses the whole queue, not one account's), and let
+deliveries already running end. Then rename the script (`RENAMESCRIPT managed <new>`, or a JMAP
+update of its `name`), change every include with a JMAP update (a `PUTSCRIPT` is refused at the
+limit), and read every script back. Resume the queue (`ResumeMtaQueue`) after the updates are
+verified and before the stop; the outbound block stays in place. Inbound mail is held, so the
+filing test of step 3 runs after the cutover, with the local checks of Cutover step 7. If the
+include update fails, keep the queue paused: retry it, or rename the script back (`RENAMESCRIPT
+<new> managed`; 0.4.0-beta.1 does not reserve the name), read every script back, and keep the
+hold until it is fixed. Step 1 of the cutover ran `check` before this
 change, so run `check` again on a restored copy of the step 2 snapshot, before step 4. By then
 every node is stopped, so if it reports anything:
 1. Start `0.4.0-beta.1` again on production with the inbound, client and outbound holds still in
@@ -230,6 +253,9 @@ every node is stopped, so if it reports anything:
 3. Stop every node.
 4. Take the snapshot again.
 5. Run `check` again on a restored copy of the new snapshot, before step 4 of the cutover.
+
+Rehearse this remedy before production, including a failure of the second edit part way through
+and a queued local delivery (tracked as #139).
 
 After any rename, confirm that no active script still includes `managed`. For an account without
 a legacy vacation response, `check` returns clean without reading its includes, so it does not
@@ -551,9 +577,9 @@ before restoring: the restored `0.4.0-beta.1` retries it and delivers it again.
 
 ### Verification and outstanding gates
 
-Recorded at publication. Pending now: the two-binary upgrade test on Linux, the candidate's final
-qualification and product build, native client verification, and the gates carried over from
-`0.4.0-beta.1`.
+Recorded at publication. Passed: the two-binary upgrade test on Linux on `baa0b5ca3` (`test.yml`
+run 49336304431, attempt 3). Pending now: the publication's product build, native client
+verification, and the gates carried over from `0.4.0-beta.1`.
 
 ## 0.4.0-beta.1 — 2026-11-22
 

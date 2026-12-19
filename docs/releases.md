@@ -150,9 +150,12 @@ If a delivery left the server after the snapshot, reconcile it before restoring.
 writes have been acknowledged, prefer a forward fix, and decide explicitly on any loss before a
 restore.
 
-Compatibility is pending until the two-binary upgrade test (the `0.4.0-beta.1` artifact writes a
-seeded store, the candidate opens it) and the candidate's final qualification report. Its other
-pending gates are those carried over from `0.4.0-beta.1` below. It stays a prerelease until its
+The two-binary upgrade test on Linux passed on the candidate `baa0b5ca3` (`test.yml` run
+49336304431, attempt 3; the two earlier attempts failed in the harness, filed as #143): the
+`0.4.0-beta.1` artifact wrote a seeded store and the candidate opened it. It covers a
+`0.4.0-beta.1` OSS store on a single RocksDB node, as tested; native clients, other backends,
+clusters and a real deployed store are not verified. Its other pending gates are those carried
+over from `0.4.0-beta.1` below. It stays a prerelease until its
 applicable gates pass.
 
 ### Prerelease `0.4.0-beta.1`
