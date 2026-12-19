@@ -12,7 +12,7 @@ use calcard::{Entry, Parser};
 fn naive(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> i64 {
     jiff::civil::date(year as i16, month as i8, day as i8)
         .at(hour as i8, minute as i8, second as i8, 0)
-        .to_zoned(jiff::tz::TimeZone::UTC)
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
         .expect("valid date")
         .timestamp()
         .as_second()

@@ -29,7 +29,7 @@ use groupware::RFC_3986;
 use groupware::cache::GroupwareCache;
 use groupware::calendar::{Calendar, sharing::resolve::za_foreign_calendar_eligible};
 use hyper::StatusCode;
-use registry::schema::enums::Permission;
+use registry::schema::enums::{Permission, ResourceKind};
 use std::borrow::Cow;
 use store::{
     ValueKey,
@@ -320,11 +320,15 @@ impl PrincipalPropFind for Server {
                         PrincipalProperty::CalendarUserType => {
                             fields.push(DavPropertyValue::new(
                                 property.clone(),
-                                if account.is_user_account() {
-                                    DavValue::String("INDIVIDUAL".to_string())
-                                } else {
-                                    DavValue::String("GROUP".to_string())
-                                },
+                                DavValue::String(
+                                    match account.resource_kind() {
+                                        Some(ResourceKind::Room) => "ROOM",
+                                        Some(ResourceKind::Equipment) => "RESOURCE",
+                                        None if account.is_user_account() => "INDIVIDUAL",
+                                        None => "GROUP",
+                                    }
+                                    .to_string(),
+                                ),
                             ));
                         }
                         PrincipalProperty::ScheduleInboxURL => {

@@ -75,6 +75,7 @@ pub async fn test() {
                 match &account {
                     Account::User(user_account) => user_account.name.clone(),
                     Account::Group(group_account) => group_account.name.clone(),
+                    Account::Resource(resource_account) => resource_account.name.clone(),
                 },
                 (account, id),
             )

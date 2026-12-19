@@ -1023,14 +1023,11 @@ async fn inventory<'a>(
             );
             assert_eq!(email["mailboxIds"], json!({(inbox.to_string()): true}));
             assert!(email["size"].as_u64().unwrap() >= corpus[ordinal].len() as u64);
-            if (BASE + 12..BASE + 15).contains(&ordinal) {
+            // v1.2.3 keeps a sent date only inside mail-parser's valid range
+            // (years 1900 to 3000, `is_valid_date`), for every account, so
+            // the year-9999 edge (BASE + 15) has none either.
+            if (BASE + 12..=BASE + 15).contains(&ordinal) {
                 assert!(email["sentAt"].is_null(), "date edge {ordinal}");
-            } else if ordinal == BASE + 15 {
-                assert!(
-                    email["sentAt"]
-                        .as_str()
-                        .is_some_and(|date| date.starts_with("9999-"))
-                );
             } else if ordinal == TOTAL - 1 {
                 assert!(
                     email["subject"].is_null()

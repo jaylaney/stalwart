@@ -25,7 +25,7 @@ Use stable Rust. On this Mac, prepend Cargo commands with
   `ZA_KEY_ACCOUNTS=1` to cover encrypted accounts.
 
 For this checkout's local server, use the scripts in `scripts/local-server/` (see the
-README there), with state in the git-ignored `.run/` by default: first
+README there), with state in the git-ignored `.run-1.0/` by default: first
 `start-recovery.sh`, then `provision.sh`; subsequent starts use `start.sh`.
 
 ## Coding Style & Naming Conventions

@@ -1339,4 +1339,87 @@ mod tests {
             (header, ring)
         );
     }
+
+    fn released_hex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// Task 3 review C4: an owner ring and a grant ring as the released fork
+    /// (fork-v0.4.0-beta.1, `adb417777`) wrote them, captured by running the
+    /// released code under fixed keys (the owner's event wrapping key
+    /// `[0x45; 32]`, the grantee's private key `[0x47; 32]`, collection keys
+    /// `[3; 32]` and `[4; 32]` at generations 1 and 3; the nonces and the
+    /// grant ring's ephemeral keys are random). Every header field is set.
+    /// HEAD parses each header and opens each ring to the values sealed.
+    #[test]
+    fn released_rings_open() {
+        let ewk = Secret::from_bytes([0x45; 32]);
+        let grantee = Secret::from_bytes([0x47; 32]);
+        let public = vault::keys::derive_public_key(&grantee);
+        let second = vault::keys::derive_public_key(&Secret::from_bytes([0x48; 32]));
+
+        let owner = released_hex(RELEASED_OWNER_RING);
+        let expected = OwnerRingHeader {
+            calendar_id: 42,
+            domain_id: [9; 16],
+            rename_change_id: 77,
+            boundary_pending: true,
+            generations: vec![1, 3],
+        };
+        assert_eq!(parse_owner_header(&owner).unwrap(), expected);
+        let (header, ring) = open_owner_ring(&owner, 4, 42, &ewk).unwrap();
+        assert_eq!(header, expected);
+        assert!(
+            ring == ZaOwnerRing {
+                version: 1,
+                keys: vec![[3; 32], [4; 32]],
+                converted: true,
+                reverting: false,
+                grants: vec![
+                    ZaGrant {
+                        account_id: 8,
+                        address: "grantee@example.org".into(),
+                        public_key: public,
+                        level: 1,
+                        granted_at: 1_700_000_000,
+                        change_id: 5,
+                    },
+                    ZaGrant {
+                        account_id: 11,
+                        address: "writer@example.org".into(),
+                        public_key: second,
+                        level: 2,
+                        granted_at: 1_700_000_100,
+                        change_id: 66,
+                    },
+                ],
+            }
+        );
+
+        let grant = released_hex(RELEASED_GRANT_RING);
+        let expected = GrantRingHeader {
+            calendar_id: 42,
+            domain_id: [9; 16],
+            grantee_id: 8,
+            grant_change_id: 66,
+            rename_change_id: 77,
+            boundary_pending: true,
+            generations: vec![1, 3],
+        };
+        assert_eq!(parse_grant_header(&grant).unwrap(), expected);
+        let (header, keys) = open_grant_ring(&grant, 4, 42, 8, [9; 16], &grantee).unwrap();
+        assert_eq!(header, expected);
+        assert_eq!(
+            keys.iter()
+                .map(|(generation, key)| (*generation, *key.as_bytes()))
+                .collect::<Vec<_>>(),
+            vec![(1, [3; 32]), (3, [4; 32])]
+        );
+    }
+
+    const RELEASED_OWNER_RING: &str = "01040000002a09090909090909090909090909090909000000000000004d0100020000000100000003edc8348a893d2271de5e577441935cd0b966ab46d83bf8fcb5f201672ce73c057cfebd655d30d3def686b3ae01e982ce5188eca11d8aabb780a38d80f369cc933d2b0f2384d7a8a6324994faf82a61a402e1f8852f996a59ca9dff7edd6b4323e8d75ab8b94600cf8aae3869dc11cf081b7e81dd70d3008902c54d48c896013af0c98590a583c5b3b999e6cfc3518f4926512eb8c037af94116ad1ada581a61e3e864c3cf7ea10e512f894ec426e2d55696553ef76e2bcdf20bfdd64442ca84cf25a386b62b8c2ea146bca3233e4f8c59f9a3400ce8b1536e8ca29687aa015d4041598e6f6139644b3174d5e74c2fcdde63ce7220d941aa7c9b7f293d98646ee22513014b1e976f4df0fee5e7ce8b742dbf9d48270349033a84edb0c93a85b1c7b0a944bc3f0b1d6";
+    const RELEASED_GRANT_RING: &str = "01050000002a09090909090909090909090909090909000000080000000000000042000000000000004d01000200000001d4c73968feb271045471639e6d04b56df83a33a3175c2336fd19dbd550d7b056f7d2d81ff9932cfef5ac65af3e01158ab0128b5f7e17d9918005a47c58ba7965a0d960cdaabe5a171ae02d4a7cedeac308c18ac80c89d1f46b3e9e4d56486e254866a6902c452b9a000000039f7a5d5311c635c73d95804f5d35cacca238164ef2217e4a2eec87c9d169936c0a876910e4f90d7e52879b404cfebe8d6c1cc99ed97eb2721361b08dc474479e54c142fb63efe7726238b79a6b212adb63f20fa8f341bdefb147ec51cc141b09e1f1b31c14775550";
 }

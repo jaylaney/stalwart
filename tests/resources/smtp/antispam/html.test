@@ -212,7 +212,7 @@ Content-Transfer-Encoding: 8bit
 
 --=====================_714967308==_.ALT--
 <!-- NEXT TEST -->
-expect HTML_TEXT_IMG_RATIO HTML_SHORT_1
+expect HTML_TEXT_IMG_RATIO HTML_IMAGE_ONLY HTML_SHORT_1
 
 Content-Type: multipart/alternative;
 	boundary="=====================_714967308==_.ALT"

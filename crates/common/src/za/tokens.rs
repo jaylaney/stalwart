@@ -220,6 +220,8 @@ fn retained_entries<T: PartialEq>(entries: &[T], previous: &[T]) -> bool {
 }
 
 impl Server {
+    /// The stored token record. Tests only (`test_mode`).
+    #[cfg(feature = "test_mode")]
     pub async fn za_token_read(&self, account_id: u32) -> trc::Result<ZaTokenRead> {
         token_read_store(self.store(), account_id).await
     }

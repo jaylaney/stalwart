@@ -1189,4 +1189,186 @@ mod tests {
             Err(SealError::Structure("misplaced carrier"))
         );
     }
+
+    /// Task 3 review C4: the fixed keys the released fixtures were sealed
+    /// under (the master key of account 4, the owner's event wrapping key in
+    /// the shared domain, the grantee's private key; the collection key is
+    /// `[3; 32]`).
+    const RELEASED_MK: [u8; 32] = [0x41; 32];
+    const RELEASED_EWK: [u8; 32] = [0x45; 32];
+    const RELEASED_GRANTEE_KEY: [u8; 32] = [0x47; 32];
+
+    fn parse_tz(text: &str) -> calcard::icalendar::ICalendar {
+        match Parser::new(text).entry() {
+            Entry::ICalendar(ical) => ical,
+            _ => panic!(),
+        }
+    }
+
+    /// Task 3 review C4: a sealed collection as the released fork
+    /// (fork-v0.4.0-beta.1, `adb417777`) wrote it, captured by running the
+    /// released code under the fixed keys above (the nonces are random): the
+    /// owner-only two-part form, and a shared calendar's five-part owner entry
+    /// (owner ring, personal bundle, shared bundle) and three-part grantee
+    /// entry (grant ring, personal bundle). Each personal bundle carries a
+    /// name, a description and a colour, the owner's also a custom time zone.
+    /// HEAD opens every part to the values sealed, and the owner-only bundle's
+    /// plaintext is byte for byte HEAD's archive of the same values.
+    #[test]
+    fn released_sealed_collection_opens() {
+        use super::super::domain::ZaKeyDomain;
+        use super::super::tree::open_bytes;
+        use crate::calendar::sharing::format::{
+            GrantRingHeader, OwnerRingHeader, open_grant_ring, open_owner_ring,
+        };
+        use std::collections::BTreeMap;
+
+        // The owner-only form.
+        let keys = SessionKeys::new(4, 1, Secret::from_bytes(RELEASED_MK));
+        let mut legacy = calendar();
+        legacy.preferences[0].name = RELEASED_LEGACY_NAME.into();
+        legacy.preferences[0].description = None;
+        legacy.preferences[0].color = None;
+        legacy.preferences[0].time_zone = Timezone::Custom(parse_tz(RELEASED_LEGACY_TZ));
+        assert!(calendar_is_sealed(&legacy, 4));
+        let sealed = legacy.preferences[0]
+            .name
+            .strip_prefix(COLLECTION_MARKER)
+            .unwrap()
+            .split_once('|')
+            .unwrap()
+            .1;
+        let plain =
+            open_bytes(&dek_of(&legacy, &keys), &aad("calendar-bundle", 4), sealed).unwrap();
+        let expected = rkyv::to_bytes::<rkyv::rancor::Error>(&Bundle {
+            name: "Work canary".into(),
+            description: Some("desc canary".into()),
+            color: Some("#ff0000".into()),
+        })
+        .unwrap();
+        assert_eq!(plain.as_slice(), expected.as_slice());
+        unseal_calendar(&mut legacy, &keys, 4).unwrap();
+        assert_eq!(legacy, calendar());
+
+        // The shared form.
+        let ck = Secret::from_bytes([3; 32]);
+        let ewk = Secret::from_bytes(RELEASED_EWK);
+        let grantee_key = Secret::from_bytes(RELEASED_GRANTEE_KEY);
+        let public = vault::keys::derive_public_key(&grantee_key);
+        let owner = ZaKeyDomain::shared(
+            4,
+            4,
+            Some(ewk.clone()),
+            42,
+            [7; 16],
+            BTreeMap::from([(1, ck.clone())]),
+            false,
+        )
+        .unwrap();
+        let grantee =
+            ZaKeyDomain::shared(4, 8, None, 42, [7; 16], BTreeMap::from([(1, ck)]), false).unwrap();
+        let mut stored = calendar();
+        stored.preferences[0].name = RELEASED_SHARED_OWNER_NAME.into();
+        stored.preferences[0].description = None;
+        stored.preferences[0].color = None;
+        stored.preferences[0].time_zone = Timezone::Custom(parse_tz(RELEASED_SHARED_OWNER_TZ));
+        stored.preferences.push(CalendarPreferences {
+            account_id: 8,
+            name: RELEASED_SHARED_GRANTEE_NAME.into(),
+            sort_order: 3,
+            flags: 0,
+            time_zone: Timezone::Default,
+            ..Default::default()
+        });
+        stored.acls = vec![types::acl::AclGrant {
+            account_id: 8,
+            grants: utils::map::bitmap::Bitmap::new()
+                .with_item(types::acl::Acl::Read)
+                .with_item(types::acl::Acl::ReadItems),
+        }];
+
+        // The owner ring.
+        let parts = entry_parts(&stored.preferences[0]).unwrap();
+        assert_eq!(parts.len(), 5);
+        let (header, ring) =
+            open_owner_ring(&STANDARD.decode(parts[0]).unwrap(), 4, 42, &ewk).unwrap();
+        assert_eq!(
+            header,
+            OwnerRingHeader {
+                calendar_id: 42,
+                domain_id: [7; 16],
+                rename_change_id: 0,
+                boundary_pending: false,
+                generations: vec![1],
+            }
+        );
+        assert!(ring.version == 1 && ring.converted && !ring.reverting);
+        assert_eq!(ring.keys, vec![[3; 32]]);
+        assert_eq!(ring.grants.len(), 1);
+        let grant = &ring.grants[0];
+        assert_eq!(
+            (
+                grant.account_id,
+                grant.address.as_str(),
+                grant.public_key,
+                grant.level,
+                grant.granted_at,
+                grant.change_id,
+            ),
+            (8, "grantee@example.org", public, 1, 1_700_000_000, 5)
+        );
+
+        // The grant ring.
+        let parts = entry_parts(&stored.preferences[1]).unwrap();
+        assert_eq!(parts.len(), 3);
+        let (header, keys) = open_grant_ring(
+            &STANDARD.decode(parts[0]).unwrap(),
+            4,
+            42,
+            8,
+            [7; 16],
+            &grantee_key,
+        )
+        .unwrap();
+        assert_eq!(
+            header,
+            GrantRingHeader {
+                calendar_id: 42,
+                domain_id: [7; 16],
+                grantee_id: 8,
+                grant_change_id: 5,
+                rename_change_id: 0,
+                boundary_pending: false,
+                generations: vec![1],
+            }
+        );
+        assert_eq!(
+            keys.iter()
+                .map(|(generation, key)| (*generation, *key.as_bytes()))
+                .collect::<Vec<_>>(),
+            vec![(1, [3; 32])]
+        );
+
+        // Each principal's view opens its own personal bundle only.
+        let opened = view(&stored, &owner, 4);
+        assert_eq!(opened.preferences[0], calendar().preferences[0]);
+        assert_eq!(opened.preferences[1], stored.preferences[1]);
+        let opened = view(&stored, &grantee, 8);
+        let personal = &opened.preferences[1];
+        assert_eq!(
+            (
+                personal.name.as_str(),
+                personal.description.as_deref(),
+                personal.color.as_deref(),
+            ),
+            ("Grantee name", Some("Grantee desc"), Some("#00ff00"))
+        );
+        assert_eq!(opened.preferences[0], stored.preferences[0]);
+    }
+
+    const RELEASED_LEGACY_NAME: &str = "$za$AQFr6t9OkKYrei6HxnsvrzL8s2aWcXE79UrhSoEVrYamKC0lqnvGk2h1NMg1ppiTpUldyVSJ40/K7CRdydLC4THKJcCX0Pxni0M=|AfE7qp6WfnP19NGNOI8nLuQvFweS44i5CIYwS+v0DcpFQqBwnd6+TCsEZne1cCf0KV3f9FzIii8m4Jqz71WfMMWQpyj7pC7fQO7z+vcLdYbcloib0OQq/f4ExlzyuPpCNFZiM7jHrxqvZSJrk6s9kpwe32a4x5+hCriDLy5QyOxoF4g8O9hZHSZrZxWJ8t7gVKVDf+NYsOiscnyo8lsJC8aamn/qurmBHBViqVYwNNxgoEf6PyXoOpXYJg2DUfYkoJEtbMQPgnyOqkTgRy0mjvSMz7aX4bZLZqRlHPxKouub3Ekl/4Aqcmz7q1mRHKQgLQr8L2mHG1Vb5YJmYMGIvXuCn6sWPE8riURxy12/u3MZacnpc12nSsSaIfAT+O/9ZfYZr1yeBzVT";
+    const RELEASED_LEGACY_TZ: &str = "BEGIN:VCALENDAR\r\nPRODID:-//Example Corp.//CalDAV Client//EN\r\nVERSION:2.0\r\nBEGIN:VTIMEZONE\r\nTZID:US-Eastern\r\nLAST-MODIFIED:19870101T000000Z\r\nX-LIC-LOCATION:America/New_York\r\nBEGIN:STANDARD\r\nDTSTART:19671029T020000\r\nRRULE:FREQ=YEARLY;BYDAY=-1SU;BYMONTH=10\r\nTZOFFSETFROM:-0400\r\nTZOFFSETTO:-0500\r\nX-ZA-SEALED:AeOVSSXytUFS3ZXjQ0Iyh2zpkJWG9NhFt6SLY3Vb2oSUkcV3WeSQKlsYPdMRhEc\r\n 5ArEm4JpktKe67taRrBqVQWUMZk71fUkJO74jTvLmCI+pMr5oag5ck0zk+XDDIyNwM7EF4QrWh\r\n QdCn10dMpaayMxClzVZRFwcV3eXfho1bMT3BbSQ8pF2FAep4aTmRxOeE3sWXsJbdOjdoFswNJw\r\n E3uUt55KDdr4jtqqjld9OGv7ritutBJG1i0HKBUHXqGlrf+wIIm53gk2HDmOP+YnOnweRvShdb\r\n 4JTl07BbVPahj0EdJCW4eFMrhOiKKW5u29KZzdKWy65+E2HQv30sDv/d3RIKuRUTtKdKZlRCvH\r\n MZjyqEwtC9KeZKr2Jtc7qc6hHRf3nCOceo311\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nEND:VCALENDAR\r\n";
+    const RELEASED_SHARED_OWNER_NAME: &str = "$za$AQQAAAAqBwcHBwcHBwcHBwcHBwcHBwAAAAAAAAAAAAABAAAAAa84rS7qcLUruYr/IPIl5kLFgTMyXkOMSoUCfQ17THIXvIx8tkHWa2RNqbOgGdKghghGwCVQPs1oAoPB+49p0snRlxKTwreofZeIYkM8AGzt7fXy9HocKbkCHZ5vd/OA6vAQcY1Qcga0wACtdBv95zwMb4/1n5W8TqI45vVsYViqcudYYWBjUuU5KyJw2ydp/2QzReNPeCP0xvdKKn4Y2iriBiVRHqCH1Zs8HnWkYkQotTa+IsGkG8eNUeOeQul1UGU0E1SUafNKI4d5MX+XS2Lndfr8NdGR72RJF4bKRSU7DzIwuX7rCwEgNdF9SrWPmtiVZeHdWiiuXDxfqtPvG1u8Dmt5r5HezEbBmEFplHaLskCw50RfMVdVo6zQgW9seDqgUX2uzQr0|AQMAAAAqAAAAAc1cIBvOm9V2kQmlPfMnGbzEyTp83ztn/MScInWl2X9aUkQWEEL0fcnlEUZWdiAKGv7b9TkJ5j9xMgEbMUarQCQSit/x19m6mQ==|AVgm7REALb+LtqcSX3lpsMDGZMWzc5Y86k17pWbljPAUvKb1mzS3TDvdcxRbFJ2jQRYJW68Tt1rv8Cmo/t+QMFhXvMJkDOfLTZi0OnejMmRYiCBhk8Bs8LjPB5kvkEB+q3mZiGFbYNFSCl/dBS9dQdsPmoL9Ju93UcTs/GmeK4lHbFwNal0gQ3+pHN3+u1exHPNqOWcEe0DH5+jfrwpPR2TRu2YD5/i8UX7Yu66jxtpfUIh1RDg1ye6pQywtNllHoUj/Gu05RgPv5UPKkll9Kuvl7RbOra7xn6PALxhxKjBNnqQGRRbEqXuU1JuA40g5kLg52bw3NhzarH9wljwYx0W0e66N9BS1IfMcE6Mt1pK0XOLUIQKaFM23Az21WiXy/22VPYi8Jlu6|AQMAAAAqAAAAAYUj+UkrGxCXgnLo7W+nzhu7Uzyh01EIOUk0oFigNLgjBxTZewuYf8Q4zn5SJ8UwQ0i2MM6GGcF2MH8lALuQRk1rwMYTF9gBJw==|AQ46P2gs8gy7/YDdCuFfG7F8E/7ZqLHbQNExCldcqmHQDMWqje4rS/OJYoUke8KHAlektDp+Y+kwubgiTYrfIJvvNUOxiiId+CAcEmgWoIwbcOJVO4FybUACcUGSRuUbud+sRTJv86niZ0HMMApEZjKBgxFiqyPj/HBgris+gsjBOC2IZaVzuRSV8JX9tHxJ1qYPGuhHoUgN4zNjfkXdM9Jx10rKnEBf1cAqrsntyGVc9d9eHaoRnaAO+haBi8E4CO5lQYL6lsH/CxmHzNGR0X/FFxvWJQJhLkJDgEmgrXKz8AJLq0O0N0E0jyeiKYE9PaLAGs2l8f/LUyTjV2tQ0licwhk4pXEVWjIct6RSAgKUWEEDpV3EVW3xJt5Bmrkn2jTZ/Ww8BQPe";
+    const RELEASED_SHARED_OWNER_TZ: &str = "BEGIN:VCALENDAR\r\nPRODID:-//Example Corp.//CalDAV Client//EN\r\nVERSION:2.0\r\nBEGIN:VTIMEZONE\r\nTZID:US-Eastern\r\nLAST-MODIFIED:19870101T000000Z\r\nX-LIC-LOCATION:America/New_York\r\nBEGIN:STANDARD\r\nDTSTART:19671029T020000\r\nRRULE:FREQ=YEARLY;BYDAY=-1SU;BYMONTH=10\r\nTZOFFSETFROM:-0400\r\nTZOFFSETTO:-0500\r\nX-ZA-SEALED:Ab78nIxrKIvK/QRpxKvtgrts4zvP49t3wHS2a9rwfIPr5CtnmNrzDZeSUSADBuU\r\n AY+VUHIgpspo4Lf0SzECk+n6lzWu9dBJ3NuPXFa9m3XE9jPqlDVGjgDBRCfM/4G0imoWQJOUI2\r\n Kk5xY9bJdPmlgEZVdEUXpJou+mPm/SGe1qeuxBCcZFRH1YlraxGF2BGw4uER44bNtq2g1ydS6b\r\n d0UjySr8ksiOqYbE9SQe9DLW7S+XS/1f7i/jA3nPOLsPV4rP+ik7cyUac/mbAOCe3V3YOAi4Xi\r\n Hf6dV64md1aABGcKyGoEN7bsXwpe00pyAgfnupFvwuLxtOJYYzTaERgeKbBUhlNQ6KQa10aXfG\r\n t0nlkfxrho/Na0kqxQDRFehQQXY4CivzQexyx\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nEND:VCALENDAR\r\n";
+    const RELEASED_SHARED_GRANTEE_NAME: &str = "$za$AQUAAAAqBwcHBwcHBwcHBwcHBwcHBwAAAAgAAAAAAAAABQAAAAAAAAAAAAABAAAAATCmWYkbEGySc+MHEWKZ+LWbAueDoH5lQHND8uytIi4sfDMB3Y2ZAhOurqMrh6Efx/p9HgVLn0TsbIWwnxyM/PbG/Ro+BqaMjAxjttlKQEIrw21CkgH47J2KhfduzahSi9cCx09jMMKn|AQMAAAAqAAAAAckz8RjYjHc97xbLkVPo7oWlNtjipttWOVdu8MmQubOSwt8j797nOjY12Q4m2YqRqr3ocY7U9eSEo65hvfh78FtZGarJsY4D4g==|ASL6hvrhR8kZUDPJilc22HTTCpPj+Y8n5QK0gMbe2oYnJfUBul///+g59XnoPzoHlfgMct/35Z+I6worOS+vPA+zRCLCybqWAlIJW2geZsvzRqiMPLaPKmpAzyzUtwuE8RO2GrPD/6z/nCrrb5EddkgSERu41uDSJZE1CV9WjJMDhdtXs6fDj2BTzz/Gtm0QfRFwbAb161aAr4T4QE8nL88FRmG1isCcZun0VE3cl7Wqi0OE8E+9BPHM/XaGRGILhm8LVkeiiaow6Omg7pKDpyg/izSRAxlrDZUL4zJIbDdAfkIbVwUkpU55g7yVEgQWLPqwWeJJKhxleTq5UdhpjCZ0HcQA9KdquTAMb+Q4oyGXD6I4Zhv4yA0jZWpABN65dndsIpEcLL2h";
 }

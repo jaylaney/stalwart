@@ -17,7 +17,7 @@ use crate::utils::{
     server::TestServer,
     za::{za_setup, za_setup_token},
 };
-use common::za::{ZA_CALENDAR_KEYLESS, ZA_MAIL_KEYLESS};
+use common::za::ZA_MAIL_KEYLESS;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -72,18 +72,22 @@ pub async fn test(test: &mut TestServer) {
             .is_key_account()
     );
 
-    // Release 6 spec 6.1: the same socket still holds the impersonating token.
-    let (name, args) = first_response(&ws_call(&mut socket, &calendar_get(&account_id)).await);
-    assert_eq!(
-        (
-            name.as_str(),
-            args["type"].as_str(),
-            args["description"].as_str()
-        ),
-        ("error", Some("forbidden"), Some(ZA_CALENDAR_KEYLESS)),
-        "{args}"
-    );
-    ws_close(socket).await;
+    // Upgrade design, version zero (supersedes release 6 spec 6.1's keyless
+    // answer here): the socket's impersonating token was admitted while the
+    // account had no credential, so its renewal is refused once the account
+    // is a key account, and the socket ends before the request is served.
+    ws_send(&mut socket, 0x1, calendar_get(&account_id).as_bytes()).await;
+    loop {
+        match ws_recv(&mut socket).await {
+            None | Some((0x8, _)) => break,
+            Some((0x9, payload)) => ws_send(&mut socket, 0xa, &payload).await,
+            Some((opcode, payload)) => panic!(
+                "the converted account's socket was served: {opcode:#x} {}",
+                String::from_utf8_lossy(&payload)
+            ),
+        }
+    }
+    drop(socket);
 
     // Finish setup so the suite's key-account teardown destroys it.
     account.recovery_key = Some(za_setup("ws1@example.com", &token, STRONG).await);

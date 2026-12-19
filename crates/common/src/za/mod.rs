@@ -17,8 +17,12 @@ pub mod imip;
 pub mod lease;
 pub mod mail;
 pub mod metadata;
+pub mod renewal;
 pub mod search;
 pub mod tokens;
+
+#[cfg(test)]
+mod encoding_tests;
 
 #[cfg(feature = "test_mode")]
 pub mod test_hooks;
@@ -126,6 +130,34 @@ pub async fn copy_pause_point(to_account_id: u32) {
 pub async fn setup_token_pause_point(account_id: u32) {
     #[cfg(feature = "test_mode")]
     test_hooks::setup_token_pause_point(account_id).await;
+    #[cfg(not(feature = "test_mode"))]
+    let _ = account_id;
+}
+
+pub async fn setup_token_account_pause_point(account_id: u32) {
+    #[cfg(feature = "test_mode")]
+    test_hooks::setup_token_account_pause_point(account_id).await;
+    #[cfg(not(feature = "test_mode"))]
+    let _ = account_id;
+}
+
+pub async fn setup_token_withdraw_pause_point(account_id: u32) {
+    #[cfg(feature = "test_mode")]
+    test_hooks::setup_token_withdraw_pause_point(account_id).await;
+    #[cfg(not(feature = "test_mode"))]
+    let _ = account_id;
+}
+
+pub async fn setup_token_marker_pause_point(account_id: u32) {
+    #[cfg(feature = "test_mode")]
+    test_hooks::setup_token_marker_pause_point(account_id).await;
+    #[cfg(not(feature = "test_mode"))]
+    let _ = account_id;
+}
+
+pub async fn passkey_login_pause_point(account_id: u32) {
+    #[cfg(feature = "test_mode")]
+    test_hooks::passkey_login_pause_point(account_id).await;
     #[cfg(not(feature = "test_mode"))]
     let _ = account_id;
 }

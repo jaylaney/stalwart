@@ -133,8 +133,17 @@ can show, recorded so it is not mistaken for a client fault):
   in each override whose title differed from the master's when the defaults were written (Task 39,
   F1). An ordinary account's events show the same patch when their alarms carry different
   descriptions.
-- A grantee at the `view` level is refused every `Calendar/set` update of its own entry, its
-  visibility and subscription flags included (Task 39, F3).
+- A grantee at the `view` level is refused every `Calendar/set` update of a shared property
+  (`description`, the one shared property a client can update; `shareWith` stays refused for a
+  key calendar). From the 1.2.3 upgrade it changes its own entry's personal properties, exactly
+  the ones upstream lets the reader of an ordinary calendar change (`crates/jmap/src/calendar/set.rs`,
+  the `shared_properties` test in `update_calendar` and the rule after it): `name`, `color`,
+  `sortOrder`, `timeZone`, `isSubscribed`, `isVisible`, `includeInAvailability`,
+  `defaultAlertsWithTime` and `defaultAlertsWithoutTime`, and any JSON-pointer patch; before, it
+  was refused these too (Task 39, F3). Over CalDAV a reader's PROPPATCH may set or remove only
+  `calendar-color` and `calendar-order` (upstream's personal predicate in
+  `crates/dav/src/calendar/proppatch.rs`); any other property, `displayname` included, needs
+  write access.
 - An attendee that creates, as its own copy, an event it does not organize and has already answered
   sends no reply from that create, and that copy does not schedule later edits either (R36-10, the
   final review's FC1-1; decided by the project owner on 2026-11-18 with no code change, spec 3.3). Accepting an invitation whose event is

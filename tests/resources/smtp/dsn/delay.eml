@@ -18,7 +18,7 @@ meout)
 
 
 --mime_boundary
-Content-Type: message/delivery-status; charset="utf-8"
+Content-Type: message/delivery-status
 Content-Transfer-Encoding: 7bit
 
 Reporting-MTA: dns;mx.example.org

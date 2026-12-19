@@ -215,7 +215,7 @@ def retain_log(directory, name, text):
 
 
 class ProductServer:
-    def __init__(self, binary, directory):
+    def __init__(self, binary, directory, *, public_origin=None):
         self.binary = str(Path(binary).resolve())
         self.directory = directory
         self.child = None
@@ -224,6 +224,7 @@ class ProductServer:
         self.redactor.credentials(*self.admin)
         self.http_port = port()
         self.url = f"http://127.0.0.1:{self.http_port}"
+        self.public_origin = self.url if public_origin is None else public_origin
         self.config = directory / "store.json"
         private_json(self.config, {"@type": "RocksDb", "path": str(directory / "data")})
         self.log = open(directory / "server.log", "wb")
@@ -285,7 +286,7 @@ class ProductServer:
             if key.startswith(("STALWART_", "ZA_")) or key == "CONFIG_PATH":
                 del env[key]
         env.update(STALWART_RECOVERY_ADMIN=":".join(self.admin), STALWART_HOSTNAME="localhost",
-                   STALWART_PUBLIC_URL=self.url)
+                   STALWART_PUBLIC_URL=self.public_origin)
         if recovery:
             env.update(STALWART_RECOVERY_MODE="1",
                        STALWART_RECOVERY_MODE_PORT=str(self.http_port),

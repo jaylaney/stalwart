@@ -35,6 +35,7 @@ impl SessionManager for ManageSieveSessionManager {
                 stream: session.stream,
                 in_flight: session.in_flight,
                 remote_addr: session.remote_ip,
+                za_stale_read: false,
             };
 
             if session
@@ -67,11 +68,7 @@ impl<T: SessionStream> Session<T> {
         loop {
             tokio::select! {
                 result = tokio::time::timeout(
-                    if !matches!(self.state, State::NotAuthenticated {..}) {
-                        self.server.core.imap.timeout_auth
-                    } else {
-                        self.server.core.imap.timeout_unauth
-                    },
+                    self.timeout(),
                     self.read(&mut buf)) => {
                         match result {
                             Ok(Ok(bytes_read)) => {
@@ -150,6 +147,7 @@ impl<T: SessionStream> Session<T> {
             server: self.server,
             receiver,
             remote_addr: self.remote_addr,
+            za_stale_read: false,
         })
     }
 }

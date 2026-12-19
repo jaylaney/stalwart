@@ -160,6 +160,21 @@ pub fn commit_bytes_override(account_id: Option<u32>) -> Option<usize> {
     }
 }
 
+/// The 1.2.3 upgrade (Task 8): `Store::write_batch` waits here before the
+/// second commit chunk of a batch whose current account is the pause's, so a
+/// test can make the vault record authoritative between two chunks.
+pub static SECOND_CHUNK_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+
+pub fn set_second_chunk_pause(pause: Option<Arc<Pause>>) {
+    *SECOND_CHUNK_PAUSE.lock().unwrap_or_else(|e| e.into_inner()) = pause;
+}
+
+pub async fn second_chunk_pause_point(account_id: Option<u32>) {
+    if let Some(account_id) = account_id {
+        wait(take_for(&SECOND_CHUNK_PAUSE, account_id)).await;
+    }
+}
+
 /// The account whose next batch fails before its second commit chunk.
 pub static SECOND_CHUNK_FAIL_ONCE: Mutex<Option<u32>> = Mutex::new(None);
 

@@ -4,7 +4,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
-use super::za_bearer::{TOKEN_KEYS_UNAVAILABLE, za_bearer_keys, za_bearer_refusal};
+use super::{
+    za_bearer::{TOKEN_KEYS_UNAVAILABLE, za_bearer_keys, za_bearer_refusal},
+    za_cache::{ZaEpochs, za_keyed_hit, za_publish},
+};
+use crate::is_exchange_enabled;
 use common::{
     HttpAuthCache, Server,
     auth::{
@@ -18,8 +22,14 @@ use directory::Credentials;
 use encodify::base64::LENIENT;
 use http_proto::{HttpRequest, HttpSessionData};
 use hyper::header;
+use mail_parser::Charset;
 use std::future::Future;
-use std::time::Instant;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BasicLogin {
+    Strict,
+    Exchange,
+}
 
 pub struct HttpAuthenticated {
     pub in_flight: Option<InFlight>,
@@ -53,7 +63,8 @@ impl Authenticator for Server {
                         http_cache.credential_id,
                         http_cache.token_scope,
                         session.remote_ip,
-                    )?;
+                    )?
+                    .with_revocation_epoch(epoch);
 
                     // Ruling 10 (mail ruling R35): an impersonation stays one.
                     if za_is_impersonation(token) {
@@ -62,7 +73,8 @@ impl Authenticator for Server {
 
                     if access_token.revision() == http_cache.revision
                         && let Some(access_token) =
-                            za_cache_hit(self, token, http_cache.account_id, access_token).await?
+                            za_ordinary_hit(self, token, http_cache.account_id, access_token)
+                                .await?
                     {
                         // Enforce authenticated rate limit
                         return self
@@ -76,12 +88,23 @@ impl Authenticator for Server {
                     }
                 }
 
-                // If the entry is not valid, remove the cached credentials and keys
+                // If the entry is not valid, remove the cached credentials
                 self.inner.cache.http_auth.remove(token);
-                self.inner
-                    .cache
-                    .za_keys
-                    .remove(&self.inner.cache.za_fingerprint(token));
+            }
+
+            // Upgrade design, Task 5 wave B: a key account's login is cached
+            // as a pair under its credential's fingerprint (`za_cache`).
+            if let Some(access_token) =
+                za_keyed_hit(self, mechanism, token, session.remote_ip, epoch).await?
+            {
+                return self
+                    .is_http_authenticated_request_allowed(&access_token, session.remote_ip)
+                    .await
+                    .map(|in_flight| HttpAuthenticated {
+                        in_flight,
+                        access_token,
+                        epoch,
+                    });
             }
 
             authenticate_uncached(self, mechanism, token, session, epoch).await
@@ -98,45 +121,25 @@ impl Authenticator for Server {
     }
 }
 
-/// The hit rule (interface sheet 2; C2). 1.0 keys `http_auth` on a hash of
-/// the raw token, so an entry cannot be dropped when its keys are evicted or
-/// swept: this rule alone keeps a key account's entry from being served
-/// without them. A key account's entry is served only with resident keys of
-/// the account's current authentication generation; `None` asks for a full
-/// verification. An ordinary account's entry takes upstream's path.
-async fn za_cache_hit(
+/// Upstream's raw-token hit, kept for ordinary accounts only (upgrade
+/// design, Task 5 wave B): a key account's login is never served from an
+/// entry keyed by its raw token, only from its keyed pair (`za_cache`), so
+/// such an entry asks for the keyed lookup (`None`) and is dropped by the
+/// caller. Fail closed: an account that cannot be read is not served.
+async fn za_ordinary_hit(
     server: &Server,
     token: &str,
     account_id: u32,
     access_token: AccessToken,
 ) -> trc::Result<Option<AccessToken>> {
-    let cache = &server.inner.cache;
-
-    // Fail closed: an account that cannot be read is not served from the cache.
-    let account = match server.account(account_id).await {
-        Ok(account) => account,
+    match server.account(account_id).await {
+        Ok(account) if !account.is_key_account() => Ok(Some(access_token)),
+        Ok(_) => Ok(None),
         Err(err) => {
-            cache.http_auth.remove(token);
-            cache.za_keys.remove(&cache.za_fingerprint(token));
-            return Err(err);
+            server.inner.cache.http_auth.remove(token);
+            Err(err)
         }
-    };
-
-    if !account.is_key_account() {
-        // Non-key account: unchanged upstream path.
-        return Ok(Some(access_token));
     }
-
-    // Generation fence (spec 5): the resident keys must still be present and
-    // belong to the account's current authentication generation.
-    let generation = account.za_generation();
-    Ok(cache
-        .za_keys
-        .get(&cache.za_fingerprint(token), Instant::now())
-        .filter(|keys| {
-            keys.account_id == account_id && keys.generation != 0 && keys.generation == generation
-        })
-        .map(|keys| access_token.with_session_keys(keys)))
 }
 
 /// Ruling 10: R35's impersonation marker, re-derived from the cached token
@@ -145,10 +148,16 @@ async fn za_cache_hit(
 /// entry. Every successful login whose username has the master form is an
 /// impersonation; the marker only restricts, so a false positive fails safe.
 fn za_is_impersonation(token: &str) -> bool {
-    matches!(
-        decode_plain_auth(token),
-        Some(Credentials::Basic { username, .. }) if UsernameParts::new(&username).is_master()
-    )
+    // Both of upstream's Basic forms are tried, whatever the Exchange setting
+    // is now: the entry may have been cached under the other one.
+    [BasicLogin::Strict, BasicLogin::Exchange]
+        .into_iter()
+        .any(|login| {
+            matches!(
+                decode_plain_auth(token, login),
+                Some(Credentials::Basic { username, .. }) if UsernameParts::new(&username).is_master()
+            )
+        })
 }
 
 /// Full verification of an Authorization header, caching the result under
@@ -162,10 +171,18 @@ async fn authenticate_uncached(
     session: &HttpSessionData,
     epoch: RevocationEpoch,
 ) -> trc::Result<HttpAuthenticated> {
+    // Task 5 wave B: the epochs a keyed fill is published under, read
+    // before verification.
+    let za_epochs = ZaEpochs::sample(server);
     // Ruling 28 (C3): the raw header value never reaches an error or event.
     let credentials = if mechanism.eq_ignore_ascii_case("basic") {
         // Decode the base64 encoded credentials
-        decode_plain_auth(token).ok_or_else(|| {
+        let login = if is_exchange_enabled(&server.core) {
+            BasicLogin::Exchange
+        } else {
+            BasicLogin::Strict
+        };
+        decode_plain_auth(token, login).ok_or_else(|| {
             trc::AuthEvent::Error
                 .into_err()
                 .details("Failed to decode Basic auth request.")
@@ -296,8 +313,16 @@ async fn authenticate_uncached(
                     Some(entry)
                 };
                 if let Some(entry) = entry.filter(|entry| cache.http_auth.is_live(entry)) {
-                    revocations.insert(&cache.http_auth, token, entry, epoch);
-                    za_insert_keys_fenced(server, token, &keys, epoch);
+                    za_publish(
+                        server,
+                        mechanism,
+                        token,
+                        entry,
+                        &keys,
+                        access_token.za_credential(),
+                        za_epochs,
+                    )
+                    .await;
                 }
             } else if keys_from_bearer {
                 return Err(za_bearer_refusal(
@@ -348,28 +373,6 @@ fn za_bearer_entry(
     Some(entry)
 }
 
-/// W-1 (fix-wave review): resident keys are inserted only while the
-/// revocation epoch is the one read before verification, and removed again if
-/// it moved during the insert, as `GrantRevocations::insert` fences its entry.
-/// A grant's invalidation advances the epoch before it removes the account's
-/// keys, so keys a revocation crossed never stay resident.
-fn za_insert_keys_fenced(
-    server: &Server,
-    token: &str,
-    keys: &std::sync::Arc<vault::session::SessionKeys>,
-    epoch: RevocationEpoch,
-) {
-    let cache = &server.inner.cache;
-    let revocations = &cache.grant_revocations;
-    if revocations.epoch() == epoch {
-        let fingerprint = cache.za_fingerprint(token);
-        cache.za_insert_keys(fingerprint, keys.clone(), Instant::now());
-        if revocations.epoch() != epoch {
-            cache.za_keys.remove(&fingerprint);
-        }
-    }
-}
-
 /// Test-only pause points, each keyed on an account id and one-shot: only
 /// the first request for that account reaching the point takes the pause;
 /// requests for other accounts pass through and leave it set. `PAUSE` sits
@@ -379,6 +382,12 @@ fn za_insert_keys_fenced(
 /// `PUBLISH_PAUSE` sits in `app-password` between the Pending wrap and the
 /// registry credential (interleaving tests); `REGISTERED_PAUSE` sits in
 /// `app-password` after the registry write, before the publication.
+/// Upgrade design, Task 5 wave B (`za_cache`): `FILL_STAGED_PAUSE` sits in
+/// a keyed fill between staging the HTTP half and publishing the resident
+/// keys; `FILL_PUBLISHED_PAUSE` after the publication, before its recheck;
+/// and `HIT_PAUSE` in a keyed hit between reading the resident entry and
+/// reading its HTTP half; `HIT_CHECKED_PAUSE` (task 5 fix wave, review R9)
+/// in a keyed hit after its account check, before its final recheck.
 #[cfg(feature = "test_mode")]
 pub mod za_test {
     use std::sync::{Arc, Mutex};
@@ -408,6 +417,14 @@ pub mod za_test {
 
     pub static REGISTERED_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
 
+    pub static FILL_STAGED_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+
+    pub static FILL_PUBLISHED_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+
+    pub static HIT_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+
+    pub static HIT_CHECKED_PAUSE: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+
     pub fn set(pause: Option<Arc<Pause>>) {
         *PAUSE.lock().unwrap_or_else(|e| e.into_inner()) = pause;
     }
@@ -422,6 +439,24 @@ pub mod za_test {
 
     pub fn set_registered(pause: Option<Arc<Pause>>) {
         *REGISTERED_PAUSE.lock().unwrap_or_else(|e| e.into_inner()) = pause;
+    }
+
+    pub fn set_fill_staged(pause: Option<Arc<Pause>>) {
+        *FILL_STAGED_PAUSE.lock().unwrap_or_else(|e| e.into_inner()) = pause;
+    }
+
+    pub fn set_fill_published(pause: Option<Arc<Pause>>) {
+        *FILL_PUBLISHED_PAUSE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = pause;
+    }
+
+    pub fn set_hit(pause: Option<Arc<Pause>>) {
+        *HIT_PAUSE.lock().unwrap_or_else(|e| e.into_inner()) = pause;
+    }
+
+    pub fn set_hit_checked(pause: Option<Arc<Pause>>) {
+        *HIT_CHECKED_PAUSE.lock().unwrap_or_else(|e| e.into_inner()) = pause;
     }
 
     fn take_for(slot: &Mutex<Option<Arc<Pause>>>, account_id: u32) -> Option<Arc<Pause>> {
@@ -455,6 +490,22 @@ pub mod za_test {
 
     pub(crate) async fn registered_pause_point(account_id: u32) {
         wait_at(&REGISTERED_PAUSE, account_id).await;
+    }
+
+    pub(crate) async fn fill_staged_pause_point(account_id: u32) {
+        wait_at(&FILL_STAGED_PAUSE, account_id).await;
+    }
+
+    pub(crate) async fn fill_published_pause_point(account_id: u32) {
+        wait_at(&FILL_PUBLISHED_PAUSE, account_id).await;
+    }
+
+    pub(crate) async fn hit_pause_point(account_id: u32) {
+        wait_at(&HIT_PAUSE, account_id).await;
+    }
+
+    pub(crate) async fn hit_checked_pause_point(account_id: u32) {
+        wait_at(&HIT_CHECKED_PAUSE, account_id).await;
     }
 
     #[cfg(test)]
@@ -527,14 +578,50 @@ impl HttpHeaders for HttpRequest {
     }
 }
 
-fn decode_plain_auth(token: &str) -> Option<Credentials> {
-    LENIENT.decode_to_string(token).ok().and_then(|token| {
-        token
-            .split_once(':')
-            .map(|(login, secret)| Credentials::Basic {
-                username: login.trim().to_lowercase(),
+fn decode_plain_auth(token: &str, login: BasicLogin) -> Option<Credentials> {
+    match login {
+        BasicLogin::Strict => LENIENT.decode_to_string(token).ok().and_then(|token| {
+            token
+                .split_once(':')
+                .map(|(login, secret)| Credentials::Basic {
+                    username: login.trim().to_lowercase(),
+                    secret: secret.to_string(),
+                    mfa_token: None,
+                })
+        }),
+        BasicLogin::Exchange => {
+            let token = match String::from_utf8(LENIENT.decode(token).ok()?) {
+                Ok(token) => token,
+                Err(err) => Charset::Windows1252.decode_owned(err.into_bytes()),
+            };
+            let (login, secret) = token.split_once(':')?;
+            let username = match login.split_once('%') {
+                Some((account, master)) => {
+                    let mut username = without_domain(account)?.to_lowercase();
+                    username.push('%');
+                    username.push_str(&without_domain(master)?.to_lowercase());
+                    username
+                }
+                None => without_domain(login)?.to_lowercase(),
+            };
+            Some(Credentials::Basic {
+                username,
                 secret: secret.to_string(),
                 mfa_token: None,
             })
-    })
+        }
+    }
 }
+
+fn without_domain(login: &str) -> Option<&str> {
+    let login = login
+        .rsplit_once('\\')
+        .map_or(login, |(_, user)| user)
+        .trim();
+    (!login.is_empty()).then_some(login)
+}
+
+#[cfg(all(test, stalwart_tests))]
+#[rustfmt::skip]
+#[path = "../../../../../stalwart-tests/unit/http/src/auth/authenticate/tests.rs"]
+mod tests;

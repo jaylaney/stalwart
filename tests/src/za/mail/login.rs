@@ -87,7 +87,7 @@ pub async fn test(test: &mut TestServer) {
 /// and counts relative to what is left.
 fn baseline(test: &TestServer, id: u32) -> usize {
     let caches = &test.server.inner.cache;
-    caches.za_keys.remove_account(id);
+    caches.za_remove_account_keys(id);
     caches.grant_revocations.clear(&caches.http_auth);
     live_keys(id)
 }
@@ -420,30 +420,64 @@ async fn starttls_keeps_keys(test: &TestServer, id: u32) {
     let line = plain_line(&mut plain, "s1 ").await;
     assert!(line.starts_with("s1 OK"), "{line}");
     assert_eq!(live_keys(id), base + 1);
+    // v1.2.3 accepts STARTTLS only in the Not Authenticated state (RFC
+    // 9051), for every account, so an authenticated session can no longer
+    // be upgraded: the refusal leaves the keyed session as it was.
     plain.get_mut().write_all(b"s2 STARTTLS\r\n").await.unwrap();
     let line = plain_line(&mut plain, "s2 ").await;
-    assert!(line.starts_with("s2 OK"), "{line}");
+    assert!(line.starts_with("s2 BAD"), "{line}");
+    assert_eq!(
+        live_keys(id),
+        base + 1,
+        "the refused STARTTLS kept the keys"
+    );
+    plain
+        .get_mut()
+        .write_all(b"s3 SELECT INBOX\r\n")
+        .await
+        .unwrap();
+    let line = plain_line(&mut plain, "s3 ").await;
+    assert!(line.starts_with("s3 OK"), "{line}");
+    plain.get_mut().write_all(b"s4 LOGOUT\r\n").await.unwrap();
+    let line = plain_line(&mut plain, "s4 ").await;
+    assert!(line.starts_with("s4 OK"), "{line}");
+    drop(plain);
+    assert_keys_within(id, base, LOGOUT_DROP, "LOGOUT drops the keys").await;
+
+    // Upgraded before login, the session authenticates over TLS and holds
+    // the keys there.
+    let mut plain = BufReader::new(TcpStream::connect(IMAP_PLAIN).await.unwrap());
+    plain_line(&mut plain, "* OK").await;
+    plain.get_mut().write_all(b"t1 STARTTLS\r\n").await.unwrap();
+    let line = plain_line(&mut plain, "t1 ").await;
+    assert!(line.starts_with("t1 OK"), "{line}");
     assert!(
         plain.buffer().is_empty(),
         "nothing read past the STARTTLS answer"
     );
-
     let mut tls = Conn::upgrade(plain.into_inner()).await;
-    tls.exchange("s3 SELECT INBOX\r\n", "s3 OK").await;
-    tls.exchange("s4 FETCH 1:* FLAGS\r\n", "s4 OK").await;
-    assert_eq!(
-        live_keys(id),
-        base + 1,
-        "the keys follow the session into TLS"
-    );
-    tls.exchange("s5 LOGOUT\r\n", "s5 OK").await;
+    tls.exchange(
+        &format!("t2 AUTHENTICATE PLAIN {}\r\n", plain_sasl(NAME, STRONG)),
+        "t2 OK",
+    )
+    .await;
+    tls.exchange("t3 SELECT INBOX\r\n", "t3 OK").await;
+    tls.exchange("t4 FETCH 1:* FLAGS\r\n", "t4 OK").await;
+    assert_eq!(live_keys(id), base + 1, "the TLS session holds the keys");
+    tls.exchange("t5 LOGOUT\r\n", "t5 OK").await;
     assert_keys_within(id, base, LOGOUT_DROP, "LOGOUT drops the keys").await;
 }
 
-/// Mail spec 4 (RF-4): a password change ends no open session; the old
-/// password no longer logs in and the new one reads the same message.
+/// Mail spec 4 (RF-4): the old password no longer logs in and the new one
+/// reads the same message. v1.2.3 checks each IMAP command's access and
+/// ends a session whose credential changed, for every account (a key
+/// account's credential version is its binding, release 6 D19), so the
+/// open session now ends with `BYE` and its keys are dropped, where RF-4
+/// had it read on.
 async fn rf_4_password_change_mid_session(test: &TestServer) {
     println!("rf_4_password_change_mid_session");
+    let id = test.account(NAME).id().document_id();
+    let base = baseline(test, id);
     deliver(
         test,
         "sender@example.org",
@@ -465,9 +499,15 @@ async fn rf_4_password_change_mid_session(test: &TestServer) {
     .await
     .expect(200);
     first.send("FETCH 1 (BODY[])").await;
-    let before = body_literal(&first.assert_read(Type::Tagged, ResponseType::Ok).await);
-    assert!(before.contains(BODY_CANARY), "{before}");
-    assert_eq!(before, opened, "the open session reads the same bytes");
+    let bye = first.read(Type::Untagged).await;
+    assert!(
+        bye.last()
+            .is_some_and(|line| line.starts_with("* BYE Account access changed")),
+        "{bye:?}"
+    );
+    first.assert_disconnect().await;
+    assert_keys_within(id, base, LOGOUT_DROP, "the ended session drops the keys").await;
+    let before = opened;
 
     let mut second = ImapConnection::connect(b"_b ").await;
     let refused = imap_refused(&mut second, NAME, STRONG).await;
@@ -480,9 +520,9 @@ async fn rf_4_password_change_mid_session(test: &TestServer) {
     second.send("FETCH 1 (BODY[])").await;
     let after = body_literal(&second.assert_read(Type::Tagged, ResponseType::Ok).await);
     assert_eq!(after, before, "the new password reads the same bytes");
+    second.send_ok("LOGOUT").await;
     // The `pk`-sealed message opens with the new password's keys: the
     // private key is unchanged by the password change.
-    let id = test.account(NAME).id().document_id();
     let document_id = *message_ids(test, id).await.last().unwrap();
     let (_, raw) = open_message(test, id, NEW, document_id).await;
     assert!(
@@ -496,6 +536,4 @@ async fn rf_4_password_change_mid_session(test: &TestServer) {
     )
     .await
     .expect(200);
-    first.send_ok("LOGOUT").await;
-    second.send_ok("LOGOUT").await;
 }

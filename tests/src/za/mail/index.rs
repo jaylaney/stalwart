@@ -22,7 +22,8 @@ use crate::{
             lower_changes_history, manifest_bytes, pop3_delete, principal_blob_links,
             purge_account, read_manifest, run_search_pass, search_config_guard, simulate_restart,
             temporary_blob_hashes, wait_for_delivery, write_manifest_bytes, za_bearer_jmap,
-            za_keyed_grant, za_revoke_grant, za_search_thread_part, za_setup_token, za_unlock,
+            za_index_current, za_keyed_grant, za_revoke_grant, za_search_thread_part,
+            za_setup_token, za_unlock,
         },
     },
     za::{
@@ -37,7 +38,7 @@ use common::za::{
         ZaSearchConfig,
         cache::EvictReason,
         error::{LoadFailure, LossClass, NoMapReason, TransientClass},
-        load::{ObservedLoadError, entry_outcome},
+        load::{MapLoss, ObservedLoadError, entry_outcome},
         seal::{parse_thread_blob, za_search_key},
         setup::za_setup_manifest,
         trace::{
@@ -49,9 +50,10 @@ use common::za::{
         SearchBlobTimeoutOnce, reset_za_search_counters, set_search_blob_fail_once,
         set_search_blob_slow, set_search_commit_pause, set_search_config_override,
         set_search_destroy_fail_once, set_search_destroy_pause, set_search_hold_expire,
-        set_search_open_fail_all, set_search_pass_pause, set_search_post_unlink_pause,
-        set_search_rebuild_create_pause, set_search_recovery_pause, set_search_snapshot_pause,
-        set_search_swap_pause, set_search_swap_skip, za_search_blob_reads, za_search_message_opens,
+        set_search_manifest_fail_once, set_search_open_fail_all, set_search_pass_pause,
+        set_search_post_unlink_pause, set_search_rebuild_create_pause, set_search_recovery_pause,
+        set_search_snapshot_pause, set_search_swap_pause, set_search_swap_skip,
+        za_search_blob_reads, za_search_message_opens,
     },
 };
 use email::{
@@ -62,7 +64,9 @@ use email::{
         changes::ZaRetainedBound,
         ensure::{Unavailable, ZaSearchEnsure, is_current},
         pass::{PassOutcome, ZaSearchPass},
-        rebuild::{RebuildStarted, ZaSearchRebuild, za_search_content_needs_rebuild},
+        rebuild::{
+            ContentRebuildReason, RebuildStarted, ZaSearchRebuild, za_search_content_needs_rebuild,
+        },
     },
 };
 use imap_proto::ResponseType;
@@ -110,6 +114,7 @@ pub async fn test(test: &mut TestServer) {
     println!("Running zero-access mail index pass tests...");
     pr84_retry_followup_tests(test).await;
     let admin = test.account("admin@example.com").clone();
+    upgrade_v1_rebuild_and_destroy(test, &admin).await;
     let key = key_mail_account(test, "keymail46@example.com", "Keymail-46!").await;
     let split = key_mail_account(test, "keymail47@example.com", "Keymail-47!").await;
     let plain = admin
@@ -3694,7 +3699,7 @@ async fn case_invalidation_between_commit_and_swap(test: &TestServer, key: &Acco
         .cache
         .za_search
         .remove_account(id, EvictReason::Invalidation);
-    test.server.inner.cache.za_keys.remove_account(id);
+    test.server.inner.cache.za_remove_account_keys(id);
     assert!(matches!(
         parked.finish().await,
         PassOutcome::Advanced {
@@ -5430,7 +5435,7 @@ async fn case_f7_newer_format_is_no_map(test: &TestServer, key: &Account) {
     let id = account_id(key);
     let original = manifest_bytes(test, id).await.unwrap();
     let mut newer = original.clone();
-    newer[0] = store::za_search::SEARCH_FORMAT_V1 + 1;
+    newer[0] = store::za_search::SEARCH_MANIFEST_V2 + 1;
     write_manifest_bytes(test, id, Some(newer.clone())).await;
     simulate_restart(test, id).await;
     assert_eq!(
@@ -8075,4 +8080,694 @@ async fn case_warm_full_merge_missing_budget(test: &TestServer, key: &Account, p
     }
     assert_eq!(pass(test, key).await, PassOutcome::Current);
     println!("Warm missing-ID pruning at pressure={pressure}: scratch={scratch}");
+}
+
+/// Search across the 1.2.3 upgrade: a released v1 index is authenticated,
+/// classified as stale and rebuilt by the first keyed request at a fresh
+/// epoch, its old blobs unlinked; a keyless reset, a deletion and a v1
+/// destroying marker clean it up from the v1 inventory, falling back to the
+/// account's Principal link scan when that inventory cannot be traversed.
+async fn upgrade_v1_rebuild_and_destroy(test: &mut TestServer, admin: &Account) {
+    println!("Running the v1 search manifest upgrade cases...");
+    let live = key_mail_account(test, "keymail70@example.com", "Keymail-70!").await;
+    case_upgrade_v1_first_keyed_request(test, &live).await;
+    case_upgrade_v1_two_first_clients_collide(test, &live).await;
+    case_upgrade_v1_concurrent_clients_converge(test, &live).await;
+    case_upgrade_v1_newer_format_stays_unavailable(test, &live).await;
+    case_upgrade_v1_transient_read_retries(test, &live).await;
+    case_upgrade_v1_content_recovery_refuses(test, &live).await;
+    case_upgrade_v1_operator_reindex_resets(test, admin, &live).await;
+    clean_messages(test, &live).await;
+
+    let chains = key_mail_account(test, "keymail71@example.com", "Keymail-71!").await;
+    case_upgrade_v1_inventory_fallbacks(test, &chains).await;
+    clean_messages(test, &chains).await;
+
+    case_upgrade_v1_deletion_before_rebuild(test, admin).await;
+    case_upgrade_v1_destroying_marker_resumes(test, admin, true).await;
+    case_upgrade_v1_destroying_marker_resumes(test, admin, false).await;
+    case_upgrade_v1_parked_rebuild_loses_to_destruction(test, admin).await;
+
+    for account in [&live, &chains] {
+        test.destroy_all_mailboxes(account).await;
+    }
+    test.wait_for_tasks().await;
+}
+
+/// Store `value` as the released fork's v1 manifest and drop the caches a
+/// restart onto the new binary would not have.
+async fn plant_v1(test: &TestServer, account: &Account, value: ManifestValue) -> Vec<u8> {
+    let id = account_id(account);
+    let keys = za_unlock(test, id, account.secret()).await;
+    let bytes = value.encode_v1(&za_search_key(keys.swk()));
+    write_manifest_bytes(test, id, Some(bytes.clone())).await;
+    simulate_restart(test, id).await;
+    bytes
+}
+
+async fn stale_loss(test: &TestServer, account: &Account, v1: &[u8]) -> MapLoss {
+    let id = account_id(account);
+    let keys = za_unlock(test, id, account.secret()).await;
+    let loss = match test.server.za_search_entry(id, &keys).await {
+        Err(ObservedLoadError::MapLoss(loss)) => loss,
+        Err(other) => panic!("a v1 index did not read as stale map loss: {other:?}"),
+        Ok(_) => panic!("a keyed read served a v1 index as current"),
+    };
+    assert_eq!(loss.class(), LossClass::ManifestStaleVersion);
+    assert_eq!(loss.raw(), Some(v1));
+    // The keyed read classifies; it never rewrites the observed bytes.
+    assert_eq!(manifest_bytes(test, id).await.as_deref(), Some(v1));
+    loss
+}
+
+fn traced_value(event: &super::TracedEvent, wanted: Key, text: &str) -> bool {
+    event.keys.iter().any(|(key, value)| {
+        *key == wanted && matches!(value, TraceValue::String(value) if value.as_str() == text)
+    })
+}
+
+fn rebuild_boundaries(events: &[super::TracedEvent], id: u32) -> usize {
+    events
+        .iter()
+        .filter(|event| {
+            rebuild_trace(event, id, "rebuild") && traced_value(event, Key::Reason, "boundary")
+        })
+        .count()
+}
+
+/// The rebuild preparations of `reason`: one per writer that prepared a
+/// replacement and reached its commit, won or lost.
+fn rebuild_preparations(events: &[super::TracedEvent], id: u32, reason: &str) -> usize {
+    events
+        .iter()
+        .filter(|event| {
+            rebuild_trace(event, id, "rebuild") && traced_value(event, Key::Reason, reason)
+        })
+        .count()
+}
+
+fn lost_writes(events: &[super::TracedEvent], id: u32) -> usize {
+    events
+        .iter()
+        .filter(|event| event.account_id == Some(u64::from(id)) && event.details == ZA_SEARCH_LOST)
+        .count()
+}
+
+fn stale_rebuild_source(events: &[super::TracedEvent], id: u32, reason: &str) -> Option<String> {
+    events.iter().find_map(|event| {
+        (rebuild_trace(event, id, "rebuild") && traced_value(event, Key::Reason, reason))
+            .then(|| {
+                event
+                    .keys
+                    .iter()
+                    .find_map(|(key, value)| match (key, value) {
+                        (Key::Source, TraceValue::String(source)) => Some(source.to_string()),
+                        _ => None,
+                    })
+            })
+            .flatten()
+    })
+}
+
+fn assert_unlinked(current: &[BlobHash], old: &[BlobHash]) {
+    assert!(
+        old.iter().all(|hash| !current.contains(hash)),
+        "the rebuild left an old index link"
+    );
+}
+
+async fn case_upgrade_v1_first_keyed_request(test: &TestServer, key: &Account) {
+    println!("case_upgrade_v1_first_keyed_request");
+    let id = account_id(key);
+    append_recovery_messages(test, key, 3).await;
+    za_index_current(key).await;
+    let old = index(test, id).await;
+    assert_manifest_links(test, id, &old).await;
+    let old_links = principal_hashes(test, id).await;
+    assert!(!old_links.is_empty());
+    let since = recovery_state(&recovery_changes(key, "Email/changes", &State::Initial).await);
+
+    let v1 = plant_v1(test, key, ManifestValue::Index(old.clone())).await;
+    let loss = stale_loss(test, key, &v1).await;
+
+    let traces = Traced::start(&[ZA_SEARCH_EVENT_TYPE]);
+    let keys = za_unlock(test, id, key.secret()).await;
+    assert_eq!(
+        test.server
+            .za_search_rebuild_start(id, &keys, loss, None)
+            .await
+            .unwrap(),
+        RebuildStarted::Written
+    );
+    let written = manifest_bytes(test, id).await.unwrap();
+    assert_eq!(written[0], 2, "the replacement is written as version 2");
+    let first = index(test, id).await;
+    assert_eq!(first.revision, old.revision + 1);
+    assert!(first.epoch > old.epoch, "{first:?}");
+    assert!(first.cursor.is_some(), "the rebuild starts a cursor");
+    assert!(first.thread_blobs.is_empty() && first.content.is_none());
+    assert_unlinked(&principal_hashes(test, id).await, &old_links);
+
+    // Until the rebuild's passes finish, a content search is unavailable.
+    {
+        let entry = test.server.inner.cache.za_search.entry(id);
+        let held = entry.pass_lock.lock().await;
+        let _config = search_config_guard!(test, wait_secs: 1);
+        assert_search_unavailable(&recovery_query(key, Some("recoveryneedle")).await);
+        drop(held);
+    }
+
+    za_index_current(key).await;
+    assert_eq!(
+        queried(&recovery_query(key, Some("recoveryneedle")).await).len(),
+        3
+    );
+    let rebuilt = index(test, id).await;
+    assert_eq!(rebuilt.epoch, first.epoch);
+    assert!(rebuilt.cursor.is_none());
+    let mut imap = ImapConnection::connect(b"_upgrade ").await;
+    imap.authenticate(key.name(), key.secret()).await;
+    imap.send_ok("SELECT INBOX").await;
+    imap.send("SEARCH BODY recoveryneedle").await;
+    let lines = imap.assert_read(Type::Tagged, ResponseType::Ok).await;
+    assert!(
+        lines.iter().any(|line| line.starts_with("* SEARCH 1 2 3")),
+        "{lines:?}"
+    );
+    imap.send_ok("LOGOUT").await;
+
+    // One resync boundary: the old state cannot calculate changes, the new
+    // one has none.
+    assert_eq!(
+        recovery_changes(key, "Email/changes", &since)
+            .await
+            .error_type_at(0),
+        Some("cannotCalculateChanges"),
+    );
+    let query = recovery_query(key, Some("recoveryneedle")).await;
+    let since = State::parse(query.method_response()["queryState"].as_str().unwrap()).unwrap();
+    assert_no_changes(
+        &recovery_changes(key, "Email/changes", &since).await,
+        "Email/changes",
+    );
+
+    // A restart continues from the new manifest without a second rebuild.
+    simulate_restart(test, id).await;
+    assert_eq!(
+        queried(&recovery_query(key, Some("recoveryneedle")).await).len(),
+        3
+    );
+    assert_eq!(index(test, id).await.epoch, first.epoch);
+    assert_no_changes(
+        &recovery_changes(key, "Email/changes", &since).await,
+        "Email/changes",
+    );
+
+    let events = traces.finish().await;
+    assert_eq!(rebuild_boundaries(&events, id), 1, "{events:?}");
+    assert_eq!(
+        stale_rebuild_source(&events, id, "manifest_stale_version").as_deref(),
+        Some("inventory"),
+        "{events:?}"
+    );
+}
+
+/// Two first keyed clients observe the same version 1 bytes. The first is
+/// parked after preparing its replacement; the second commits; the first's
+/// commit then fails its assertion on the observed bytes. Exactly one rebuild
+/// commits, its revision is the observed one plus one, and both clients read
+/// the one fresh epoch it set.
+async fn case_upgrade_v1_two_first_clients_collide(test: &TestServer, key: &Account) {
+    println!("case_upgrade_v1_two_first_clients_collide");
+    let id = account_id(key);
+    let current = index(test, id).await;
+    let old_links = principal_hashes(test, id).await;
+    assert!(!old_links.is_empty());
+    let v1 = plant_v1(test, key, ManifestValue::Index(current.clone())).await;
+    let loss_a = stale_loss(test, key, &v1).await;
+    let loss_b = stale_loss(test, key, &v1).await;
+
+    let traces = Traced::start(&[ZA_SEARCH_EVENT_TYPE]);
+    let keys_a = za_unlock(test, id, key.secret()).await;
+    let server = test.server.clone();
+    let first = HookParked::start(id, set_search_rebuild_create_pause, async move {
+        server
+            .za_search_rebuild_start(id, &keys_a, loss_a, None)
+            .await
+    })
+    .await;
+    // The parked writer has prepared its batch and written nothing.
+    assert_eq!(
+        manifest_bytes(test, id).await.as_deref(),
+        Some(v1.as_slice())
+    );
+
+    // The pause is one-shot, so the second writer runs to its commit.
+    let keys_b = za_unlock(test, id, key.secret()).await;
+    assert_eq!(
+        test.server
+            .za_search_rebuild_start(id, &keys_b, loss_b, None)
+            .await
+            .unwrap(),
+        RebuildStarted::Written
+    );
+    let written = manifest_bytes(test, id).await.unwrap();
+    assert_eq!(written[0], 2, "the replacement is written as version 2");
+    let replaced = index(test, id).await;
+    assert_eq!(replaced.revision, current.revision + 1);
+    assert!(replaced.epoch > current.epoch, "{replaced:?}");
+    assert_unlinked(&principal_hashes(test, id).await, &old_links);
+
+    assert_eq!(
+        first.finish().await.unwrap(),
+        RebuildStarted::LostToAnotherNode
+    );
+    assert_eq!(
+        manifest_bytes(test, id).await.unwrap(),
+        written,
+        "the losing writer changed field 152"
+    );
+    let events = traces.finish().await;
+    assert_eq!(rebuild_boundaries(&events, id), 1, "{events:?}");
+    assert_eq!(
+        rebuild_preparations(&events, id, "manifest_stale_version"),
+        2,
+        "{events:?}"
+    );
+    assert_eq!(lost_writes(&events, id), 1, "{events:?}");
+
+    // Both clients now read the winner's epoch, and the passes complete.
+    za_index_current(key).await;
+    assert_eq!(
+        queried(&recovery_query(key, Some("recoveryneedle")).await).len(),
+        3
+    );
+    assert_eq!(index(test, id).await.epoch, replaced.epoch);
+}
+
+async fn case_upgrade_v1_concurrent_clients_converge(test: &TestServer, key: &Account) {
+    println!("case_upgrade_v1_concurrent_clients_converge");
+    let id = account_id(key);
+    let current = index(test, id).await;
+    let old_links = principal_hashes(test, id).await;
+    plant_v1(test, key, ManifestValue::Index(current.clone())).await;
+
+    let traces = Traced::start(&[ZA_SEARCH_EVENT_TYPE]);
+    let (query, get, _) = tokio::join!(
+        recovery_query(key, Some("recoveryneedle")),
+        recovery_get(key),
+        deliver_one(test, key, "Delivered during the upgrade rebuild"),
+    );
+    // Each client is served or told the index is rebuilding. A served query
+    // answers from a current content part, so it holds every old match.
+    if query.name_at(0) != "Email/query" {
+        assert_search_unavailable(&query);
+    } else {
+        assert_eq!(queried(&query).len(), 3, "{:?}", query.0);
+    }
+    if get.name_at(0) != "Email/get" {
+        assert_eq!(
+            get.error_type_at(0),
+            Some("serverUnavailable"),
+            "{:?}",
+            get.0
+        );
+    }
+
+    za_index_current(key).await;
+    assert_eq!(get_recovery_ids(key).await.len(), 4);
+    assert_eq!(
+        queried(&recovery_query(key, Some("recoveryneedle")).await).len(),
+        3
+    );
+    let after = index(test, id).await;
+    assert!(after.epoch > current.epoch, "{after:?}");
+    assert!(after.revision > current.revision);
+    assert_unlinked(&principal_hashes(test, id).await, &old_links);
+    let events = traces.finish().await;
+    assert_eq!(
+        rebuild_boundaries(&events, id),
+        1,
+        "concurrent clients must converge on one rebuild: {events:?}"
+    );
+    // Every further writer that prepared a replacement lost its commit.
+    let preparations = rebuild_preparations(&events, id, "manifest_stale_version");
+    assert!(preparations >= 1, "{events:?}");
+    assert!(
+        lost_writes(&events, id) >= preparations - 1,
+        "a second preparation committed: {events:?}"
+    );
+    // The single boundary set the epoch every client now reads.
+    let boundary = events
+        .iter()
+        .find(|event| {
+            rebuild_trace(event, id, "rebuild") && traced_value(event, Key::Reason, "boundary")
+        })
+        .and_then(|event| {
+            event
+                .keys
+                .iter()
+                .find_map(|(key, value)| match (key, value) {
+                    (Key::ChangeId, TraceValue::UInt(change_id)) => Some(*change_id),
+                    _ => None,
+                })
+        });
+    assert_eq!(boundary, Some(after.epoch), "{events:?}");
+}
+
+async fn case_upgrade_v1_newer_format_stays_unavailable(test: &TestServer, key: &Account) {
+    println!("case_upgrade_v1_newer_format_stays_unavailable");
+    let id = account_id(key);
+    let original = manifest_bytes(test, id).await.unwrap();
+    let mut newer = original.clone();
+    newer[0] = 3;
+    write_manifest_bytes(test, id, Some(newer.clone())).await;
+    simulate_restart(test, id).await;
+    let keys = za_unlock(test, id, key.secret()).await;
+    assert!(matches!(
+        test.server.za_search_entry(id, &keys).await,
+        Err(ObservedLoadError::Other(LoadFailure::NoMap(
+            NoMapReason::NewerFormat
+        )))
+    ));
+    assert_search_unavailable(&recovery_query(key, Some("recoveryneedle")).await);
+    assert_eq!(manifest_bytes(test, id).await.unwrap(), newer);
+    write_manifest_bytes(test, id, Some(original)).await;
+    simulate_restart(test, id).await;
+}
+
+async fn case_upgrade_v1_transient_read_retries(test: &TestServer, key: &Account) {
+    println!("case_upgrade_v1_transient_read_retries");
+    let id = account_id(key);
+    let current = index(test, id).await;
+    let v1 = plant_v1(test, key, ManifestValue::Index(current.clone())).await;
+    let keys = za_unlock(test, id, key.secret()).await;
+    set_search_manifest_fail_once(Some(id));
+    let first = test.server.za_search_entry(id, &keys).await;
+    set_search_manifest_fail_once(None);
+    assert!(
+        matches!(
+            first,
+            Err(ObservedLoadError::Other(LoadFailure::Transient(
+                TransientClass::Store
+            )))
+        ),
+        "a transient manifest read must stay retryable"
+    );
+    assert_eq!(manifest_bytes(test, id).await.unwrap(), v1);
+    stale_loss(test, key, &v1).await;
+    za_index_current(key).await;
+    let after = index(test, id).await;
+    assert!(after.revision > current.revision);
+    assert!(after.epoch > current.epoch);
+}
+
+async fn case_upgrade_v1_content_recovery_refuses(test: &TestServer, key: &Account) {
+    println!("case_upgrade_v1_content_recovery_refuses");
+    let id = account_id(key);
+    let current = index(test, id).await;
+    // A suspended content part is the observation a content-only rebuild
+    // would act on. A v1 observation must never be extended that way.
+    let mut suspended = current.clone();
+    suspended.content_to.suspended = true;
+    let v1 = plant_v1(test, key, ManifestValue::Index(suspended)).await;
+    let keys = za_unlock(test, id, key.secret()).await;
+    let refused = test
+        .server
+        .za_search_content_rebuild_start(id, &keys, ContentRebuildReason::CapRaised, None)
+        .await;
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|err| err.is_assertion_failure()),
+        "content recovery wrote from a v1 observation: {refused:?}"
+    );
+    assert_eq!(manifest_bytes(test, id).await.unwrap(), v1);
+    za_index_current(key).await;
+    let after = index(test, id).await;
+    assert!(after.epoch > current.epoch);
+    assert!(!after.content_to.suspended);
+}
+
+async fn case_upgrade_v1_operator_reindex_resets(
+    test: &TestServer,
+    admin: &Account,
+    key: &Account,
+) {
+    println!("case_upgrade_v1_operator_reindex_resets");
+    let id = account_id(key);
+    let current = index(test, id).await;
+    let old_links = principal_hashes(test, id).await;
+    assert!(!old_links.is_empty());
+    plant_v1(test, key, ManifestValue::Index(current)).await;
+    // The operator's reindex resets the unrebuilt v1 index keylessly, from
+    // its inventory, before any keyed request.
+    reindex_account(test, admin, key).await;
+    assert!(manifest_bytes(test, id).await.is_none());
+    assert!(principal_hashes(test, id).await.is_empty());
+    za_index_current(key).await;
+    assert_eq!(
+        queried(&recovery_query(key, Some("recoveryneedle")).await).len(),
+        3
+    );
+    assert_eq!(manifest_bytes(test, id).await.unwrap()[0], 2);
+    assert_manifest_links(test, id, &index(test, id).await).await;
+}
+
+async fn case_upgrade_v1_inventory_fallbacks(test: &TestServer, key: &Account) {
+    println!("case_upgrade_v1_inventory_fallbacks");
+    let id = account_id(key);
+    let _config = search_config_guard!(test, segments: 8, absent_retry_secs: 0);
+    for number in 1..=4 {
+        deliver_one(test, key, &format!("upgradechain fixture {number}")).await;
+        advanced(test, key, true).await;
+    }
+
+    // A broken content chain: the cleanup falls back to the account scan.
+    let manifest = index(test, id).await;
+    let content = content_hashes(test, &manifest).await;
+    assert!(content.len() >= 3, "{content:?}");
+    let old_links = principal_hashes(test, id).await;
+    test.server
+        .blob_store()
+        .delete_blob(content[1].as_slice())
+        .await
+        .unwrap();
+    plant_v1(test, key, ManifestValue::Index(manifest.clone())).await;
+    let traces = Traced::start(&[ZA_SEARCH_EVENT_TYPE]);
+    za_index_current(key).await;
+    assert_eq!(
+        queried(&recovery_query(key, Some("upgradechain")).await).len(),
+        4
+    );
+    let events = traces.finish().await;
+    assert_eq!(
+        stale_rebuild_source(&events, id, "manifest_stale_version").as_deref(),
+        Some("scan"),
+        "{events:?}"
+    );
+    assert_unlinked(&principal_hashes(test, id).await, &old_links);
+    assert!(index(test, id).await.epoch > manifest.epoch);
+
+    // A missing thread blob does not break the chain: the inventory unlinks.
+    let manifest = index(test, id).await;
+    assert!(!manifest.thread_blobs.is_empty());
+    let old_links = principal_hashes(test, id).await;
+    test.server
+        .blob_store()
+        .delete_blob(manifest.thread_blobs[0].hash.as_slice())
+        .await
+        .unwrap();
+    plant_v1(test, key, ManifestValue::Index(manifest.clone())).await;
+    let traces = Traced::start(&[ZA_SEARCH_EVENT_TYPE]);
+    za_index_current(key).await;
+    let events = traces.finish().await;
+    assert_eq!(
+        stale_rebuild_source(&events, id, "manifest_stale_version").as_deref(),
+        Some("inventory"),
+        "{events:?}"
+    );
+    assert_unlinked(&principal_hashes(test, id).await, &old_links);
+
+    // Corrupt v1 bytes fail authentication: an ordinary tag loss, rebuilt
+    // without its unverified inventory, from the account scan.
+    let manifest = index(test, id).await;
+    let old_links = principal_hashes(test, id).await;
+    let mut corrupt = plant_v1(test, key, ManifestValue::Index(manifest.clone())).await;
+    corrupt[20] ^= 1;
+    write_manifest_bytes(test, id, Some(corrupt)).await;
+    simulate_restart(test, id).await;
+    let traces = Traced::start(&[ZA_SEARCH_EVENT_TYPE]);
+    za_index_current(key).await;
+    let events = traces.finish().await;
+    assert_eq!(
+        stale_rebuild_source(&events, id, "tag").as_deref(),
+        Some("scan"),
+        "{events:?}"
+    );
+    assert_unlinked(&principal_hashes(test, id).await, &old_links);
+    assert_eq!(
+        queried(&recovery_query(key, Some("upgradechain")).await).len(),
+        4
+    );
+}
+
+async fn case_upgrade_v1_deletion_before_rebuild(test: &TestServer, admin: &Account) {
+    println!("case_upgrade_v1_deletion_before_rebuild");
+    let key = destroy_fixture(admin, "keymail72@example.com").await;
+    let id = account_id(&key);
+    for number in 1..=2 {
+        deliver_one(test, &key, &format!("Unrebuilt deletion fixture {number}")).await;
+    }
+    advanced(test, &key, true).await;
+    let hashes = principal_hashes(test, id).await;
+    assert_eq!(hashes.len(), 2);
+    let manifest = index(test, id).await;
+    let v1 = plant_v1(test, &key, ManifestValue::Index(manifest.clone())).await;
+
+    // Destruction fences the version 1 index with a version 2 marker that
+    // carries the version 1 inventory (search design 5.7).
+    let admin_request = admin.clone();
+    let destroy = HookParked::start(id, set_search_destroy_pause, async move {
+        admin_request.destroy_account(key).await;
+    })
+    .await;
+    let marker = manifest_bytes(test, id).await.unwrap();
+    assert_ne!(marker, v1);
+    assert_eq!(
+        marker[0], 2,
+        "the replacement marker is written as version 2"
+    );
+    assert_eq!(
+        read_manifest(test, id).await,
+        Some(ManifestValue::Destroying(manifest.inventory()))
+    );
+    destroy.finish().await;
+    assert_destroyed_index(test, admin, id, &hashes).await;
+}
+
+async fn case_upgrade_v1_destroying_marker_resumes(
+    test: &TestServer,
+    admin: &Account,
+    populated: bool,
+) {
+    println!("case_upgrade_v1_destroying_marker_resumes populated={populated}");
+    let name = if populated {
+        "keymail73@example.com"
+    } else {
+        "keymail74@example.com"
+    };
+    let key = destroy_fixture(admin, name).await;
+    let id = account_id(&key);
+    for number in 1..=2 {
+        deliver_one(test, &key, &format!("v1 marker fixture {number}")).await;
+    }
+    advanced(test, &key, true).await;
+    let hashes = principal_hashes(test, id).await;
+    assert_eq!(hashes.len(), 2);
+    let inventory = if populated {
+        index(test, id).await.inventory()
+    } else {
+        Inventory::default()
+    };
+    let marker = plant_v1(test, &key, ManifestValue::Destroying(inventory.clone())).await;
+    assert_eq!(marker[0], 1);
+    assert_eq!(
+        read_manifest(test, id).await,
+        Some(ManifestValue::Destroying(inventory))
+    );
+
+    // The marker stays authoritative across the restart: a keyed request
+    // neither serves nor rebuilds the index.
+    let keys = za_unlock(test, id, key.secret()).await;
+    assert!(matches!(
+        test.server.za_search_entry(id, &keys).await,
+        Err(ObservedLoadError::Other(LoadFailure::NoMap(
+            NoMapReason::Destroying
+        )))
+    ));
+    assert_eq!(manifest_bytes(test, id).await.unwrap(), marker);
+
+    if populated {
+        // A populated marker unlinks its own inventory, not the account's
+        // links: a Principal link outside the inventory, which only the scan
+        // would remove, is still there after the unlink, and the marker is
+        // the version 1 bytes it resumed from.
+        let outside = seed_orphan_link(test, id, b"v1 marker scan-only link").await;
+        let admin_request = admin.clone();
+        let destroy = HookParked::start(id, set_search_post_unlink_pause, async move {
+            admin_request.destroy_account(key).await;
+        })
+        .await;
+        assert_eq!(principal_hashes(test, id).await, vec![outside.clone()]);
+        assert_eq!(manifest_bytes(test, id).await.unwrap(), marker);
+        // The scan-only link is the test's own; remove it before the
+        // destruction finishes.
+        let mut batch = BatchBuilder::new();
+        batch
+            .with_account_id(id)
+            .with_collection(Collection::Principal)
+            .with_document(0)
+            .clear(BlobOp::Link {
+                hash: outside.clone(),
+                to: BlobLink::Document,
+            });
+        test.server.store().write_batch(&mut batch).await.unwrap();
+        destroy.finish().await;
+        let hashes = hashes.into_iter().chain([outside]).collect::<Vec<_>>();
+        assert_destroyed_index(test, admin, id, &hashes).await;
+        return;
+    }
+
+    // An empty marker scans the account's links; a transient failure leaves
+    // the cleanup for the task's retry.
+    let traces = Traced::start(&[EventType::Store(StoreEvent::AssertValueFailed)]);
+    set_search_destroy_fail_once(Some(id));
+    admin.destroy_account(key).await;
+    assert_destroyed_index(test, admin, id, &hashes).await;
+    set_search_destroy_fail_once(None);
+    assert_failed_first_destroy(traces, id).await;
+}
+
+async fn case_upgrade_v1_parked_rebuild_loses_to_destruction(test: &TestServer, admin: &Account) {
+    println!("case_upgrade_v1_parked_rebuild_loses_to_destruction");
+    let key = destroy_fixture(admin, "keymail75@example.com").await;
+    let id = account_id(&key);
+    deliver_one(test, &key, "Present for the parked v1 rebuild").await;
+    advanced(test, &key, true).await;
+    let committed = principal_hashes(test, id).await;
+    assert_eq!(committed.len(), 2);
+    let manifest = index(test, id).await;
+    let v1 = plant_v1(test, &key, ManifestValue::Index(manifest)).await;
+    let loss = stale_loss(test, &key, &v1).await;
+
+    let traces = Traced::start(&[ZA_SEARCH_EVENT_TYPE]);
+    let keys = za_unlock(test, id, key.secret()).await;
+    let server = test.server.clone();
+    let writer = HookParked::start(id, set_search_rebuild_create_pause, async move {
+        server.za_search_rebuild_start(id, &keys, loss, None).await
+    })
+    .await;
+    // The prepared replacement holds the observed v1 bytes as its fence.
+    assert_eq!(manifest_bytes(test, id).await.unwrap(), v1);
+    admin.destroy_account(key).await;
+    assert_destroyed_index(test, admin, id, &committed).await;
+
+    let outcome = writer.finish().await;
+    assert!(
+        manifest_bytes(test, id).await.is_none(),
+        "the parked rebuild republished field 152 after destruction"
+    );
+    assert!(principal_blob_links(test, id).await.is_empty());
+    for collection in [SyncCollection::Email, SyncCollection::Thread] {
+        assert!(log_records_since(test, id, collection, 0).await.is_empty());
+    }
+    let events = traces.finish().await;
+    assert!(
+        events.iter().any(|event| {
+            event.account_id == Some(u64::from(id)) && event.details == ZA_SEARCH_LOST
+        }),
+        "{events:?}"
+    );
+    assert_eq!(outcome.unwrap(), RebuildStarted::LostToAnotherNode);
 }

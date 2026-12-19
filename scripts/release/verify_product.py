@@ -25,6 +25,8 @@ PINNED_UPSTREAM_TAGS = {
     "v1.0.1": "23b69755cb3cd8ecd952fe0443c5ac067a506184",
     "v1.0.2": "1d66d65daf4828d7a6b38214873cab02274fd55b",
     "v1.0.3": "8b32686532d34623e9ce8e1237cf2bed9554af38",
+    "v1.1.1": "3adead91f3c87e7415b58c9ed8e6ec05a5dda521",
+    "v1.2.3": "a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e",
 }
 
 

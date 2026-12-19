@@ -98,4 +98,17 @@ impl State {
             State::NotAuthenticated { .. } => false,
         }
     }
+
+    /// Whether a read's traces are redacted: before authentication (issue
+    /// #20), throughout a key account's session (mail spec 10), and while
+    /// the session's token is stale (R48, Task 5: until a command renews it
+    /// or the renewal closes the session).
+    pub fn za_trace_masked(&self, server: &common::Server) -> bool {
+        match self {
+            State::Authenticated { access_token, .. } => {
+                self.za_key_session() || server.za_trace_stale(access_token)
+            }
+            State::NotAuthenticated { .. } => true,
+        }
+    }
 }

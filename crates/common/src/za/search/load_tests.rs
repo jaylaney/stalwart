@@ -738,6 +738,14 @@ fn h11_f7_g12_manifest_outcomes() {
         Err(LoadFailure::Loss(LossClass::OlderFormat))
     );
     assert_eq!(
+        classify_manifest(Err(ManifestError::StaleVersion(1))),
+        Err(LoadFailure::Loss(LossClass::ManifestStaleVersion))
+    );
+    assert_eq!(
+        LossClass::ManifestStaleVersion.as_str(),
+        "manifest_stale_version"
+    );
+    assert_eq!(
         classify_manifest(Err(ManifestError::Tag)),
         Err(LoadFailure::Loss(LossClass::Tag))
     );

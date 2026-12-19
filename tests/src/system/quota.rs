@@ -468,7 +468,11 @@ pub async fn test(test: &mut TestServer) {
         0
     );
 
-    // Test delivery quota
+    // Test delivery quota: the first message fits the 1024-byte quota, the
+    // second does not. Upstream v1.2.0 adds a `Return-Path` header to every
+    // message stored in a local mailbox, whatever the port (CHANGELOG 1.2.0,
+    // `email_ingest_into`), so a 500-byte body was stored as 1030 bytes and
+    // both deliveries were refused. 400 bytes is stored as about 930.
     let mut lmtp = SmtpConnection::connect().await;
     for i in 0..2 {
         lmtp.ingest(
@@ -478,7 +482,7 @@ pub async fn test(test: &mut TestServer) {
                 "jane@example.org",
                 "user1@example.org",
                 &format!("Ingest test {i}"),
-                500,
+                400,
             ))
             .unwrap(),
         )

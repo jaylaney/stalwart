@@ -1833,3 +1833,7 @@ mod tests;
 #[cfg(test)]
 #[path = "za_change_id_fence_tests.rs"]
 mod za_change_id_fence_tests;
+
+#[cfg(test)]
+#[path = "za_encoding_tests.rs"]
+mod za_encoding_tests;

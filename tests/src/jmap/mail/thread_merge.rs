@@ -238,6 +238,7 @@ async fn test_multi_thread(test: &TestServer) {
                         // (`is_sender_authenticated: true` at 0.16).
                         source: IngestSource::Smtp {
                             deliver_to: "test@domain.org",
+                            original_to: None,
                             envelope_from: "sender@domain.org",
                             sender_authentication: SenderAuthentication::DmarcPass,
                             is_spam: false,

@@ -113,7 +113,7 @@ use common::{
         imip::{
             ZaImipMail, ZaImipPending, ZaMailClass, za_imip_trace_unrouted, za_imip_trace_withheld,
         },
-        lease::ZaUidLease,
+        lease::ZaWriteFence,
     },
 };
 use registry::schema::enums::{Permission, StorageQuota};
@@ -353,7 +353,7 @@ pub trait ZaFanOut: Sync + Send {
         kind: ZaFanOutKind,
         internal_only: bool,
         policy: RecipientPolicy,
-        fence: Option<&ZaUidLease>,
+        fence: Option<ZaWriteFence<'_>>,
         resolution: Option<&ZaDelegationResolution>,
     ) -> impl Future<Output = trc::Result<ZaFanOutResult>> + Send;
 }
@@ -373,7 +373,7 @@ impl ZaFanOut for Server {
         kind: ZaFanOutKind,
         internal_only: bool,
         policy: RecipientPolicy,
-        fence: Option<&ZaUidLease>,
+        fence: Option<ZaWriteFence<'_>>,
         resolution: Option<&ZaDelegationResolution>,
     ) -> trc::Result<ZaFanOutResult> {
         let sender_id = sender.account_id();
@@ -1704,7 +1704,7 @@ async fn write_item(
     message: &ICalendar,
     pair: Option<&TokenPairs>,
     reply_token: Option<&[u8; TOKEN_LEN]>,
-    fence: Option<&ZaUidLease>,
+    fence: Option<ZaWriteFence<'_>>,
 ) -> trc::Result<&'static str> {
     match za_write_pending_item(
         server,
@@ -1754,7 +1754,7 @@ pub async fn za_write_pending_item(
     pair: Option<&TokenPairs>,
     reply_token: Option<&[u8; TOKEN_LEN]>,
     sender: Option<&str>,
-    fence: Option<&ZaUidLease>,
+    fence: Option<ZaWriteFence<'_>>,
 ) -> trc::Result<bool> {
     // Step 5: the two checks upstream's ingest makes.
     let size = SizeWriter::ical(message);
@@ -1842,6 +1842,13 @@ pub async fn za_write_pending_item(
         )
         .delete(account.changed_by(), recipient_id, *evicted_id, &mut batch)
         .caused_by(trc::location!())?;
+        // The eviction can end a batch chunk. The new item needs its own
+        // ownership assertions when it falls in the next chunk.
+        if let Some(fence) = fence
+            && batch.has_commit_points()
+        {
+            fence.assert_in(&mut batch);
+        }
     }
     let document_id =
         batch.reserve_document_id(recipient_id, Collection::CalendarEventNotification);

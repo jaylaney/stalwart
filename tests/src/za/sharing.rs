@@ -1469,15 +1469,17 @@ async fn conversion_contract_tests(test: &mut TestServer) {
         update_calendar(test, owner_id, id, &current.stored, original_plain).await;
         // At 1.0 the calendar's dead properties are its shared metadata
         // container (ruling 29: conversion and rollback rewrap it with the
-        // ring), written here by the owner's PROPPATCH, sealed.
+        // ring), written here by the owner's PROPPATCH, sealed. v1.2.3 made
+        // the Apple colour and order live preferences, so the container is
+        // written with custom dead properties.
         client
             .request(
                 "PROPPATCH",
                 &format!("{home}{slug}/"),
                 concat!(
-                    "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:I=\"http://apple.com/ns/ical/\">",
-                    "<D:set><D:prop><I:calendar-color>#ABCDEF77</I:calendar-color>",
-                    "<I:calendar-order>71</I:calendar-order></D:prop></D:set></D:propertyupdate>"
+                    "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:X=\"urn:x-conversion-dead\">",
+                    "<D:set><D:prop><X:conversion-colour>#ABCDEF77</X:conversion-colour>",
+                    "<X:conversion-order>71</X:conversion-order></D:prop></D:set></D:propertyupdate>"
                 ),
             )
             .await
@@ -7043,7 +7045,10 @@ async fn grantee_dav_admission(test: &mut TestServer) {
     assert!(owner_after.contains("Shared owner private name"));
     assert!(!owner_after.contains("Bob personal name"));
     assert!(bob_after.contains("Bob personal name"));
-    assert!(owner_after.contains("#123456FF") && bob_after.contains("#123456FF"));
+    // v1.2.3 stores the Apple colour as a live personal preference (D14's
+    // personal bundle on a key calendar), no longer a shared dead property,
+    // so the grantee's colour is its own.
+    assert!(!owner_after.contains("#123456FF") && bob_after.contains("#123456FF"));
     bob.request_with_headers(
         "PUT",
         &format!("{SHARED}new.ics"),
@@ -8337,9 +8342,14 @@ async fn sharing_lifecycle_negative_and_exception(test: &mut TestServer) {
         true,
     )
     .await;
+    // The owner run's suppression comes from upstream: a PARTSTAT other
+    // than NEEDS-ACTION. v1.2.3 no longer skips RSVP=FALSE attendees
+    // (`send_invite_messages`), so the former NEEDS-ACTION;RSVP=FALSE row
+    // invites from both runs (observed: both copies NEEDS-ACTION, status
+    // 1.2) and is left to the upgrade's scheduling task, which owns
+    // RSVP=FALSE.
     for (expected, flags) in [
         ("DECLINED", "PARTSTAT=DECLINED;RSVP=TRUE"),
-        ("NEEDS-ACTION", "PARTSTAT=NEEDS-ACTION;RSVP=FALSE"),
         ("ACCEPTED", "PARTSTAT=ACCEPTED;RSVP=TRUE"),
     ] {
         let initial = make(&[LIFE_ALIAS]).replace("PARTSTAT=NEEDS-ACTION;RSVP=TRUE", flags);

@@ -7,8 +7,8 @@
 //! Search index descriptors, authenticated at commit, and keyless destroy inventory.
 
 use super::{
-    Checkpoint, FormatError, SEARCH_FORMAT_V1, SegmentId, ZaSearchKey, read_array,
-    thread::RevisionRow,
+    Checkpoint, FormatError, SEARCH_FORMAT_V1, SEARCH_MANIFEST_V2, SegmentId, ZaSearchKey,
+    read_array, thread::RevisionRow,
 };
 use crate::write::{AssignedIds, SerializeWithIds, assert::AssertValue};
 use types::{blob_hash::BlobHash, collection::SyncCollection};
@@ -213,6 +213,9 @@ pub enum ManifestError {
     Parse,
     NewerFormat(u8),
     OlderFormat(u8),
+    /// An authenticated index of an earlier version, whose terms and thread
+    /// identities predate this build's rules: never served or extended.
+    StaleVersion(u8),
 }
 
 impl ManifestValue {
@@ -220,7 +223,7 @@ impl ManifestValue {
         match self {
             Self::Index(manifest) => {
                 let mut bytes = Vec::with_capacity(manifest.encoded_len());
-                bytes.extend_from_slice(&[SEARCH_FORMAT_V1, INDEX]);
+                bytes.extend_from_slice(&[SEARCH_MANIFEST_V2, INDEX]);
                 manifest.encode_fields(&mut bytes);
                 let tag = blake3::keyed_hash(key.as_bytes(), &bytes);
                 bytes.extend_from_slice(tag.as_bytes());
@@ -230,11 +233,26 @@ impl ManifestValue {
         }
     }
 
+    /// The released fork's version 1 wire of this value (fork 0.4.0-beta.1):
+    /// the same layout under version byte 1, an index tag computed over it.
+    /// Upgrade fixtures only.
+    #[cfg(any(test, feature = "test_mode"))]
+    pub fn encode_v1(&self, key: &ZaSearchKey) -> Vec<u8> {
+        let mut bytes = self.encode(key);
+        bytes[0] = SEARCH_FORMAT_V1;
+        if let Self::Index(_) = self {
+            let body = bytes.len() - TAG_LEN;
+            let tag = blake3::keyed_hash(key.as_bytes(), &bytes[..body]);
+            bytes[body..].copy_from_slice(tag.as_bytes());
+        }
+        bytes
+    }
+
     pub fn encode_destroying(inventory: &Inventory) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(
             HEADER_LEN + inventory_len(inventory.thread_blobs.len(), inventory.content.is_some()),
         );
-        bytes.extend_from_slice(&[SEARCH_FORMAT_V1, DESTROYING]);
+        bytes.extend_from_slice(&[SEARCH_MANIFEST_V2, DESTROYING]);
         encode_inventory(
             &mut bytes,
             &inventory.thread_blobs,
@@ -243,12 +261,29 @@ impl ManifestValue {
         bytes
     }
 
+    /// Authenticate and decode a current manifest. An authenticated version 1
+    /// index is `StaleVersion`; a version 1 destroying marker stays a marker.
     pub fn decode(bytes: &[u8], key: &ZaSearchKey) -> Result<Self, ManifestError> {
-        Self::decode_inner(bytes, Some(key))
+        match Self::decode_inner(bytes, Some(key))? {
+            (SEARCH_FORMAT_V1, Self::Index(_)) => {
+                Err(ManifestError::StaleVersion(SEARCH_FORMAT_V1))
+            }
+            (_, value) => Ok(value),
+        }
     }
 
+    /// Decode either version without the key, for the keyless inventory.
     pub fn decode_unverified(bytes: &[u8]) -> Result<Self, ManifestError> {
-        Self::decode_inner(bytes, None)
+        Self::decode_inner(bytes, None).map(|(_, value)| value)
+    }
+
+    /// Authenticate the original bytes of a version 1 index, for the full
+    /// rebuild that replaces it. Any other value is `Parse`.
+    pub fn decode_stale(bytes: &[u8], key: &ZaSearchKey) -> Result<Manifest, ManifestError> {
+        match Self::decode_inner(bytes, Some(key))? {
+            (SEARCH_FORMAT_V1, Self::Index(manifest)) => Ok(manifest),
+            _ => Err(ManifestError::Parse),
+        }
     }
 
     #[cfg(test)]
@@ -262,9 +297,9 @@ impl ManifestValue {
         })
     }
 
-    fn decode_inner(bytes: &[u8], key: Option<&ZaSearchKey>) -> Result<Self, ManifestError> {
+    fn decode_inner(bytes: &[u8], key: Option<&ZaSearchKey>) -> Result<(u8, Self), ManifestError> {
         let (&version, rest) = bytes.split_first().ok_or(ManifestError::Parse)?;
-        if version > SEARCH_FORMAT_V1 {
+        if version > SEARCH_MANIFEST_V2 {
             return Err(ManifestError::NewerFormat(version));
         }
         if version < SEARCH_FORMAT_V1 {
@@ -294,7 +329,7 @@ impl ManifestValue {
         if !fields.is_empty() {
             return Err(ManifestError::Parse);
         }
-        Ok(value)
+        Ok((version, value))
     }
 
     fn encoded_len(&self) -> usize {

@@ -8,7 +8,7 @@ edition = "2024"
 #default = ["sqlite", "postgres", "mysql", "rocks", "s3", "redis", "foundationdb"]
 default = ["rocks", "sqlite"]
 sqlite = ["store/sqlite", "directory/sqlite"]
-foundationdb = ["store/foundation", "common/foundation"]
+foundationdb = ["store/foundation-native", "common/foundation"]
 postgres = ["store/postgres", "directory/postgres"]
 mysql = ["store/mysql", "directory/mysql"]
 rocks = ["store/rocks"]
@@ -19,6 +19,7 @@ kafka = ["coordinator/kafka"]
 azure = ["store/azure"]
 
 [dev-dependencies]
+upgrade-passkey-client = { path = "passkey-client" }
 store = { path = "../crates/store", features = ["test_mode", "enterprise"] }
 nlp = { path = "../crates/nlp" }
 directory = { path = "../crates/directory", features = ["enterprise"] }
@@ -26,7 +27,7 @@ coordinator = { path = "../crates/coordinator", features = ["enterprise"] }
 crypto = { path = "../crates/crypto" }
 jmap = { path = "../crates/jmap", features = ["test_mode", "enterprise"] }
 jmap_proto = { path = "../crates/jmap-proto" }
-imap = { path = "../crates/imap" }
+imap = { path = "../crates/imap", features = ["enterprise"] }
 imap_proto = { path = "../crates/imap-proto" }
 types = { path = "../crates/types" }
 dav = { path = "../crates/dav", features = ["test_mode"] }
@@ -48,8 +49,8 @@ trc = { path = "../crates/trc", features = ["enterprise"] }
 managesieve = { path = "../crates/managesieve", features = ["enterprise"] }
 smtp-proto = { path = "../crates/smtp-proto" }
 smtp-report = { path = "../crates/smtp-report" }
-mail-auth = { version = "0.15.1", features = ["test"] }
-mail-parser = { version = "1.0", features = ["full_encoding"] }
+mail-auth = { version = "0.17.0", features = ["test"] }
+mail-parser = { version = "1.0.4", features = ["full_encoding"] }
 mail-builder = "2.0"
 sieve-rs = { path = "../crates/sieve" }
 utils = { path = "../crates/utils", features = ["test_mode"] }

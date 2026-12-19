@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
-use super::{Pair, event_ics, finish, make_calendar, pair, put_event, share};
+use super::{Pair, event_ics, finish, key_account, make_calendar, pair, put_event, share};
 use crate::{
     utils::{
         account::Account,
@@ -16,7 +16,8 @@ use crate::{
         webdav::DummyWebDavClient,
         za::{
             HookParked, delete_inbox_item, inbox_ids, item_method, open_pending_item_as,
-            stored_event, wait_for_index_queue, wait_for_queue, write_stored_event, za_post,
+            plant_sealed_event, stored_event, wait_for_index_queue, wait_for_queue,
+            write_stored_event, za_post,
         },
     },
     za::{
@@ -26,6 +27,7 @@ use crate::{
         gating::method_error,
         mail::Traced,
         uid_lease::put,
+        user_permissions,
     },
 };
 use ::registry::{
@@ -39,14 +41,14 @@ use calcard::icalendar::ICalendarMethod;
 use common::za::{
     imip::ZA_IMIP_DROPPED,
     test_hooks::{
-        CommitBytesOverride, ForceCommitSplit, set_calendar_delete_built_pause,
-        set_calendar_delete_fence_pause, set_commit_pause, set_delete_commit_fail_once,
-        set_fan_out_pause, set_second_chunk_fail_once,
+        CommitBytesOverride, ForceCommitSplit, set_calendar_default_write_pause,
+        set_calendar_delete_built_pause, set_calendar_delete_fence_pause,
+        set_delete_commit_fail_once, set_fan_out_pause, set_second_chunk_fail_once,
     },
 };
 use groupware::{
     cache::GroupwareCache,
-    calendar::{CALENDAR_SUBSCRIBED, Calendar, CalendarPreferences, Timezone},
+    calendar::{CALENDAR_SUBSCRIBED, Calendar, CalendarPreferences, Timezone, seal::TokenPairs},
 };
 use hyper::{Method, StatusCode};
 use jmap_proto::types::state::State;
@@ -107,6 +109,8 @@ pub async fn test(test: &mut TestServer) {
     destroy_non_empty_without_flag_refused(test, &pair).await;
     grantee_destroy_refused(test, &pair).await;
     on_success_set_is_default(test, &pair).await;
+    default_switch_is_logged(test, &pair).await;
+    default_follows_the_destroy(test).await;
     share_with_refused(test, &pair).await;
     // PR #90 coverage: the key writer's remaining answers of upstream's checks.
     calendar_writer_answers(test, &pair).await;
@@ -445,7 +449,9 @@ async fn update_own_entry(test: &TestServer, pair: &Pair, id: &str) {
     destroy(pair, id).await;
 }
 
-/// Spec 6.7: a grantee changes only its own entry, and only at `edit`.
+/// Spec 6.7: a grantee changes only its own entry. From the 1.2.3 upgrade
+/// a grantee at `view` changes its own personal properties too, as upstream
+/// lets the reader of an ordinary calendar; a shared property needs `edit`.
 async fn grantee_updates_only_its_entry(test: &TestServer, pair: &Pair) {
     const OWN: &str = "jmapcal-own-entry";
     let document_id = make_calendar(test, &pair.key, &pair.dav, OWN).await;
@@ -481,7 +487,17 @@ async fn grantee_updates_only_its_entry(test: &TestServer, pair: &Pair) {
     assert_eq!(calendar_entry(&pair.key, &pair.key, &id).await["name"], OWN);
 
     regrant(pair, OWN, "view").await;
-    let reply = calendar_set(&pair.key2, &pair.key, update).await;
+    let update = json!({ "update": { &id: { "name": "Viewer name canary", "sortOrder": 4 } } });
+    calendar_set(&pair.key2, &pair.key, update)
+        .await
+        .updated(&id);
+    assert_eq!(
+        calendar_entry(&pair.key2, &pair.key, &id).await["name"],
+        "Viewer name canary"
+    );
+    assert_eq!(calendar_entry(&pair.key, &pair.key, &id).await["name"], OWN);
+    let shared = json!({ "update": { &id: { "description": "Viewer description canary" } } });
+    let reply = calendar_set(&pair.key2, &pair.key, shared).await;
     assert_eq!(
         set_error(reply.not_updated(&id)).0,
         "forbidden",
@@ -1294,11 +1310,35 @@ async fn delete_removes_every_name(test: &TestServer, pair: &Pair) {
     assert_eq!(uid_copies(test, owner, uid).await, 0);
 }
 
-/// PR #90 second review C4633314503: two documents at one href (a PUT parked
-/// before its commit while a PUT of another UID creates the same href) show as
-/// one in the path index; the calendar's delete takes its members from the
-/// stored records and removes both, over JMAP and over a CalDAV collection
-/// DELETE.
+/// Model two sealed events left at one href by a historical writer.
+async fn plant_shadowed_events(
+    test: &TestServer,
+    owner: u32,
+    calendar: &str,
+    name: &str,
+    uids: [&str; 2],
+) {
+    let pairs = TokenPairs::new();
+    for uid in uids {
+        plant_sealed_event(
+            test,
+            owner,
+            calendar,
+            name,
+            &event_ics(uid, uid),
+            STRONG,
+            &pairs,
+        )
+        .await;
+    }
+    for uid in uids {
+        assert_eq!(uid_copies(test, owner, uid).await, 1, "{uid}");
+    }
+}
+
+/// PR #90 second review C4633314503: two stored documents at one href show
+/// as one in the path index. Calendar deletion reads the stored membership
+/// and removes both through JMAP and CalDAV.
 async fn delete_reaches_a_shadowed_document(test: &TestServer, pair: &Pair) {
     let owner = pair.key_id;
     for (slug, uids, over_jmap) in [
@@ -1314,37 +1354,7 @@ async fn delete_reaches_a_shadowed_document(test: &TestServer, pair: &Pair) {
         ),
     ] {
         let calendar = make_calendar(test, &pair.key, &pair.dav, slug).await;
-        let href = format!("{HOME}{slug}/shadowed.ics");
-        let parked = HookParked::start(
-            owner,
-            set_commit_pause,
-            put(
-                pair.key.name(),
-                STRONG,
-                href.clone(),
-                event_ics(uids[0], uids[0]),
-            ),
-        )
-        .await;
-        assert_eq!(
-            put(
-                pair.key.name(),
-                STRONG,
-                href.clone(),
-                event_ics(uids[1], uids[1])
-            )
-            .await,
-            StatusCode::CREATED.as_u16(),
-            "{slug}: the second create"
-        );
-        assert_eq!(
-            parked.finish().await,
-            StatusCode::CREATED.as_u16(),
-            "{slug}: the parked create"
-        );
-        for uid in uids {
-            assert_eq!(uid_copies(test, owner, uid).await, 1, "{uid}");
-        }
+        plant_shadowed_events(test, owner, slug, "shadowed.ics", uids).await;
         let resources = test
             .server
             .fetch_groupware_resources(owner, owner, SyncCollection::Calendar)
@@ -1379,28 +1389,7 @@ async fn remove_events_flag_sees_a_hidden_document(test: &TestServer, pair: &Pai
     let calendar = make_calendar(test, &pair.key, &pair.dav, SLUG).await;
     let calendar_id = Id::from(calendar).to_string();
     let href = format!("{HOME}{SLUG}/hidden.ics");
-    let parked = HookParked::start(
-        owner,
-        set_commit_pause,
-        put(
-            pair.key.name(),
-            STRONG,
-            href.clone(),
-            event_ics(UIDS[0], UIDS[0]),
-        ),
-    )
-    .await;
-    assert_eq!(
-        put(
-            pair.key.name(),
-            STRONG,
-            href.clone(),
-            event_ics(UIDS[1], UIDS[1])
-        )
-        .await,
-        StatusCode::CREATED.as_u16()
-    );
-    assert_eq!(parked.finish().await, StatusCode::CREATED.as_u16());
+    plant_shadowed_events(test, owner, SLUG, "hidden.ics", UIDS).await;
     pair.dav
         .request_with_headers("DELETE", &href, [NO_REPLY], "")
         .await
@@ -1549,6 +1538,462 @@ async fn on_success_set_is_default(test: &TestServer, pair: &Pair) {
         stored_default(test, pair.key_id).await,
         Some(document_id(&former))
     );
+    destroy(pair, &created).await;
+}
+
+/// `Calendar/changes` of `owner`'s account from `since`, as `caller` reads it.
+async fn calendar_changes(caller: &Account, owner: &Account, since: &str) -> JmapResponse {
+    let reply = caller
+        .jmap_method_call(
+            "Calendar/changes",
+            json!({ "accountId": owner.id_string(), "sinceState": since }),
+        )
+        .await;
+    assert_eq!(method_error(&reply), None, "{reply:?}");
+    reply
+}
+
+/// The created, updated and destroyed ids of a `/changes` answer, each sorted.
+fn changed(reply: &JmapResponse) -> [Vec<String>; 3] {
+    ["created", "updated", "destroyed"].map(|kind| {
+        let mut ids = reply
+            .pointer(&format!("/methodResponses/0/1/{kind}"))
+            .and_then(Value::as_array)
+            .unwrap_or_else(|| panic!("no {kind} list: {reply:?}"))
+            .iter()
+            .map(|id| id.as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        ids.sort();
+        ids
+    })
+}
+
+fn sorted(ids: &[&str]) -> Vec<String> {
+    let mut ids = ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+    ids.sort();
+    ids
+}
+
+fn old_state(reply: &JmapResponse) -> String {
+    reply
+        .pointer("/methodResponses/0/1/oldState")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("no oldState: {reply:?}"))
+        .to_string()
+}
+
+/// External review F3 (upstream 1.2.2's rule, `calendar/set.rs`): a default
+/// switch logs a container update for the new and the previous default, in
+/// the commit that writes the default, so `newState` moves and
+/// `Calendar/changes` lists both. A previous default destroyed by the same
+/// call is not listed as updated; a repeated selection writes nothing.
+async fn default_switch_is_logged(test: &TestServer, pair: &Pair) {
+    const SLUG: &str = "jmapcal-default-switch";
+    let former = the_default(pair).await;
+    let switched = Id::from(make_calendar(test, &pair.key, &pair.dav, SLUG).await).to_string();
+    share(test, &pair.key, &pair.key2, pair.key2_id, SLUG, "view").await;
+    // An item change after the grant, so the grantee's exact state lies past
+    // its sharing boundary (`ZaSyncBoundary::refuses` refuses a state at it).
+    put_event(
+        test,
+        &pair.key,
+        &pair.dav,
+        SLUG,
+        "jmapcal-cal-default-switch",
+        "jmapcal default switch",
+    )
+    .await;
+    let owner_state = calendar_get(&pair.key, &pair.key).await.state().to_string();
+    let grantee_state = calendar_get(&pair.key2, &pair.key)
+        .await
+        .state()
+        .to_string();
+
+    // A switch with `onSuccessSetIsDefault` alone.
+    let reply = calendar_set(
+        &pair.key,
+        &pair.key,
+        json!({ "onSuccessSetIsDefault": &switched }),
+    )
+    .await;
+    assert_eq!(reply.error_type_at(0), None, "{reply:?}");
+    assert_eq!(the_default(pair).await, switched);
+    let new_state = reply.new_state().to_string();
+    assert_ne!(new_state, old_state(&reply), "the switch kept the state");
+    let changes = calendar_changes(&pair.key, &pair.key, &owner_state).await;
+    assert_eq!(
+        changed(&changes),
+        [Vec::<String>::new(), sorted(&[&former, &switched]), vec![]],
+        "the switch's changes: {changes:?}"
+    );
+    assert_eq!(changes.new_state(), new_state, "{changes:?}");
+    // The grantee's sync crosses no sharing boundary: it sees the shared
+    // calendar updated. The calendar it cannot read comes, as upstream's
+    // filter gives a non-owner every change it may not see, as a
+    // destroyed id (spec 6.8's inherited rule, an id only).
+    let changes = calendar_changes(&pair.key2, &pair.key, &grantee_state).await;
+    assert_eq!(
+        changed(&changes),
+        [
+            Vec::<String>::new(),
+            vec![switched.clone()],
+            vec![former.clone()]
+        ],
+        "the grantee's changes: {changes:?}"
+    );
+
+    // A repeated selection changes nothing.
+    let reply = calendar_set(
+        &pair.key,
+        &pair.key,
+        json!({ "onSuccessSetIsDefault": &switched }),
+    )
+    .await;
+    assert_eq!(reply.error_type_at(0), None, "{reply:?}");
+    assert_eq!(reply.new_state(), new_state, "{reply:?}");
+    assert_eq!(old_state(&reply), new_state, "{reply:?}");
+    let changes = calendar_changes(&pair.key, &pair.key, &new_state).await;
+    assert_eq!(
+        changed(&changes),
+        [Vec::<String>::new(), vec![], vec![]],
+        "{changes:?}"
+    );
+    assert_eq!(changes.new_state(), new_state, "{changes:?}");
+
+    // A switch in the same call as a create lists the previous default.
+    let reply = calendar_set(
+        &pair.key,
+        &pair.key,
+        json!({
+            "create": { "i0": { "name": "jmapcal-default-new" } },
+            "onSuccessSetIsDefault": "#i0",
+        }),
+    )
+    .await;
+    assert_eq!(reply.created(0)["isDefault"], true, "{reply:?}");
+    let created = reply.created_id(0).to_string();
+    let created_state = reply.new_state().to_string();
+    let changes = calendar_changes(&pair.key, &pair.key, &new_state).await;
+    assert_eq!(
+        changed(&changes),
+        [vec![created.clone()], vec![switched.clone()], vec![]],
+        "the create's changes: {changes:?}"
+    );
+    assert_eq!(changes.new_state(), created_state, "{changes:?}");
+
+    // A switch in the same call as the destroy of the previous default does
+    // not list it as updated.
+    let reply = calendar_set(
+        &pair.key,
+        &pair.key,
+        json!({
+            "destroy": [&created],
+            "onDestroyRemoveEvents": true,
+            "onSuccessSetIsDefault": &former,
+        }),
+    )
+    .await;
+    assert_eq!(
+        reply.destroyed().collect::<Vec<_>>(),
+        [&created],
+        "{reply:?}"
+    );
+    assert_eq!(the_default(pair).await, former);
+    let destroyed_state = reply.new_state().to_string();
+    assert_ne!(destroyed_state, created_state, "{reply:?}");
+    let changes = calendar_changes(&pair.key, &pair.key, &created_state).await;
+    assert_eq!(
+        changed(&changes),
+        [
+            Vec::<String>::new(),
+            vec![former.clone()],
+            vec![created.clone()]
+        ],
+        "the destroy's changes: {changes:?}"
+    );
+    assert_eq!(changes.new_state(), destroyed_state, "{changes:?}");
+
+    default_switch_windows(test, pair, &former, &switched).await;
+
+    dav_delete(pair, SLUG).await;
+}
+
+/// The ids of `reply`'s calendars, a `Calendar/get`, as document ids.
+fn calendar_ids(reply: &JmapResponse) -> Vec<u32> {
+    reply
+        .list()
+        .iter()
+        .filter_map(|entry| entry["id"].as_str().map(document_id))
+        .collect()
+}
+
+/// External review S1. Whether a destroy in the same call moved the default
+/// is decided by what that destroy's own transaction read
+/// (`ZaDeleted::moved_default`), not by a read at the call's head, on an
+/// account of its own (`jmapcal-calendars-default`), whose calendars are
+/// `s` (the lowest), `a` and `x`.
+///
+/// - The review's scenario: the stored default is `x`; a call destroys `a`
+///   and selects `s`, held after its delete is built
+///   (`CALENDAR_DELETE_BUILT_PAUSE`) while another call switches the default
+///   to `a`. The destroy clears the stored `a`, so the held call writes `s`
+///   although the fallback already names it, and a sync from the state after
+///   the switch lists `s` as updated and `a` as destroyed, as upstream does
+///   in either serial order.
+/// - With no stored id, a destroy of the lowest calendar `s` (the fallback
+///   default) and a selection of the next lowest calendar `next`, which the
+///   fallback names once `s` is gone, writes and logs `next`: the destroy
+///   reports that it moved the fallback (`za_reset_default`), so the no-op
+///   rule does not fire.
+async fn default_follows_the_destroy(test: &mut TestServer) {
+    let (key, owner) = key_account(test, "calendars-default", user_permissions()).await;
+    let key = &key;
+    // A first read, so a default calendar the server creates lazily exists
+    // before the module's own calendars.
+    calendar_get(key, key).await;
+    let reply = calendar_set(
+        key,
+        key,
+        json!({
+            "create": {
+                "i0": { "name": "jmapcal-default-s" },
+                "i1": { "name": "jmapcal-default-a" },
+                "i2": { "name": "jmapcal-default-x" },
+            },
+        }),
+    )
+    .await;
+    let mut created = (0..3)
+        .map(|index| reply.created_id(index).document_id())
+        .collect::<Vec<_>>();
+    created.sort_unstable();
+    let [_, a, x] = created[..] else {
+        unreachable!()
+    };
+    let s = calendar_ids(&calendar_get(key, key).await)
+        .into_iter()
+        .min()
+        .unwrap();
+    let (s_id, a_id, x_id) = (
+        Id::from(s).to_string(),
+        Id::from(a).to_string(),
+        Id::from(x).to_string(),
+    );
+
+    // The review's scenario.
+    set_stored_default(test, owner, Some(x)).await;
+    let parked = {
+        let (key, a_id, s_id) = (key.clone(), a_id.clone(), s_id.clone());
+        HookParked::start(owner, set_calendar_delete_built_pause, async move {
+            calendar_set(
+                &key,
+                &key,
+                json!({ "destroy": [a_id], "onSuccessSetIsDefault": s_id }),
+            )
+            .await
+        })
+        .await
+    };
+    let concurrent = calendar_set(key, key, json!({ "onSuccessSetIsDefault": &a_id })).await;
+    assert_eq!(concurrent.error_type_at(0), None, "{concurrent:?}");
+    assert_eq!(stored_default(test, owner).await, Some(a));
+    let switched_state = concurrent.new_state().to_string();
+    let reply = parked.finish().await;
+    assert_eq!(reply.error_type_at(0), None, "{reply:?}");
+    assert_eq!(reply.destroyed().collect::<Vec<_>>(), [&a_id], "{reply:?}");
+    let changes = calendar_changes(key, key, &switched_state).await;
+    assert_eq!(
+        changed(&changes),
+        [Vec::<String>::new(), vec![s_id.clone()], vec![a_id.clone()]],
+        "the changes after the concurrent switch: {changes:?}"
+    );
+    assert_eq!(changes.new_state(), reply.new_state(), "{changes:?}");
+    assert_eq!(stored_default(test, owner).await, Some(s));
+    let after = calendar_get(key, key).await;
+    assert_eq!(
+        is_default(&after, &s_id, &x_id),
+        (json!(true), json!(false)),
+        "{after:?}"
+    );
+
+    // No stored id: the destroy of the lowest calendar moves the fallback to
+    // the next lowest, which the call selects.
+    set_stored_default(test, owner, None).await;
+    let before = calendar_get(key, key).await;
+    let next = calendar_ids(&before)
+        .into_iter()
+        .filter(|id| *id != s)
+        .min()
+        .unwrap();
+    let next_id = Id::from(next).to_string();
+    assert_eq!(
+        is_default(&before, &s_id, &next_id),
+        (json!(true), json!(false)),
+        "{before:?}"
+    );
+    let before_state = before.state().to_string();
+    let reply = calendar_set(
+        key,
+        key,
+        json!({ "destroy": [&s_id], "onSuccessSetIsDefault": &next_id }),
+    )
+    .await;
+    assert_eq!(reply.error_type_at(0), None, "{reply:?}");
+    assert_eq!(reply.destroyed().collect::<Vec<_>>(), [&s_id], "{reply:?}");
+    let changes = calendar_changes(key, key, &before_state).await;
+    assert_eq!(
+        changed(&changes),
+        [
+            Vec::<String>::new(),
+            vec![next_id.clone()],
+            vec![s_id.clone()]
+        ],
+        "the changes after the fallback's destroy: {changes:?}"
+    );
+    assert_eq!(changes.new_state(), reply.new_state(), "{changes:?}");
+    assert_eq!(stored_default(test, owner).await, Some(next));
+}
+
+/// `default`'s and `other`'s `isDefault` in `reply`, a `Calendar/get`.
+fn is_default(reply: &JmapResponse, default: &str, other: &str) -> (Value, Value) {
+    let flag = |id: &str| {
+        reply
+            .list()
+            .iter()
+            .find(|entry| entry["id"] == id)
+            .unwrap_or_else(|| panic!("no calendar {id}: {reply:?}"))["isDefault"]
+            .clone()
+    };
+    (flag(default), flag(other))
+}
+
+/// External review F3, second round. Each object of a key account's
+/// `Calendar/set` commits on its own (D3), so a reader can run between the
+/// objects' commits and the default write (`CALENDAR_DEFAULT_WRITE_PAUSE`
+/// holds the call there).
+///
+/// - Create and select, read in between: the reader sees the new calendar
+///   as not the default; its `Calendar/changes` afterwards lists both the
+///   old and the new default as updated, and `get` shows the new default.
+/// - A concurrent switch to `switched` in that window: the held call reads
+///   the effective previous default at its write, so a sync from the state
+///   after that switch lists `switched` and the held call's new default.
+/// - Whole-branch review B3: a destroy of the selected calendar by another
+///   call in that window. The held call's write asserts the selected
+///   calendar's archive, so it fails every attempt and the stored default
+///   stays `former`, never naming the destroyed calendar.
+///
+/// The default is `former` at the start and at the end.
+async fn default_switch_windows(test: &TestServer, pair: &Pair, former: &str, switched: &str) {
+    assert_eq!(the_default(pair).await, former);
+
+    // Create and select, with a `Calendar/get` between the create's commit
+    // and the default write.
+    let parked = {
+        let key = pair.key.clone();
+        HookParked::start(pair.key_id, set_calendar_default_write_pause, async move {
+            calendar_set(
+                &key,
+                &key,
+                json!({
+                    "create": { "i0": { "name": "jmapcal-default-window" } },
+                    "onSuccessSetIsDefault": "#i0",
+                }),
+            )
+            .await
+        })
+        .await
+    };
+    let between = calendar_get(&pair.key, &pair.key).await;
+    let created =
+        between
+            .list()
+            .iter()
+            .find(|entry| entry["name"] == "jmapcal-default-window")
+            .unwrap_or_else(|| panic!("the create did not commit before the default: {between:?}"))
+            ["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    assert_eq!(
+        is_default(&between, former, &created),
+        (json!(true), json!(false)),
+        "the reader between the commits: {between:?}"
+    );
+    let between_state = between.state().to_string();
+    let reply = parked.finish().await;
+    assert_eq!(reply.created_id(0).to_string(), created, "{reply:?}");
+    assert_eq!(reply.created(0)["isDefault"], true, "{reply:?}");
+    assert_eq!(the_default(pair).await, created);
+    let changes = calendar_changes(&pair.key, &pair.key, &between_state).await;
+    assert_eq!(
+        changed(&changes),
+        [Vec::<String>::new(), sorted(&[former, &created]), vec![]],
+        "the changes after the reader's state: {changes:?}"
+    );
+    assert_eq!(changes.new_state(), reply.new_state(), "{changes:?}");
+    let after = calendar_get(&pair.key, &pair.key).await;
+    assert_eq!(
+        is_default(&after, &created, former),
+        (json!(true), json!(false)),
+        "{after:?}"
+    );
+
+    // A switch to `switched` by another call while this one waits before
+    // its default write.
+    let parked = {
+        let (key, former) = (pair.key.clone(), former.to_string());
+        HookParked::start(pair.key_id, set_calendar_default_write_pause, async move {
+            calendar_set(&key, &key, json!({ "onSuccessSetIsDefault": former })).await
+        })
+        .await
+    };
+    let concurrent = calendar_set(
+        &pair.key,
+        &pair.key,
+        json!({ "onSuccessSetIsDefault": switched }),
+    )
+    .await;
+    assert_eq!(concurrent.error_type_at(0), None, "{concurrent:?}");
+    let switched_state = concurrent.new_state().to_string();
+    assert_eq!(the_default(pair).await, switched);
+    let reply = parked.finish().await;
+    assert_eq!(reply.error_type_at(0), None, "{reply:?}");
+    assert_eq!(the_default(pair).await, former);
+    let changes = calendar_changes(&pair.key, &pair.key, &switched_state).await;
+    assert_eq!(
+        changed(&changes),
+        [Vec::<String>::new(), sorted(&[switched, former]), vec![]],
+        "the changes after the concurrent switch: {changes:?}"
+    );
+    assert_eq!(changes.new_state(), reply.new_state(), "{changes:?}");
+
+    // The selected calendar destroyed by another call while this one waits
+    // before its default write.
+    let reply = calendar_set(
+        &pair.key,
+        &pair.key,
+        json!({ "create": { "i0": { "name": "jmapcal-default-doomed" } } }),
+    )
+    .await;
+    let doomed = reply.created_id(0).to_string();
+    let parked = {
+        let (key, doomed) = (pair.key.clone(), doomed.clone());
+        HookParked::start(pair.key_id, set_calendar_default_write_pause, async move {
+            calendar_set(&key, &key, json!({ "onSuccessSetIsDefault": doomed })).await
+        })
+        .await
+    };
+    destroy(pair, &doomed).await;
+    let reply = parked.finish().await;
+    assert_eq!(reply.error_type_at(0), None, "{reply:?}");
+    assert_eq!(
+        stored_default(test, pair.key_id).await,
+        Some(document_id(former)),
+        "the default names the destroyed calendar"
+    );
+    assert_eq!(the_default(pair).await, former);
+
     destroy(pair, &created).await;
 }
 
@@ -1906,7 +2351,9 @@ async fn grantee_calendar_writes(test: &TestServer, pair: &Pair) {
     let reply = calendar_set(
         &pair.key2,
         &pair.key,
-        json!({ "update": { &default: { "name": "x" }, &viewed: { "name": "x" } } }),
+        // A shared property: from the 1.2.3 upgrade a `view` grantee sets its
+        // own personal ones (`grantee_updates_only_its_entry`).
+        json!({ "update": { &default: { "name": "x" }, &viewed: { "description": "x" } } }),
     )
     .await;
     assert_eq!(reply.error_type_at(0), None, "{reply:?}");
@@ -1917,7 +2364,7 @@ async fn grantee_calendar_writes(test: &TestServer, pair: &Pair) {
     );
     assert_eq!(
         set_error(reply.not_updated(&viewed)),
-        ("forbidden", None),
+        ("forbidden", Some(NOT_ALLOWED)),
         "{reply:?}"
     );
     assert_eq!(the_default(pair).await, default);
@@ -2005,6 +2452,43 @@ async fn default_without_a_stored_id(test: &TestServer, pair: &Pair) {
     assert_eq!(reply.created(0)["isDefault"], false, "{reply:?}");
     let created = reply.created_id(0).to_string();
     assert_eq!(stored_default(test, owner).await, None);
+
+    // External review S6: with no stored id, selecting a calendar other than
+    // the lowest writes it and logs both it and the lowest, the fallback
+    // default the reader saw (`AssertValue::None` and the fallback's archive
+    // asserted).
+    let lowest_id = Id::from(lowest).to_string();
+    let before = calendar_get(key, key).await;
+    assert_eq!(
+        is_default(&before, &lowest_id, &created),
+        (json!(true), json!(false)),
+        "{before:?}"
+    );
+    let before_state = before.state().to_string();
+    let reply = calendar_set(key, key, json!({ "onSuccessSetIsDefault": &created })).await;
+    assert_eq!(reply.error_type_at(0), None, "{reply:?}");
+    assert_eq!(
+        stored_default(test, owner).await,
+        Some(document_id(&created))
+    );
+    let after = calendar_get(key, key).await;
+    assert_eq!(
+        is_default(&after, &created, &lowest_id),
+        (json!(true), json!(false)),
+        "{after:?}"
+    );
+    let changes = calendar_changes(key, key, &before_state).await;
+    assert_eq!(
+        changed(&changes),
+        [
+            Vec::<String>::new(),
+            sorted(&[&lowest_id, &created]),
+            vec![]
+        ],
+        "the changes of the selection: {changes:?}"
+    );
+    assert_eq!(changes.new_state(), reply.new_state(), "{changes:?}");
+
     set_stored_default(test, owner, stored).await;
     destroy(pair, &created).await;
 }

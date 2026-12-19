@@ -164,10 +164,9 @@ impl Server {
         expected_grant_type: Option<GrantType>,
         token_: &str,
     ) -> trc::Result<TokenInfo> {
-        // Zero-access fork (upgrade ruling 171): an undecodable value is a
-        // bearer credential (a foreign token or a misplaced password), so it
-        // is not attached to the error. Spec 4.2: every consumer accepts
-        // the longer form by opening just the upstream token.
+        // Spec 4.2 (D26): every consumer accepts the longer form by opening
+        // just the upstream token. Upstream v1.2.2 no longer attaches an
+        // undecodable value to the error, which upgrade ruling 171 required.
         let token =
             open_token(&self.core.oauth.token_cipher, za_split_bearer(token_).0).map_err(|_| {
                 trc::AuthEvent::Error

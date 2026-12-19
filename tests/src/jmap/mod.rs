@@ -251,6 +251,7 @@ pub async fn jmap_tests() {
         // others, and `principal::availability` among them.
         za_variants::calendars(&test).await;
         za_variants::principal_get(&test).await;
+        za_variants::protected_mdn(&test).await;
     } else {
         calendar::calendars::test(&test).await;
         calendar::event::test(&test).await;

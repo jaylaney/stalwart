@@ -8,7 +8,7 @@ use super::{
     ZaWritten,
     admission::ZaRoles,
     context::za_refresh_event,
-    error::{ZaPipelineError, ZaRefusal},
+    error::{ZaBusy, ZaPipelineError, ZaRefusal},
     schedule::ZaScheduled,
     uid::{za_commit_create, za_lost_create_fence},
 };
@@ -28,7 +28,7 @@ use common::{
     auth::{AccessToken, AccountCache},
     za::{
         imip::ZaImipPending,
-        lease::{ZaUidLease, ZaUidLeaseGuard},
+        lease::{ZaUidLease, ZaUidLeaseGuard, ZaWriteFence},
     },
 };
 use store::write::{BatchBuilder, now};
@@ -48,6 +48,8 @@ pub struct ZaEventCreate {
     pub next_alarms: EventAlarms,
     pub scheduled: ZaScheduled,
     pub lease: ZaUidLeaseGuard,
+    /// DAV's reservation of the canonical name within its calendar.
+    pub path_lease: Option<ZaUidLeaseGuard>,
     pub uid: String,
     /// From `za_write_contexts(.., names[0].parent_id, Acl::AddItems)`.
     pub contexts: Vec<ZaCalendarContext>,
@@ -56,9 +58,9 @@ pub struct ZaEventCreate {
 /// A key account's create (invitations spec 5.1-5.4, key pinning spec
 /// 5.1): the document id is assigned by a reservation-only batch before the
 /// fan-out (ruling 14), which records it as a withheld entry's source; the
-/// fan-out and the insert are fenced on the UID creation lease; the event is
-/// sealed in its calendar's domain before upstream's builder; one bounded
-/// retry follows a calendar change.
+/// inbox writes and the insert assert the UID lease and any DAV path lease.
+/// The event is sealed in its calendar's domain before upstream's builder.
+/// One bounded retry follows a calendar change.
 pub async fn za_create_event(
     server: &Server,
     access_token: &AccessToken,
@@ -66,8 +68,41 @@ pub async fn za_create_event(
     account: &AccountCache,
     keys: &SessionKeys,
     roles: &ZaRoles,
-    create: ZaEventCreate,
+    mut create: ZaEventCreate,
 ) -> Result<ZaWritten, ZaPipelineError> {
+    let path = create.path_lease.take();
+    let result = za_create_event_commit(
+        server,
+        access_token,
+        resources,
+        account,
+        keys,
+        roles,
+        create,
+        path.as_ref().map(ZaUidLeaseGuard::lease),
+    )
+    .await;
+    if let Some(path) = path {
+        path.release().await;
+    }
+    let (written, mail) = result?;
+    server.notify_task_queue();
+    // Mail is submitted only after the event commit has been acknowledged.
+    mail.submit(server).await;
+    Ok(written)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn za_create_event_commit(
+    server: &Server,
+    access_token: &AccessToken,
+    resources: &GroupwareResources,
+    account: &AccountCache,
+    keys: &SessionKeys,
+    roles: &ZaRoles,
+    create: ZaEventCreate,
+    path: Option<&ZaUidLease>,
+) -> Result<(ZaWritten, ZaImipPending), ZaPipelineError> {
     let ZaEventCreate {
         event,
         mut content,
@@ -77,6 +112,7 @@ pub async fn za_create_event(
             resolution,
         },
         lease,
+        path_lease: _,
         uid,
         mut contexts,
     } = create;
@@ -129,13 +165,19 @@ pub async fn za_create_event(
                 ZaFanOutKind::Change,
                 false,
                 RecipientPolicy::new(&server.core.groupware, event.flags),
-                Some(lease.lease()),
+                Some(ZaWriteFence::new(lease.lease(), path)),
                 resolution.as_ref(),
             )
             .await
         {
             Ok(fan_out) => fan_out,
             Err(err) if err.is_assertion_failure() => {
+                if let Some(path) = path
+                    && !path.is_current(server.store()).await?
+                {
+                    lease.release().await;
+                    return Err(ZaPipelineError::Busy(ZaBusy::CreateLost));
+                }
                 let Err(error) = za_lost_create_fence(
                     server,
                     resources,
@@ -175,7 +217,7 @@ pub async fn za_create_event(
         let mut batch = BatchBuilder::new();
         batch.with_account_id(account_id);
         server.limit_disk_quota(&mut batch, account);
-        lease.assert_in(&mut batch);
+        ZaWriteFence::new(lease, path).assert_in(&mut batch);
         for context in contexts {
             context.assert_in(&mut batch);
         }
@@ -215,6 +257,13 @@ pub async fn za_create_event(
             )
         }
         Err(error) if error.is_assertion_failure() => {
+            if let Some(path) = path
+                && !path.is_current(server.store()).await?
+            {
+                lease.release().await;
+                za_mail.dropped();
+                return Err(ZaPipelineError::Busy(ZaBusy::CreateLost));
+            }
             if let Some(fresh) = za_refresh_event(
                 server,
                 access_token,
@@ -265,16 +314,14 @@ pub async fn za_create_event(
             return Err(error.caused_by(trc::location!()).into());
         }
     };
-    server.notify_task_queue();
-    // iMIP spec 5.4: reached only once the commit (or `za_commit_create`'s
-    // retry) returned `Ok`; every failure returned above.
-    za_mail.submit(server).await;
-
-    Ok(ZaWritten {
-        document_id,
-        change_id,
-        etag,
-        schedule_tag,
-        ical,
-    })
+    Ok((
+        ZaWritten {
+            document_id,
+            change_id,
+            etag,
+            schedule_tag,
+            ical,
+        },
+        za_mail,
+    ))
 }

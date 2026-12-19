@@ -30,6 +30,11 @@ pub async fn test(test: &TestServer) {
         Instant::now() + std::time::Duration::from_secs(10),
     );
 
+    // Zero-access fork (the 1.2.3 upgrade, Task 7): the released fork's
+    // legacy vacation scripts, converted at startup.
+    crate::jmap::mail::legacy_vacation::upgrade_legacy_vacation_conversion(test, &mut smtp_rx)
+        .await;
+
     // Enabling with only isEnabled on a fresh account uses the default response
     let mut request = client.build();
     request

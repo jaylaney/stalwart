@@ -5,7 +5,6 @@
  */
 
 mod filter;
-mod text;
 mod window;
 
 #[cfg(all(test, stalwart_tests))]
@@ -39,13 +38,14 @@ use email::{
         mailbox::MailboxCacheAccess,
     },
     message::{
+        query::{QueryFilter, RowFilter},
         sortkeys::{
             CacheSorter, EmailSortKeys, MessageCacheField, MessageComparator, MessageSortField,
         },
         za::search::{query::za_resolve_residual, view::ZaView},
     },
 };
-use filter::{QueryFilter, RowFilter};
+use filter::parse_filter;
 use jmap_proto::{
     method::query::{Comparator, Filter, QueryRequest, QueryResponse},
     object::email::{Email, EmailComparator, EmailQueryFilter},
@@ -228,7 +228,8 @@ pub(crate) async fn email_query_with_view(
                 .collect::<RoaringBitmap>()
         })
         .await?;
-    let mut filter = QueryFilter::parse(
+    let za_visible = za_endpoint_visible(&cache, &access, map);
+    let mut filter = parse_filter(
         std::mem::take(&mut request.filter),
         &cache,
         access,
@@ -236,6 +237,7 @@ pub(crate) async fn email_query_with_view(
         server.core.email.default_language,
         map,
         content,
+        za_visible.as_ref(),
     )?;
     let sort = request.sort.take();
     let documents = content
@@ -246,7 +248,7 @@ pub(crate) async fn email_query_with_view(
         .map(|_| {
             filter
                 .as_mut()
-                .map(|filter| filter.readable(&cache))
+                .map(|filter| za_readable(filter, &cache, za_visible.as_ref()))
                 .unwrap_or_default()
         });
     let mut comparators = sort_comparators(sort, map.zip(documents.as_ref()))?;
@@ -264,7 +266,13 @@ pub(crate) async fn email_query_with_view(
         return Page::new(&request, max_results, query_state, map).finish();
     };
 
-    restrict_thread_keywords(&mut comparators, &cache, &mut filter, map);
+    restrict_thread_keywords(
+        &mut comparators,
+        &cache,
+        &mut filter,
+        map,
+        za_visible.as_ref(),
+    );
     let windowed = if view.is_none() && server.search_store().supports_windowed_walk() {
         let resolve_rows = server
             .search_store()
@@ -290,7 +298,7 @@ pub(crate) async fn email_query_with_view(
             };
             SearchQuery::new(SearchIndex::Email)
                 .with_filters(filters)
-                .with_mask(filter.readable(&cache))
+                .with_mask(za_readable(&mut filter, &cache, za_visible.as_ref()))
                 .filter()
                 .into_bitmap()
         } else {
@@ -300,7 +308,7 @@ pub(crate) async fn email_query_with_view(
                     SearchQuery::new(SearchIndex::Email)
                         .with_filters(residual_filters)
                         .with_account_id(account_id)
-                        .with_mask(filter.readable(&cache)),
+                        .with_mask(za_readable(&mut filter, &cache, za_visible.as_ref())),
                 )
                 .await
                 .caused_by(trc::location!())?
@@ -311,6 +319,11 @@ pub(crate) async fn email_query_with_view(
         filter.row.residual = Some(residual);
     }
 
+    // Search spec 7: a changes endpoint narrows the result to the documents
+    // it holds (a residual was already computed within them).
+    if filter.row.residual.is_none() {
+        filter.row.residual = za_visible;
+    }
     let mut row = filter.into_row();
     match Pending::new(
         &cache,
@@ -444,6 +457,7 @@ fn restrict_thread_keywords(
     cache: &MessageStoreCache,
     filter: &mut QueryFilter,
     map: Option<EmailQueryMap<'_>>,
+    za_visible: Option<&RoaringBitmap>,
 ) {
     for comparator in comparators {
         if let MessageComparator::Cache {
@@ -451,7 +465,10 @@ fn restrict_thread_keywords(
             ascending,
         } = comparator
         {
-            let visible = filter.visible(cache);
+            let visible = match za_visible {
+                Some(visible) => Some(visible),
+                None => filter.visible(cache),
+            };
             let documents = if let Some(map) = map {
                 za_thread_keywords(map.view, keyword, *match_all, None, visible, |message| {
                     map.thread_of(message.document_id())
@@ -463,6 +480,35 @@ fn restrict_thread_keywords(
             };
             *comparator = MessageComparator::Search(SearchComparator::set(documents, *ascending));
         }
+    }
+}
+
+/// Search spec 7: the readable documents a changes endpoint holds, which
+/// bound the query's result, its residual's mask and its thread keywords.
+fn za_endpoint_visible(
+    cache: &MessageStoreCache,
+    access: &MessageAccess,
+    map: Option<EmailQueryMap<'_>>,
+) -> Option<RoaringBitmap> {
+    map.filter(|map| map.endpoint.is_some()).map(|map| {
+        cache
+            .emails
+            .iter()
+            .filter(|message| access.allows(*message) && map.contains(message.document_id()))
+            .map(|message| message.document_id())
+            .collect()
+    })
+}
+
+/// Upstream's readable set, narrowed to a changes endpoint's documents.
+fn za_readable(
+    filter: &mut QueryFilter,
+    cache: &MessageStoreCache,
+    za_visible: Option<&RoaringBitmap>,
+) -> RoaringBitmap {
+    match za_visible {
+        Some(visible) => visible.clone(),
+        None => filter.readable(cache),
     }
 }
 

@@ -48,9 +48,10 @@ use vault::pins::ZaInstances;
 /// the recipient normalizes from, usually one. Empty when the builder
 /// errs, the tree is not organized by one of `addresses`, or the REQUEST
 /// does not reach the recipient (DECLINED without SCHEDULE-FORCE-SEND,
-/// RSVP=FALSE, SCHEDULE-AGENT=CLIENT or NONE: upstream's
-/// `send_update_messages`). The split's error is returned (upgrade ruling
-/// 135, M10): it is a failure, not "nothing to send", so the entry stays.
+/// SCHEDULE-AGENT=CLIENT or NONE: upstream's `send_update_messages`; from
+/// v1.2.0 an RSVP=FALSE attendee is sent to, as upstream sends). The
+/// split's error is returned (upgrade ruling 135, M10): it is a failure,
+/// not "nothing to send", so the entry stays.
 pub fn za_full_request_for(
     tree: &ICalendar,
     addresses: &[String],
@@ -87,9 +88,9 @@ pub fn za_full_request_for(
 /// `za_full_request_for`, then the per-instance CANCELs of the entry's
 /// recorded instances (`za_withheld_cancels`, upgrade ruling 132) to the
 /// address forms the full REQUEST reached. When the slice is empty (the
-/// address DECLINED every instance it attends without SCHEDULE-FORCE-SEND,
-/// or has RSVP=FALSE there), the CANCELs still go, to the address forms the
-/// tree names for the recipient on an ATTENDEE the server schedules
+/// address DECLINED every instance it attends without SCHEDULE-FORCE-SEND),
+/// the CANCELs still go, to the address forms the tree names for the
+/// recipient on an ATTENDEE the server schedules
 /// (`za_scheduled_forms`, upgrade ruling 153): the replay does not depend on
 /// a REQUEST going out. A form the tree marks SCHEDULE-AGENT=CLIENT or NONE
 /// gets nothing (RFC 6638: the server does not schedule for it). A split
@@ -991,14 +992,26 @@ mod tests {
             (message.to.clone(), message.from_organizer),
             (vec![BOB.to_string()], true)
         );
-        for silent in ["declined@example.com", "rsvp-false@example.com"] {
-            assert!(
-                za_full_request_for(&organized, &alice(), silent, policy())
-                    .unwrap()
-                    .is_empty(),
-                "{silent}"
-            );
-        }
+        assert!(
+            za_full_request_for(&organized, &alice(), "declined@example.com", policy())
+                .unwrap()
+                .is_empty(),
+            "a DECLINED attendee without SCHEDULE-FORCE-SEND gets nothing"
+        );
+        // Upstream v1.2.0 sends to an RSVP=FALSE attendee (its
+        // `send_update_messages` dropped the RSVP filter); the project
+        // owner's decision of 2026-12-07 follows it for key accounts.
+        let messages =
+            za_full_request_for(&organized, &alice(), "rsvp-false@example.com", policy()).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            (messages[0].to.clone(), messages[0].from_organizer),
+            (vec!["rsvp-false@example.com".to_string()], true)
+        );
+        assert_eq!(
+            itip_method(&messages[0].message).ok(),
+            Some(&ICalendarMethod::Request)
+        );
     }
 
     /// alice's daily event (5 days from 2099-03-01): carol on the master,
@@ -1262,19 +1275,18 @@ mod tests {
     }
 
     /// Upgrade ruling 153: bob's slice is empty (he DECLINED Z, his only
-    /// instance, without SCHEDULE-FORCE-SEND, or has RSVP=FALSE there), yet
-    /// the recorded removals are replayed to him, a CANCEL alone; where the
-    /// tree marks him SCHEDULE-AGENT=CLIENT or NONE nothing is sent.
+    /// instance, without SCHEDULE-FORCE-SEND), yet the recorded removals are
+    /// replayed to him, a CANCEL alone; where the tree marks him
+    /// SCHEDULE-AGENT=CLIENT or NONE nothing is sent. With RSVP=FALSE on Z
+    /// (upstream v1.2.0 sends to him) the REQUEST for Z and the CANCEL go.
     #[test]
     fn a_recorded_removal_is_replayed_without_a_slice() {
         const ON_Z: &str = "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:key2@example.com";
         let base = removal_event(&["key3@example.com"], &["key3@example.com"]).to_string();
         assert_eq!(base.matches(ON_Z).count(), 1, "{base}");
         let recorded_xw = recorded(&[D, A]);
-        for line in [
-            "ATTENDEE;PARTSTAT=DECLINED:mailto:key2@example.com",
-            "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=FALSE:mailto:key2@example.com",
-        ] {
+        {
+            let line = "ATTENDEE;PARTSTAT=DECLINED:mailto:key2@example.com";
             let tree = parse(&base.replace(ON_Z, line));
             assert!(
                 za_full_request_for(&tree, &alice(), BOB, policy())
@@ -1296,6 +1308,50 @@ mod tests {
             assert_eq!(
                 components_of(&messages[0]),
                 [(Some(A), 3), (Some(D), 1)],
+                "{line}"
+            );
+        }
+        // Upstream v1.2.0 sends to an RSVP=FALSE attendee, so bob's slice
+        // holds Z and the recorded removals follow it to the same address
+        // (the owner's decision of 2026-12-07).
+        {
+            let line = "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=FALSE:mailto:key2@example.com";
+            let tree = parse(&base.replace(ON_Z, line));
+            let slice = za_full_request_for(&tree, &alice(), BOB, policy()).unwrap();
+            assert_eq!(slice.len(), 1, "{line}");
+            assert_eq!(
+                (itip_method(&slice[0].message).ok(), slice[0].to.clone()),
+                (Some(&ICalendarMethod::Request), vec![BOB.to_string()]),
+                "{line}"
+            );
+            // Z, day 4 of the daily event, is bob's one instance.
+            assert_eq!(components_of(&slice[0]), [(Some(C), 0)], "{line}");
+            let messages = za_full_state_for(&tree, &alice(), BOB, &recorded_xw, policy())
+                .expect("no split error");
+            let methods = messages
+                .iter()
+                .map(|message| {
+                    (
+                        itip_method(&message.message).ok(),
+                        message.to.clone(),
+                        components_of(message),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                methods,
+                [
+                    (
+                        Some(&ICalendarMethod::Request),
+                        vec![BOB.to_string()],
+                        vec![(Some(C), 0)]
+                    ),
+                    (
+                        Some(&ICalendarMethod::Cancel),
+                        vec![BOB.to_string()],
+                        vec![(Some(A), 3), (Some(D), 1)]
+                    ),
+                ],
                 "{line}"
             );
         }

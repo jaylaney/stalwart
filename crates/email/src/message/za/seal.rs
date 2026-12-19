@@ -560,4 +560,73 @@ mod tests {
             Err(SealError::Format)
         ));
     }
+
+    /// The 1.2.3 upgrade's persisted-encoding check: a stub and a sealed blob
+    /// of `SAMPLE` as the released fork (fork-v0.4.0-beta.1, `adb417777`)
+    /// stored them (captured by running the released code), under the session key of a fixed MK, open at HEAD to the
+    /// full row and the raw message. The stub's header section is compressed
+    /// with zstd, so the check decodes the released bytes and does not
+    /// re-encode them.
+    #[test]
+    fn released_stub_and_blob_open() {
+        fn unhex(text: &str) -> Vec<u8> {
+            (0..text.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+                .collect()
+        }
+        let keys = SessionKeys::new(7, 1, Secret::from_bytes([0x4D; 32]));
+        let hash = BlobHash::generate(b"released sealed bytes");
+        let stored = row(&unhex(RELEASED_STUB));
+        assert!(is_stub(&stored).unwrap());
+        let opened = open_stub(&stored, &keys, None, 7).unwrap();
+        let full = row(&sample_metadata(hash).encode().unwrap());
+        assert_eq!(row_contents(&opened), row_contents(&full));
+        let blob = open_mail_blob(&unhex(RELEASED_BLOB), &keys, None, 7).unwrap();
+        assert_eq!(blob.as_slice(), SAMPLE);
+        // Another account's key does not open either.
+        assert!(open_stub(&stored, &keys, None, 8).is_err());
+    }
+
+    const RELEASED_STUB: &str = concat!(
+        "00000000730400005b08000000000000000000000000000000000000000000000000000000000000ffff00000000ffff",
+        "00000000000000000000ffff00000000ffff00000000000000000000ffff00000000ffff00000000ffff00000000ffff",
+        "00000000ffffffffffff000000023484624486298d67b34cfcdb2ac6122f144bb987ca76464dd1958807cbe7bfce0000",
+        "000000000000ffff68ffffff0000000060ffffff01000000c6ffffff00000000beffffff00000000b6ffffff00000000",
+        "aeffffff00000000a6ffffff00000000ffffffffffffffffea57c453a00101013c3166d12099059dcdffae6704825a12",
+        "30ac6e915dbe7ccc6d9b4fb2ff5309c4ff089377ca8bb6f3e0b54d38cef49e5ec675683082880a586e8cbe981e3b870d",
+        "b06b7ac9bf9c07f46644b61371947402e7b7a25091ee626bfae84c9bcd1653011b78639431ddcd1b3e815607fd890d30",
+        "fa4bf73c8fd40cea5f6af8dd6ed852da1aaba77b4f911bbc540b8109b89f3f561e06ffa197fe6de4edb64d55402cbc18",
+        "e597eee90a13b58a6fe5b6f78ac731736774a394306422e7b94afa7b8d2a6c585a6bc6b9bca4ca78d9ba58587d63a880",
+        "6ed894ab117c47e76a745721618647fefef65712bbb367d4e51fef1344a9160dea68f9d074dae02f2e0d1cfa5da1edfa",
+        "d53bee07312bdd7cabaf516b39dc60615ebdffbf903a78cc1bf05443235518c985cb8895e1933867a446c5f02f7353a7",
+        "11cdd7ceccc9c92ea503edb6cc5f39206d52b21ca0e825c37eb38e5e11128eb5e5e79279750b43a07de2d96b0d7cda96",
+        "b5a023a2f9954fe201a98767d752f912e1604f34287ce0c31995de744439dbfb1701091149009494b15defd30deeca9d",
+        "ebfe30dfd0de9cca5b336fd4e04d165e628f4511f5b36b16ede63717f8cefb195919c246c4bbfa1862dec7883f67b94a",
+        "af98449765c24567ce7f0aa9a4b0486a307fb542678075299ab23d1fbbbcc55d42d76e5cdc7245b2728edd727ea1f656",
+        "2e3f58189446a46b59f9c3f5aa9fb94b3f4bb58b98b57577c58a83080d487aa8199b1fa5a7e1df753be1441a119d8d1f",
+        "b6c1170354696fb849fbd301f838d6afc3cc6ad34162fc58c3084fb0d5fa377000978a37c57c9753402bef33a2c7f62f",
+        "14ee7adfabd3dd5ebd7a943e1a4a1685502f88bedff2c70aceb1b9b6221b48ed99aa76a041fb2609f47309abe4c96832",
+        "f55c960a9714f3badfe62d9d44f5f7fabfebfc2d0f20362710c1797040088fe29fed3a72c1aeb205fcd419a7d5d588c6",
+        "47850d91bded02cdf3a9d8e57c98466530d671d3b79efad9058046cd88474d3ebddbb07404bf97acf02197e104fd725d",
+        "04e136118d9f4a0fa37ea1694ef050f15f9607b778da1dbe9fa3e51af6aefb38832a01d82bb54587e32c18eefd5c6903",
+        "86f763f8edb02a24f59c10b6293ba879db2055930aae344b32e5662083ef53a3067d29164017c3e7dc23b757f6327c11",
+        "0ba6ec117459fc81cf3895c097226286ba1cfddd91007b506b1aff07989741e50b9099f6c29ad50115f39100687d3d36",
+        "2175a5f83b773a0eb7681f17624c2797302d082855250dd3e0fc73d1eada0d400e10389c3576589b6201a946cb05adbf",
+        "4d9d4084b7667b105b57ed01ec3aed22fc3b7ecf00242253346ffc99c5b88c42e9dda17ab894dda2e0ea74ece9a29a48",
+        "e37d5ecb28dd5e8422af5296b6016cf267909c80a432707b57db9d90ce91948f1d4b9875c289693ea09bc329dd52abfc",
+        "3c0afa96dd8a7516a05dd4fe34bc8f700fa2429035d2e86cd89a526dbde9d119aa3d2a933154a500587b331733770192",
+        "dad775a71b1b3cfca60ebd2d6377b259d6c58c94045e4c71463129e11095c6f878f9831fd51054d665c21a181912715a",
+        "111da0946151d2a61cfc458ec76d85a2dd00000080",
+    );
+    const RELEASED_BLOB: &str = concat!(
+        "0101013c3166d12099059dcdffae6704825a1230ac6e915dbe7ccc6d9b4fb2ff5309c4ff089377ca8bb6f3e0b54d38ce",
+        "f49e5ec675683082880a586e8cbe981e3b870db06b7ac9bf9c07f482ee7e2fe3e496c26aea9adabacd3d61cd2cb21b07",
+        "3c43657f12ac1006cfbb1edde7efe5403257de7060a4e0e1b420416c044f306bdc8ad72aae2e1beaef460e6039116dd7",
+        "8128c5fd85a30b553ee972f5e4c0079a6cd9a903b3728bbcb5031da8a16fe5c7da69ccb5bc013abf01e69a58fe2ca258",
+        "133b3a9f1fb1b2c54d6284d6d855044cb70035da44fe2222f261a10b7b8e85b9ebc45cb3d6a0071f53ce6ae6820f94ac",
+        "51992cb88da498c710f8d7870fdaba0ddb25eef3ad5789fbe8b1ecf24453ef565430d5a40fcfc810cf147cf38baf8914",
+        "02b047dd06fecc9297c4a41055d471d414aa3fd2d807015f27948497343c74f1deee65959930c7e713e21f9c91ed708b",
+        "e037c4071c07c93d53916a7ba717e1e0b72c5e6f6bb98fc94ddacd6007a8523169",
+    );
 }

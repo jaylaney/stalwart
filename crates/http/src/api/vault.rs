@@ -32,6 +32,7 @@ use common::{
         vault::{VaultRead, ZaVaultExtra, za_argon2_params, za_derive_root},
     },
     cache::invalidate::CacheInvalidationBuilder,
+    config::groupware::DISPLAY_NAME_ACCOUNT,
     ipc::CacheInvalidation,
     za::search::setup::za_setup_manifest,
 };
@@ -53,12 +54,15 @@ use registry::{
         prelude::{Object, ObjectInner, ObjectType},
         structs::{Account, Credential, PasswordCredential, SecondaryCredential, UserAccount},
     },
-    types::{datetime::UTCDateTime, id::ObjectId, list::List},
+    types::{datetime::UTCDateTime, list::List},
 };
 use sha2::{Digest, Sha256};
 use std::{future::Future, net::IpAddr, sync::Arc};
 use store::{
-    registry::write::{RegistryWrite, RegistryWriteResult},
+    registry::{
+        RegistryObjectCounter, RegistryQuery,
+        write::{RegistryWrite, RegistryWriteResult},
+    },
     write::now,
 };
 use subtle::ConstantTimeEq;
@@ -78,7 +82,7 @@ pub const MAX_APP_PASSWORD_DESCRIPTION: usize = 255;
 /// Longest `otp_auth` URL accepted by `totp`, in bytes. Checked before parsing.
 pub const MAX_OTP_AUTH_URL: usize = 1024;
 
-/// Attempts at publishing a Pending app-password wrap before giving up.
+/// Attempts for publication and cleanup around a pending vault record.
 const PUBLISH_RETRIES: usize = 5;
 
 #[derive(serde::Deserialize)]
@@ -350,15 +354,19 @@ struct RegistryAccount {
     revision: u64,
 }
 
+impl RegistryAccount {
+    fn has_marker(&self) -> bool {
+        self.account
+            .password_credential()
+            .is_some_and(|credential| credential.secret == ZA_MARKER)
+    }
+}
+
 async fn za_registry_account(
     server: &Server,
     account_id: u32,
 ) -> trc::Result<Option<RegistryAccount>> {
-    let Some(object) = server
-        .registry()
-        .get(ObjectId::new(ObjectType::Account, Id::from(account_id)))
-        .await?
-    else {
+    let Some(object) = server.za_read_account(account_id).await? else {
         return Ok(None);
     };
     let revision = object.revision;
@@ -389,28 +397,46 @@ fn registry_rejection(result: &RegistryWriteResult) -> &'static str {
 }
 
 /// Direct registry write (bypasses the JMAP mapping validators, which is
-/// how the `$za$` marker gets stored). Returns false when the write was
-/// rejected or lost a revision race.
+/// how the `$za$` marker gets stored). On a shared store, a marker is
+/// conditional on its exact pending issuance as well as the Account
+/// revision. Returns false on a registry rejection or lost assertion.
 async fn za_registry_update(
     server: &Server,
     account_id: u32,
     old: &RegistryAccount,
     new: UserAccount,
+    pending_issuance: Option<&VaultRead>,
 ) -> trc::Result<bool> {
     let object = Object::new(ObjectInner::Account(Box::new(Account::User(new))));
     let old_object = Object::with_revision(
         ObjectInner::Account(Box::new(Account::User(old.account.clone()))),
         old.revision,
     );
-    match server
-        .registry()
-        .write(RegistryWrite::Update {
-            object: &object,
-            id: Id::from(account_id),
-            old_object: &old_object,
-        })
-        .await
+    let write = RegistryWrite::Update {
+        object: &object,
+        id: Id::from(account_id),
+        old_object: &old_object,
+    };
+    let registry = server.registry();
+    let result = if let Some(pending) = pending_issuance
+        && server.store().is_same(registry.store())
     {
+        registry
+            .write_with_vault_revision(
+                write,
+                &(
+                    account_id,
+                    Collection::Principal,
+                    0,
+                    PrincipalField::ZeroAccessVault.into(),
+                ),
+                pending.cas,
+            )
+            .await
+    } else {
+        registry.write(write).await
+    };
+    match result {
         Ok(RegistryWriteResult::Success(_)) => Ok(true),
         Ok(other) => {
             trc::event!(
@@ -449,7 +475,7 @@ async fn za_delete_registry_credential(
     if credentials.len() == before {
         return Ok(true);
     }
-    za_registry_update(server, account_id, &reg, account).await
+    za_registry_update(server, account_id, &reg, account, None).await
 }
 
 fn za_registry_secondary_ids(account: &UserAccount) -> Vec<u32> {
@@ -476,8 +502,8 @@ async fn za_prune(
     Ok(())
 }
 
-/// The only vault write path of this module: prunes orphans, then commits
-/// through the common helper `Server::za_vault_commit` (key pinning spec
+/// Prunes orphans and commits vault changes after setup-token issuance
+/// through `Server::za_vault_commit` (key pinning spec
 /// 4.5), which sets the next revision, writes conditionally on `previous`
 /// (absence when `None`) and invalidates cached classification and
 /// authentication. A write on top of a state other than the verified
@@ -747,6 +773,9 @@ async fn za_setup_token(server: &Server, request: SetupTokenRequest) -> trc::Res
         ));
     }
 
+    #[cfg(feature = "test_mode")]
+    common::za::setup_token_account_pause_point(account_id).await;
+
     // State first, so an active account is refused as such.
     let previous = server.za_vault_record(account_id).await?;
     if previous
@@ -756,10 +785,7 @@ async fn za_setup_token(server: &Server, request: SetupTokenRequest) -> trc::Res
         return Ok(conflict("account is already active"));
     }
 
-    let has_marker = reg
-        .account
-        .password_credential()
-        .is_some_and(|c| c.secret == ZA_MARKER);
+    let has_marker = reg.has_marker();
     // Eligibility: no password credential of any kind (spec 4.1).
     let has_credentials = reg.account.credentials.values().next().is_some();
 
@@ -768,8 +794,11 @@ async fn za_setup_token(server: &Server, request: SetupTokenRequest) -> trc::Res
     // between its record write and its recheck (mail spec 6.1): it is
     // removed here as that recheck would have removed it.
     if let Some(response) = za_assert_no_data(server, account_id).await? {
-        if !has_marker && let Some(read) = &previous {
-            za_abort_issuance(server, account_id, read).await?;
+        if !has_marker
+            && let Some(read) = &previous
+            && let Some(retry) = za_abort_issuance(server, account_id, read).await?
+        {
+            return Ok(retry);
         }
         return Ok(response);
     }
@@ -787,8 +816,11 @@ async fn za_setup_token(server: &Server, request: SetupTokenRequest) -> trc::Res
         }
         None if has_credentials => return Ok(conflict("account already has credentials")),
         None => VaultRecord::pending(token_hash(&token), expires),
-        Some(_) if !has_marker && has_credentials => {
-            // Crash recovery writes the marker below: same eligibility as issuance.
+        Some(read) if !has_marker && has_credentials => {
+            // The pending attempt must leave the winning credential usable.
+            if let Some(retry) = za_abort_issuance(server, account_id, read).await? {
+                return Ok(retry);
+            }
             return Ok(conflict("account already has credentials"));
         }
         Some(read) => {
@@ -800,36 +832,25 @@ async fn za_setup_token(server: &Server, request: SetupTokenRequest) -> trc::Res
     };
     #[cfg(feature = "test_mode")]
     common::za::setup_token_pause_point(account_id).await;
-    if let Err(response) = za_commit(
-        server,
-        account_id,
-        &mut record,
-        previous.as_ref(),
-        None,
-        now,
-        None,
-    )
-    .await?
+    za_prune(server, &mut record, account_id, now).await?;
+    match server
+        .za_vault_commit_issuance(account_id, &mut record, previous.as_ref(), reg.revision)
+        .await
     {
-        return Ok(response);
+        Ok(()) => {}
+        Err(err) if err.is_assertion_failure() => {
+            return za_setup_token_conflict(server, account_id, "conflict").await;
+        }
+        Err(err) => return Err(err),
     }
 
-    // The recheck (mail spec 6.1): an ordinary writer that read the record
-    // as absent may have committed since the check above; none can commit
-    // now. If one did, the pending record this call wrote is removed,
-    // conditional on its bytes, and the first check's 409 is the answer. A
-    // reissue keeps its record: its marker already makes the account a key
-    // account.
+    // Recheck after the pending write. Ordinary registry or data writers
+    // that committed before this issuance are now visible to the scans.
     if let Some(response) = za_assert_no_data(server, account_id).await? {
-        // Ours: the revision and the token hash just written (a revision
-        // restarts at 1 after a delete; the hash is random per issuance).
         if !has_marker
-            && let Some(written) = server.za_vault_record(account_id).await?.filter(|read| {
-                read.record.revision == record.revision
-                    && read.record.setup_token_hash == record.setup_token_hash
-            })
+            && let Some(retry) = za_abort_written_issuance(server, account_id, &record).await?
         {
-            za_abort_issuance(server, account_id, &written).await?;
+            return Ok(retry);
         }
         return Ok(response);
     }
@@ -837,6 +858,14 @@ async fn za_setup_token(server: &Server, request: SetupTokenRequest) -> trc::Res
     // (2) Registry marker. A crash before this point leaves a record without
     // a marker; reissuing writes the marker (we are here).
     if !has_marker {
+        #[cfg(feature = "test_mode")]
+        common::za::setup_token_marker_pause_point(account_id).await;
+        let Some(pending) = za_read_own_issuance(server, account_id, &record).await? else {
+            // Another issuer replaced or withdrew this record. Answer the
+            // blocker that withdrawal applied, or "conflict" for a rotation.
+            return za_setup_token_conflict(server, account_id, "conflict").await;
+        };
+
         let mut account = reg.account.clone();
         let credential_id = Id::from(account.next_credential_id());
         account
@@ -847,8 +876,21 @@ async fn za_setup_token(server: &Server, request: SetupTokenRequest) -> trc::Res
                 ..Default::default()
             }));
         let credentials = account.credentials.clone();
-        if !za_registry_update(server, account_id, &reg, account).await? {
-            return Ok(conflict("registry write failed, re-issue the token"));
+        if !za_registry_update(server, account_id, &reg, account, Some(&pending)).await? {
+            // In particular, passkey registration may have used the same
+            // Account revision after the scan, or another issuance may have
+            // replaced this pending record. Apply the same blocker order
+            // before responding and preserve both winning states.
+            let response = za_setup_token_conflict(
+                server,
+                account_id,
+                "registry write failed, re-issue the token",
+            )
+            .await?;
+            if let Some(retry) = za_abort_written_issuance(server, account_id, &record).await? {
+                return Ok(retry);
+            }
+            return Ok(response);
         }
         za_revoke_marker_grants(server, account_id, &reg.account.credentials, &credentials).await;
 
@@ -863,39 +905,99 @@ async fn za_setup_token(server: &Server, request: SetupTokenRequest) -> trc::Res
     Ok(json(SetupTokenResponse { token, expires }))
 }
 
-/// The abort of an issuance that found data (mail spec 6.1), for the
-/// recheck and for a reissue that finds an earlier issuance's record without
-/// its marker: removes the pending record `read`, conditional on its bytes,
-/// unless the marker, re-read here immediately before the delete, has
-/// appeared since. A lost delete (another write replaced the record) is
-/// traced and otherwise ignored; the caller answers its 409 either way.
-async fn za_abort_issuance(server: &Server, account_id: u32, read: &VaultRead) -> trc::Result<()> {
+async fn za_setup_token_conflict(
+    server: &Server,
+    account_id: u32,
+    fallback: &'static str,
+) -> trc::Result<HttpResponse> {
+    if let Some(response) = za_assert_no_data(server, account_id).await? {
+        return Ok(response);
+    }
+    Ok(conflict(
+        if za_registry_account(server, account_id)
+            .await?
+            .is_some_and(|reg| !reg.has_marker() && !reg.account.credentials.is_empty())
+        {
+            "account already has credentials"
+        } else {
+            fallback
+        },
+    ))
+}
+
+async fn za_read_own_issuance(
+    server: &Server,
+    account_id: u32,
+    record: &VaultRecord,
+) -> trc::Result<Option<VaultRead>> {
+    Ok(server.za_vault_record(account_id).await?.filter(|read| {
+        read.record.state == VaultState::PendingSetup
+            && read.record.revision == record.revision
+            // A new pending record may reuse the revision after deletion.
+            && read.record.setup_token_hash == record.setup_token_hash
+    }))
+}
+
+async fn za_abort_written_issuance(
+    server: &Server,
+    account_id: u32,
+    record: &VaultRecord,
+) -> trc::Result<Option<HttpResponse>> {
+    if let Some(read) = za_read_own_issuance(server, account_id, record).await? {
+        return za_abort_issuance(server, account_id, &read).await;
+    }
+    Ok(None)
+}
+
+/// Withdraw a pending issuance only while its bytes are unchanged and the
+/// current Account lacks a marker. The same-store assertion also covers a
+/// marker or other Account change between the read and the delete.
+async fn za_abort_issuance(
+    server: &Server,
+    account_id: u32,
+    read: &VaultRead,
+) -> trc::Result<Option<HttpResponse>> {
+    for _ in 0..PUBLISH_RETRIES {
+        let account = za_registry_account(server, account_id).await?;
+        if account.as_ref().is_some_and(RegistryAccount::has_marker) {
+            return Ok(None);
+        }
+        #[cfg(feature = "test_mode")]
+        common::za::setup_token_withdraw_pause_point(account_id).await;
+        match server
+            .za_vault_withdraw_issuance(account_id, read, account.map(|reg| reg.revision))
+            .await
+        {
+            Ok(()) => return Ok(None),
+            Err(err) if err.is_assertion_failure() => {
+                if server
+                    .za_vault_record(account_id)
+                    .await?
+                    .is_none_or(|current| current.cas != read.cas)
+                {
+                    return Ok(None);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
     if za_registry_account(server, account_id)
         .await?
-        .is_some_and(|reg| {
-            reg.account
-                .password_credential()
-                .is_some_and(|c| c.secret == ZA_MARKER)
-        })
+        .is_some_and(|reg| reg.has_marker())
     {
-        return Ok(());
+        return Ok(None);
     }
-    // Residual case: two concurrent issuances plus an unfenced calendar
-    // write can still put the other issuance's marker between this re-read
-    // and the delete.
-    match server.za_vault_delete(account_id, read).await {
-        Ok(()) => Ok(()),
-        Err(err) if err.is_assertion_failure() => {
-            trc::event!(
-                Auth(trc::AuthEvent::Warning),
-                AccountId = account_id,
-                Details =
-                    "zero-access: the aborted issuance's pending record changed before its removal",
-            );
-            Ok(())
-        }
-        Err(err) => Err(err),
-    }
+    trc::event!(
+        Auth(trc::AuthEvent::Warning),
+        AccountId = account_id,
+        Details = "zero-access: the Account kept changing during setup-token withdrawal",
+    );
+    Ok(Some(json_with_status(
+        StatusCode::SERVICE_UNAVAILABLE,
+        ErrorResponse {
+            error: "setup-token cleanup incomplete, retry",
+        },
+    )))
 }
 
 /// `setup` and `recover` verify their own credential without passing through
@@ -914,10 +1016,9 @@ async fn za_assert_enabled(server: &Server, account_id: u32) -> trc::Result<()> 
     }
 }
 
-/// Refuses an account that already holds calendar data, mail, unfinished
-/// tasks, object metadata or spam training samples: setup would otherwise convert plaintext
-/// into a key account (mail spec 6.6). A sole
-/// default calendar created by the server (`create_default_calendar`) with
+/// Refuses setup while the account holds ordinary plaintext, pending
+/// tasks, passkey credentials, or masked addresses. A sole default calendar
+/// created by the server (`create_default_calendar`) with
 /// untouched preferences is not user data and is ignored; it is sealed by
 /// its first write (spec 7.3).
 async fn za_assert_no_data(server: &Server, account_id: u32) -> trc::Result<Option<HttpResponse>> {
@@ -1002,13 +1103,54 @@ async fn za_assert_no_data(server: &Server, account_id: u32) -> trc::Result<Opti
     if server.za_has_calendar_search_terms(account_id).await? {
         return Ok(Some(conflict("account already holds calendar data")));
     }
+    // Passkeys and masked addresses. The passkey check reads the Account
+    // fresh; the masked-record query is not a fresh read on FoundationDB, the
+    // class of ruling R62's A4 limit, same recorded limit.
+    if za_registry_account(server, account_id)
+        .await?
+        .is_some_and(|reg| reg.account.passkeys().next().is_some())
+    {
+        return Ok(Some(conflict("account already has credentials")));
+    }
+    if server
+        .registry()
+        .query::<RegistryObjectCounter>(
+            RegistryQuery::new(ObjectType::MaskedEmail)
+                .with_account(account_id)
+                .with_limit(1),
+        )
+        .await?
+        .0
+        != 0
+    {
+        return Ok(Some(conflict("account already holds masked addresses")));
+    }
+    // Saved private working hours (Task 4), read fresh: a default record passes.
+    if groupware::calendar::working_hours::za::za_has_working_hours(server, account_id).await? {
+        return Ok(Some(conflict("account already holds working hours")));
+    }
     Ok(None)
+}
+
+/// The display names `create_default_calendar` gives an account's default
+/// calendar from the configured template: v1.2.3's, the template with
+/// `{account}` replaced by the account name, and the released fork 0.4.0's
+/// (base 1.0.3), `"{template} ({account})"`, which an account created before
+/// the upgrade and still pending setup holds (Task 3 review C10). The two
+/// agree for the generated defaults (0.4.0's "Stalwart Calendar", v1.2.3's
+/// "Stalwart Calendar ({account})"), and differ for an operator's template
+/// or a template a 0.4.0 store persisted.
+fn za_default_display_names(template: &str, account: &str) -> [String; 2] {
+    [
+        template.replace(DISPLAY_NAME_ACCOUNT, account),
+        format!("{template} ({account})"),
+    ]
 }
 
 /// True when the account holds any calendar document other than a sole
 /// untouched default calendar: the name `create_default_calendar` gives it,
 /// no ACLs or dead properties, and at most the one preferences entry it
-/// writes (display name unchanged, no description, color, default alerts or
+/// writes (display name as v1.2.3 or 0.4.0 wrote it, no description, color, default alerts or
 /// time zone; a custom `calendar-timezone` is sealed material, spec 7.2).
 async fn za_has_user_calendars(server: &Server, account_id: u32) -> trc::Result<bool> {
     let Some(default_name) = server.core.groupware.default_calendar_name.as_deref() else {
@@ -1021,15 +1163,16 @@ async fn za_has_user_calendars(server: &Server, account_id: u32) -> trc::Result<
             .za_has_documents(account_id, Collection::Calendar)
             .await;
     };
-    let expected_display = format!(
-        "{} ({})",
+    // The display names `create_default_calendar` writes, at v1.2.3 and at
+    // the released fork 0.4.0.
+    let expected_display = za_default_display_names(
         server
             .core
             .groupware
             .default_calendar_display_name
             .as_deref()
             .unwrap_or(default_name),
-        account.name()
+        account.name(),
     );
     let mut count = 0u32;
     let mut user_data = false;
@@ -1048,7 +1191,9 @@ async fn za_has_user_calendars(server: &Server, account_id: u32) -> trc::Result<
                     && match calendar.preferences.as_slice() {
                         [] => true,
                         [prefs] => {
-                            prefs.name.as_str() == expected_display
+                            expected_display
+                                .iter()
+                                .any(|name| name.as_str() == prefs.name.as_str())
                                 && prefs.description.is_none()
                                 && prefs.color.is_none()
                                 && prefs.default_alerts.is_empty()
@@ -1430,7 +1575,7 @@ async fn za_app_password(
             created_at: UTCDateTime::now(),
             ..Default::default()
         }));
-    let registered = za_registry_update(server, account_id, &reg, account).await;
+    let registered = za_registry_update(server, account_id, &reg, account, None).await;
     if !matches!(registered, Ok(true)) {
         za_withdraw_pending(server, account_id, credential_id, publication_id).await;
         return registered.and(Ok(conflict("registry write failed")));
@@ -1811,7 +1956,7 @@ mod tests {
     /// result's payload, which can quote credential values.
     #[test]
     fn registry_rejections_are_named_without_their_payload() {
-        use registry::schema::prelude::Property;
+        use registry::{schema::prelude::Property, types::id::ObjectId};
         use store::registry::write::ForeignKeyScope;
 
         let object_id = ObjectId::new(ObjectType::Account, Id::from(7u32));
@@ -1921,5 +2066,40 @@ mod tests {
             Some(ORIGIN)
         );
         assert_eq!(header_of(&response, header::VARY), Some("Origin"));
+    }
+
+    /// Task 3 review C10: an untouched default calendar's display name is
+    /// either form `create_default_calendar` wrote, v1.2.3's or the released
+    /// fork 0.4.0's, and nothing else.
+    #[test]
+    fn default_calendar_display_names_cover_both_releases() {
+        // The generated defaults: 0.4.0's template and v1.2.3's agree.
+        let v040 = za_default_display_names("Stalwart Calendar", "alice");
+        let v123 = za_default_display_names("Stalwart Calendar ({account})", "alice");
+        assert!(v040.iter().any(|name| name == "Stalwart Calendar (alice)"));
+        assert!(v123.iter().any(|name| name == "Stalwart Calendar (alice)"));
+        // A template a 0.4.0 store persisted, or an operator's: v1.2.3 now
+        // writes the template as it stands, 0.4.0 wrote it with the account.
+        assert_eq!(
+            za_default_display_names("Team", "alice"),
+            ["Team".to_string(), "Team (alice)".to_string()]
+        );
+        // An operator's template naming the account.
+        assert_eq!(
+            za_default_display_names("{account}'s calendar", "alice"),
+            [
+                "alice's calendar".to_string(),
+                "{account}'s calendar (alice)".to_string()
+            ]
+        );
+        // Any other name is user data.
+        for name in ["Team (bob)", "Stalwart Calendar", "Work"] {
+            assert!(
+                !za_default_display_names("Team", "alice")
+                    .iter()
+                    .any(|candidate| candidate == name),
+                "{name}"
+            );
+        }
     }
 }

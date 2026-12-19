@@ -635,8 +635,9 @@ pub async fn test(test: &mut TestServer) {
 /// row-only change commits first; the pause is re-armed before the parked
 /// attempt is released, so each replay parks in turn. The fourth failure
 /// answers 503 with `Retry-After`, and its `AssertValueFailed` trace, for
-/// this request's URL, has a `CausedBy` in `crates/dav/src/calendar/
-/// update.rs`.
+/// this request's URL, has a `CausedBy` at the update's commit, which v1.2.3
+/// moved from `crates/dav/src/calendar/update.rs` into upstream's shared
+/// writer, `crates/groupware/src/calendar/write.rs`.
 async fn plain_update_trace_exhausted(test: &TestServer, failures: &mut Vec<String>) {
     use common::za::test_hooks::Pause as HookPause;
     use std::{sync::Arc, time::Duration};
@@ -742,9 +743,9 @@ async fn plain_update_trace_exhausted(test: &TestServer, failures: &mut Vec<Stri
         this_request
             && event.keys.iter().any(|(key, value)| {
                 *key == Key::CausedBy
-                    && trc_strings(value)
-                        .iter()
-                        .any(|location| location.contains("crates/dav/src/calendar/update.rs:"))
+                    && trc_strings(value).iter().any(|location| {
+                        location.contains("crates/groupware/src/calendar/write.rs:")
+                    })
             })
     });
     if !located {

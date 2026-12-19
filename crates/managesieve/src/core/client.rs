@@ -5,9 +5,10 @@
  */
 
 use super::{Command, ResponseCode, SerializeResponse, Session, State};
-use common::network::{SessionResult, SessionStream};
+use common::network::{SessionResult, SessionStream, ready_or_timeout};
 use compact_str::format_compact;
 use imap_proto::receiver::{self, Request};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use trc::{AddContext, SecurityEvent};
 use types::{collection::Collection, field::SieveField};
@@ -188,7 +189,10 @@ impl<T: SessionStream> Session<T> {
         SessionResult::Continue
     }
 
-    async fn validate_request(&self, command: Request<Command>) -> trc::Result<Request<Command>> {
+    async fn validate_request(
+        &mut self,
+        command: Request<Command>,
+    ) -> trc::Result<Request<Command>> {
         match &command.command {
             Command::Capability | Command::Logout | Command::Noop => Ok(command),
             Command::Authenticate => {
@@ -225,7 +229,16 @@ impl<T: SessionStream> Session<T> {
             | Command::RenameScript
             | Command::CheckScript
             | Command::Unauthenticate => {
-                if let State::Authenticated { access_token, .. } = &self.state {
+                if let State::Authenticated { access_token, .. } = &mut self.state {
+                    if !self.server.is_access_token_current(access_token)
+                        && let Some(renewed) = Box::pin(
+                            self.server
+                                .assert_session_access(access_token, self.remote_addr),
+                        )
+                        .await?
+                    {
+                        *access_token = renewed;
+                    }
                     self.server
                         .is_imap_request_allowed(access_token)
                         .await
@@ -241,33 +254,50 @@ impl<T: SessionStream> Session<T> {
 }
 
 impl<T: AsyncWrite + AsyncRead + Unpin> Session<T> {
+    pub(crate) fn timeout(&self) -> Duration {
+        if !matches!(self.state, State::NotAuthenticated { .. }) {
+            self.server.core.imap.timeout_auth
+        } else {
+            self.server.core.imap.timeout_unauth
+        }
+    }
+
     #[inline(always)]
     pub async fn write(&mut self, bytes: &[u8]) -> trc::Result<()> {
         trc::event!(
             ManageSieve(trc::ManageSieveEvent::RawOutput),
             SpanId = self.session_id,
             Size = bytes.len(),
-            Contents = if matches!(self.state, State::NotAuthenticated { .. }) {
+            Contents = if self.za_trace_masked() {
                 trc::Value::redacted()
             } else {
                 trc::Value::from_maybe_string(bytes)
             },
         );
 
-        self.stream.write_all(bytes).await.map_err(|err| {
-            trc::NetworkEvent::WriteError
+        let timeout = self.timeout();
+        let stream = &mut self.stream;
+        ready_or_timeout(timeout, async {
+            stream.write_all(bytes).await.map_err(|err| {
+                trc::NetworkEvent::WriteError
+                    .into_err()
+                    .reason(err)
+                    .caused_by(trc::location!())
+            })?;
+            stream.flush().await.map_err(|err| {
+                trc::NetworkEvent::FlushError
+                    .into_err()
+                    .reason(err)
+                    .caused_by(trc::location!())
+            })
+        })
+        .await
+        .unwrap_or_else(|| {
+            Err(trc::NetworkEvent::Timeout
                 .into_err()
-                .reason(err)
-                .caused_by(trc::location!())
-        })?;
-        self.stream.flush().await.map_err(|err| {
-            trc::NetworkEvent::FlushError
-                .into_err()
-                .reason(err)
-                .caused_by(trc::location!())
-        })?;
-
-        Ok(())
+                .details("Write timed out")
+                .caused_by(trc::location!()))
+        })
     }
 
     pub async fn write_error(&mut self, error: trc::Error) -> trc::Result<()> {
@@ -276,7 +306,7 @@ impl<T: AsyncWrite + AsyncRead + Unpin> Session<T> {
         // input (a command name), so its trace redacts it. Those are the
         // receiver's BAD errors, IMAP events; static diagnostics stay
         // readable.
-        let error = if matches!(self.state, State::NotAuthenticated { .. })
+        let error = if self.za_trace_masked()
             && error.matches(trc::EventType::Imap(trc::ImapEvent::Error))
             && error.value_as_str(trc::Key::Type) == Some("BAD")
         {
@@ -297,11 +327,13 @@ impl<T: AsyncWrite + AsyncRead + Unpin> Session<T> {
                 .caused_by(trc::location!())
         })?;
 
+        // R48 (Task 5): an authenticated read is traced only while current.
+        self.za_note_read();
         trc::event!(
             ManageSieve(trc::ManageSieveEvent::RawInput),
             SpanId = self.session_id,
             Size = len,
-            Contents = if matches!(self.state, State::NotAuthenticated { .. }) {
+            Contents = if self.za_trace_masked() {
                 trc::Value::redacted()
             } else {
                 trc::Value::from_maybe_string(bytes.get(0..len).unwrap_or_default())

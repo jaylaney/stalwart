@@ -640,6 +640,7 @@ pub async fn test(test: &mut TestServer) {
                     from: TRACE_KEY.into(),
                     to: Map::new(vec![NOBODY.into()]),
                     is_from_organizer: true,
+                    from_name: None,
                     i_calendar_data: refused_ics,
                     summary: serde_json::to_string(&ItipSummary::Invite(vec![])).unwrap(),
                 },

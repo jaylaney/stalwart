@@ -304,6 +304,47 @@ pub async fn za_setup_token(admin: &Account, account: &str) -> String {
         .str(200, "token")
 }
 
+/// Fixture setup, as the store writer: an issuance stopped between its
+/// pending record's write and its marker (`setup-token`'s step 2), so the
+/// account holds a pending vault record while its cached key flag, read
+/// from the marker, still says ordinary. Its credentials (a password)
+/// still sign in on upstream's path. `za_is_protected_account` answers
+/// `true` for it. Undo with `clear_planted_vault`.
+pub async fn plant_markerless_pending(test: &TestServer, account_id: u32) {
+    let record = VaultRecord::pending(vec![0x6d; 32], i64::MAX);
+    test.server
+        .za_vault_write(account_id, &record, None)
+        .await
+        .unwrap();
+    assert!(
+        !test
+            .server
+            .account(account_id)
+            .await
+            .unwrap()
+            .is_key_account(),
+        "the planted record changed the cached classification"
+    );
+    assert!(
+        test.server
+            .za_is_protected_account(account_id)
+            .await
+            .unwrap(),
+        "the planted record does not make the account protected"
+    );
+}
+
+/// Removes the record `plant_markerless_pending` wrote.
+pub async fn clear_planted_vault(test: &TestServer, account_id: u32) {
+    let mut batch = BatchBuilder::new();
+    batch
+        .with_account_id(account_id)
+        .with_collection(Collection::Principal)
+        .with_document(0)
+        .clear(PrincipalField::ZeroAccessVault);
+    test.server.store().write_batch(&mut batch).await.unwrap();
+}
+
 /// Completes setup and returns the recovery key.
 pub async fn za_setup(username: &str, token: &str, password: &str) -> String {
     za_post(
@@ -435,7 +476,7 @@ pub async fn za_unlock(test: &TestServer, account_id: u32, password: &str) -> Ar
         .await
         .unwrap()
     {
-        ZaVerification::Valid(keys) => keys,
+        ZaVerification::Valid(keys, _) => keys,
         _ => panic!("the password does not unlock account {account_id}"),
     }
 }
@@ -501,7 +542,7 @@ pub async fn simulate_restart(test: &TestServer, account_id: u32) {
         .cache
         .za_search
         .remove_account(account_id, EvictReason::Invalidation);
-    test.server.inner.cache.za_keys.remove_account(account_id);
+    test.server.inner.cache.za_remove_account_keys(account_id);
     let mut changes = CacheInvalidationBuilder::default();
     changes.invalidate(CacheInvalidation::MessageCache(account_id));
     test.server.invalidate_caches(changes).await.unwrap();
@@ -2151,6 +2192,44 @@ pub async fn itip_tasks_for(test: &TestServer, account_id: u32) -> usize {
     count
 }
 
+/// `CalendarAlarmEmail` and `CalendarAlarmNotification` tasks of
+/// `account_id` in the task queue.
+pub async fn alarm_tasks_for(test: &TestServer, account_id: u32) -> usize {
+    let mut count = 0;
+    test.server
+        .store()
+        .iterate(
+            IterateParams::new(
+                ValueKey::from(ValueClass::TaskQueue(TaskQueueClass::Task {
+                    id: TaskId::Assigned(0),
+                })),
+                ValueKey::from(ValueClass::TaskQueue(TaskQueueClass::Task {
+                    id: TaskId::Assigned(u64::MAX),
+                })),
+            )
+            .ascending(),
+            |_, value| {
+                match Task::deserialize(value)? {
+                    Task::CalendarAlarmEmail(task)
+                        if task.account_id.document_id() == account_id =>
+                    {
+                        count += 1
+                    }
+                    Task::CalendarAlarmNotification(task)
+                        if task.account_id.document_id() == account_id =>
+                    {
+                        count += 1
+                    }
+                    _ => {}
+                }
+                Ok(true)
+            },
+        )
+        .await
+        .unwrap();
+    count
+}
+
 /// UID creation lease keys in the data store (invitations spec 6.3).
 pub async fn za_uid_leases(test: &TestServer) -> usize {
     let (from, to) = lease_key_range();
@@ -2892,6 +2971,25 @@ impl Conn {
                 return line;
             }
         }
+    }
+
+    /// The next line, or `None` once the server has closed the connection
+    /// (a clean end or a TLS stream cut without `close_notify`).
+    pub async fn line(&mut self) -> Option<String> {
+        let mut line = String::new();
+        match tokio::time::timeout(Duration::from_secs(10), self.0.read_line(&mut line))
+            .await
+            .expect("timed out waiting for a line or the connection's end")
+        {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(line),
+        }
+    }
+
+    /// The buffered TLS stream, for a client that changes the framing (an
+    /// IMAP session past COMPRESS).
+    pub fn into_inner(self) -> BufReader<TlsStream<TcpStream>> {
+        self.0
     }
 
     /// Sends `data` and expects a line starting with `expected`.

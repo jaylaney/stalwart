@@ -230,6 +230,7 @@ pub fn classify_manifest(
         ManifestError::Tag => LoadFailure::Loss(LossClass::Tag),
         ManifestError::Parse => LoadFailure::Loss(LossClass::Parse),
         ManifestError::OlderFormat(_) => LoadFailure::Loss(LossClass::OlderFormat),
+        ManifestError::StaleVersion(_) => LoadFailure::Loss(LossClass::ManifestStaleVersion),
         ManifestError::NewerFormat(_) => LoadFailure::NoMap(NoMapReason::NewerFormat),
     })
 }

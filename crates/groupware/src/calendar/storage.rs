@@ -8,8 +8,10 @@ use super::{
     ArchivedCalendar, ArchivedCalendarEvent, Calendar, CalendarEvent, CalendarPreferences,
     alarm::CalendarAlarm,
 };
+#[cfg(feature = "enterprise")]
+use crate::archive::GroupwareArchive;
 use crate::{
-    DavResourceName, DestroyArchive, RFC_3986, SizeWriter,
+    DavResourceName, DestroyArchive, Disposal, RFC_3986, SizeWriter,
     cache::GroupwareCache,
     calendar::{
         ArchivedCalendarEventContent, ArchivedCalendarEventNotification, CalendarEventContent,
@@ -474,6 +476,18 @@ impl CalendarEventNotification {
     }
 }
 
+/// Zero-access fork (upgrade to 1.2): the disposal of a deleted event. A key
+/// account's event (one written in its key domain) is discarded, so no
+/// recovery copy of protected data is kept; any other keeps upstream's
+/// `Disposal::Archive`.
+fn za_disposal(domain: Option<&ZaKeyDomain>) -> Disposal {
+    if domain.is_some() {
+        Disposal::Discard
+    } else {
+        Disposal::Archive
+    }
+}
+
 /// PR #90 second review C4633314478: what a key account's collection delete
 /// built. `unwritten` counts the listed children it wrote nothing for (no
 /// archive, or no name under the calendar); such a child is not asserted, so
@@ -572,7 +586,18 @@ impl DestroyArchive<Archive<&ArchivedCalendar>> {
         };
         children_ids.sort_unstable();
         children_ids.dedup();
-        let content_for_all = send_itip || calendars.is_some();
+        // Zero-access fork: a key account's deleted events are never kept
+        // for recovery (`za_disposal`).
+        let disposal = if context.is_some() {
+            Disposal::Discard
+        } else {
+            Disposal::Archive
+        };
+        let content_for_all = send_itip
+            || calendars.is_some()
+            || disposal
+                .retention(server, Collection::CalendarEvent)
+                .is_some();
         let mut content_ids = Vec::new();
         for chunk in children_ids.chunks(MAX_BATCH_DOCUMENTS) {
             content_ids.clear();
@@ -668,6 +693,7 @@ impl DestroyArchive<Archive<&ArchivedCalendar>> {
                             send_itip,
                             &mut resolver,
                             cleanup,
+                            disposal,
                             context.as_ref().map(|context| &context.domain),
                             cutoff,
                             context.is_some(),
@@ -823,6 +849,7 @@ impl DestroyArchive<Archive<&ArchivedCalendarEvent>> {
             send_itip,
             &mut DefaultAlertsResolver::default(),
             &ContainerCleanup::empty(Collection::CalendarEvent),
+            za_disposal(domain),
             domain,
             cutoff,
             false,
@@ -843,6 +870,7 @@ impl DestroyArchive<Archive<&ArchivedCalendarEvent>> {
         tasks: &mut AlarmTasks,
         delete_path: Option<String>,
         cleanup: &ContainerCleanup,
+        disposal: Disposal,
         batch: &mut BatchBuilder,
     ) -> trc::Result<()> {
         self.delete_from_calendar(
@@ -857,13 +885,14 @@ impl DestroyArchive<Archive<&ArchivedCalendarEvent>> {
             false,
             &mut DefaultAlertsResolver::default(),
             cleanup,
+            disposal,
             batch,
         )
         .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn delete_from_calendar(
+    pub(crate) async fn delete_from_calendar(
         self,
         server: &Server,
         account_info: &AccountInfo,
@@ -876,6 +905,7 @@ impl DestroyArchive<Archive<&ArchivedCalendarEvent>> {
         send_itip: bool,
         resolver: &mut DefaultAlertsResolver,
         cleanup: &ContainerCleanup,
+        disposal: Disposal,
         batch: &mut BatchBuilder,
     ) -> trc::Result<()> {
         self.delete_from_calendar_za(
@@ -890,6 +920,7 @@ impl DestroyArchive<Archive<&ArchivedCalendarEvent>> {
             send_itip,
             resolver,
             cleanup,
+            disposal,
             None,
             now() as i64,
             false,
@@ -913,6 +944,7 @@ impl DestroyArchive<Archive<&ArchivedCalendarEvent>> {
         send_itip: bool,
         resolver: &mut DefaultAlertsResolver,
         cleanup: &ContainerCleanup,
+        disposal: Disposal,
         domain: Option<&ZaKeyDomain>,
         cutoff: i64,
         all_names: bool,
@@ -974,7 +1006,7 @@ impl DestroyArchive<Archive<&ArchivedCalendarEvent>> {
                     .caused_by(trc::location!())?;
             } else {
                 za_message = self
-                    .remove_all_za_at(
+                    .remove_all_za_disposed(
                         server,
                         account_info,
                         account_id,
@@ -983,6 +1015,7 @@ impl DestroyArchive<Archive<&ArchivedCalendarEvent>> {
                         tasks,
                         send_itip,
                         cleanup,
+                        disposal,
                         domain,
                         cutoff,
                         batch,
@@ -1020,6 +1053,7 @@ impl DestroyArchive<Archive<&ArchivedCalendarEvent>> {
             &mut AlarmTasks::None,
             send_itip,
             &ContainerCleanup::empty(Collection::CalendarEvent),
+            Disposal::Archive,
             batch,
         )
         .await
@@ -1036,9 +1070,10 @@ impl DestroyArchive<Archive<&ArchivedCalendarEvent>> {
         tasks: &mut AlarmTasks,
         send_itip: bool,
         cleanup: &ContainerCleanup,
+        disposal: Disposal,
         batch: &mut BatchBuilder,
     ) -> trc::Result<()> {
-        self.remove_all_za_at(
+        self.remove_all_za_disposed(
             server,
             account_info,
             account_id,
@@ -1047,6 +1082,7 @@ impl DestroyArchive<Archive<&ArchivedCalendarEvent>> {
             tasks,
             send_itip,
             cleanup,
+            disposal,
             None,
             now() as i64,
             batch,
@@ -1077,9 +1113,45 @@ impl DestroyArchive<Archive<&ArchivedCalendarEvent>> {
         cutoff: i64,
         batch: &mut BatchBuilder,
     ) -> trc::Result<Option<ZaDeleteMessage>> {
+        self.remove_all_za_disposed(
+            server,
+            account_info,
+            account_id,
+            document_id,
+            content,
+            tasks,
+            send_itip,
+            cleanup,
+            za_disposal(domain),
+            domain,
+            cutoff,
+            batch,
+        )
+        .await
+    }
+
+    /// `remove_all_za_at` with upstream's disposal (1.2): a deleted event is
+    /// archived for recovery only under `Disposal::Archive`.
+    #[allow(clippy::too_many_arguments)]
+    async fn remove_all_za_disposed(
+        self,
+        server: &Server,
+        account_info: &AccountInfo,
+        account_id: u32,
+        document_id: u32,
+        content: Option<Archive<ArchiveBytes>>,
+        tasks: &mut AlarmTasks,
+        send_itip: bool,
+        cleanup: &ContainerCleanup,
+        disposal: Disposal,
+        domain: Option<&ZaKeyDomain>,
+        cutoff: i64,
+        batch: &mut BatchBuilder,
+    ) -> trc::Result<Option<ZaDeleteMessage>> {
         let event = self.0;
         let now = cutoff;
         let mut za_message = None;
+        let retention = disposal.retention(server, Collection::CalendarEvent);
 
         let has_alarms = event.inner.flags.to_native() & EVENT_HAS_ALARMS != 0;
         let send_itip =
@@ -1087,7 +1159,7 @@ impl DestroyArchive<Archive<&ArchivedCalendarEvent>> {
 
         let content_ = match content {
             Some(content) => Some(content),
-            None if send_itip || has_alarms => server
+            None if send_itip || has_alarms || retention.is_some() => server
                 .store()
                 .get_value::<Archive<ArchiveBytes>>(ValueKey::property(
                     account_id,
@@ -1116,6 +1188,19 @@ impl DestroyArchive<Archive<&ArchivedCalendarEvent>> {
                 .await
                 .caused_by(trc::location!())?;
         }
+
+        // SPDX-SnippetBegin
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+        // SPDX-License-Identifier: LicenseRef-SEL
+        #[cfg(feature = "enterprise")]
+        if let (Some(retention), Some(content)) = (retention, &content) {
+            server
+                .archive_event(batch, account_id, retention, event.inner, content.inner)
+                .await
+                .caused_by(trc::location!())?;
+        }
+        // SPDX-SnippetEnd
+
         server
             .release_or_read(
                 cleanup,

@@ -37,6 +37,11 @@ use crate::{
     network::security::BlockedIps,
     storage::metadata::MetadataViewerCache,
 };
+#[cfg(feature = "exchange")]
+use crate::{
+    cache::{exchange::ExchangeAccountCache, exchange_sessions::ExchangeSessions},
+    config::exchange::ExchangeConfig,
+};
 use ahash::AHashMap;
 use arc_swap::ArcSwap;
 use auth::oauth::config::OAuthConfig;
@@ -167,6 +172,16 @@ pub const KV_LOCK_SEARCH_INDEX: u8 = 17;
 pub const KV_OAUTH_CIMD: u8 = 18;
 pub const KV_RATE_LIMIT_CIMD: u8 = 19;
 pub const KV_KEY_LOOKUP: u8 = 20;
+pub const KV_LOCK_RESOURCE_BOOKING: u8 = 21;
+pub const KV_LOCK_CREATE: u8 = 22;
+#[cfg(feature = "exchange")]
+pub const KV_EXCHANGE_SESSION: u8 = 23;
+#[cfg(feature = "exchange")]
+pub const KV_LOCK_EXCHANGE_SESSION: u8 = 24;
+#[cfg(feature = "exchange")]
+pub const KV_EXCHANGE_SUBMIT: u8 = 25;
+#[cfg(feature = "exchange")]
+pub const KV_LOCK_EXCHANGE_SUBMIT: u8 = 26;
 
 #[derive(Clone)]
 pub struct Server {
@@ -205,6 +220,8 @@ pub struct Data {
 
     pub smtp_connectors: TlsConnectors,
     pub memory_budget: MemoryBudget,
+    #[cfg(feature = "exchange")]
+    pub exchange_sessions: ExchangeSessions,
 
     pub harvest_tasks: Arc<Semaphore>,
 }
@@ -250,6 +267,8 @@ pub struct Caches {
     pub events: Cache<u32, Arc<GroupwareResources>, SwapEviction>,
     pub scheduling: Cache<u32, Arc<GroupwareResources>, SwapEviction>,
     pub metadata_viewers: MetadataViewerCache,
+    #[cfg(feature = "exchange")]
+    pub exchange: Cache<u32, Arc<ExchangeAccountCache>>,
 
     pub emails: Cache<EmailAddress, EmailCache>,
     pub emails_negative: CacheWithTtl<EmailAddress, ()>,
@@ -424,16 +443,87 @@ pub struct HttpAuthCache {
 const _: () = assert!(size_of::<HttpAuthCache>() <= 40);
 
 impl Caches {
-    /// Keyed BLAKE3 of the Authorization header value; usable only by this process.
-    pub fn za_fingerprint(&self, token: &str) -> [u8; 32] {
-        vault::keys::fingerprint(&self.za_fingerprint_key, token.as_bytes())
+    /// Upgrade design (Task 5, wave B): the keyed BLAKE3 fingerprint of an
+    /// HTTP credential, over the scheme in lowercase, a NUL and the exact
+    /// presented token (a Bearer token's `~` suffix included). Usable only by
+    /// this process; the input buffer holds the token and is zeroed.
+    pub fn za_http_fingerprint(&self, scheme: &str, token: &str) -> [u8; 32] {
+        let mut input = vault::Zeroizing::new(Vec::with_capacity(scheme.len() + 1 + token.len()));
+        input.extend(scheme.bytes().map(|byte| byte.to_ascii_lowercase()));
+        input.push(0);
+        input.extend_from_slice(token.as_bytes());
+        vault::keys::fingerprint(&self.za_fingerprint_key, &input)
     }
 
-    /// Makes `keys` resident under `fp`. An entry evicted to stay within the
-    /// bound leaves its cached authentication behind, but a key account's
-    /// cached authentication is served only while its keys are resident
-    /// (the hit rule in `authenticate_headers`), so a fingerprint still
-    /// authenticates no longer than its keys (spec 5).
+    /// The `HttpAuthEntries` key of a keyed fill's HTTP half: a domain
+    /// separated keyed BLAKE3 over the fingerprint, the fill ID and the
+    /// sampled epochs, in hex after a NUL-led prefix that no header value
+    /// can carry, so it never collides with a raw token.
+    pub fn za_fill_lookup(&self, fp: &[u8; 32], fill: &vault::cache::ZaFill) -> String {
+        const DOMAIN: &[u8; 16] = b"za/v1/http-fill\0";
+        let mut input = [0u8; 16 + 32 + 24];
+        input[..16].copy_from_slice(DOMAIN);
+        input[16..48].copy_from_slice(fp);
+        input[48..56].copy_from_slice(&fill.id.to_be_bytes());
+        input[56..64].copy_from_slice(&fill.epoch.to_be_bytes());
+        input[64..72].copy_from_slice(&fill.grant_epoch.to_be_bytes());
+        let digest = vault::keys::fingerprint(&self.za_fingerprint_key, &input);
+        let mut lookup = String::with_capacity(9 + 64);
+        lookup.push_str("\0za-fill\0");
+        for byte in digest {
+            use std::fmt::Write;
+            let _ = write!(lookup, "{byte:02x}");
+        }
+        lookup
+    }
+
+    /// Task 5 fix wave, review R5: withdraws the HTTP halves of fills whose
+    /// resident entries a key cache operation replaced or removed, since no
+    /// resident entry reaches them any more.
+    pub fn za_withdraw_displaced(
+        &self,
+        displaced: impl IntoIterator<Item = vault::cache::Displaced>,
+    ) {
+        for vault::cache::Displaced { fp, fill } in displaced {
+            self.http_auth.remove(&self.za_fill_lookup(&fp, &fill));
+        }
+    }
+
+    /// The resident entry under `fp`; an expired entry the lookup removed
+    /// has its HTTP half withdrawn.
+    pub fn za_resident(&self, fp: &[u8; 32]) -> Option<vault::cache::Resident> {
+        let lookup = self.za_keys.resident(fp, std::time::Instant::now());
+        self.za_withdraw_displaced(lookup.expired);
+        lookup.resident
+    }
+
+    /// The fill resident under the presented credential, if any. Tests only (`test_mode`).
+    #[cfg(feature = "test_mode")]
+    pub fn za_resident_fill(&self, scheme: &str, token: &str) -> Option<vault::cache::ZaFill> {
+        self.za_resident(&self.za_http_fingerprint(scheme, token))
+            .and_then(|resident| resident.fill)
+    }
+
+    /// The lookup key of the HTTP half paired with the resident fill. Tests only (`test_mode`).
+    #[cfg(feature = "test_mode")]
+    pub fn za_keyed_lookup(&self, scheme: &str, token: &str) -> Option<String> {
+        let fp = self.za_http_fingerprint(scheme, token);
+        self.za_resident(&fp)
+            .and_then(|resident| resident.fill)
+            .map(|fill| self.za_fill_lookup(&fp, &fill))
+    }
+
+    /// The HTTP half paired with the presented credential's resident fill. Tests only (`test_mode`).
+    #[cfg(feature = "test_mode")]
+    pub fn za_keyed_half(&self, scheme: &str, token: &str) -> Option<HttpAuthCache> {
+        self.za_keyed_lookup(scheme, token)
+            .and_then(|lookup| self.http_auth.get(&lookup))
+    }
+
+    /// Makes `keys` resident under `fp`, outside a fill (tests only: task 5
+    /// fix wave, review R14). An entry evicted to stay within the bound
+    /// leaves its HTTP half behind, which no resident fill reaches.
+    #[cfg(feature = "test_mode")]
     pub fn za_insert_keys(
         &self,
         fp: [u8; 32],
@@ -443,11 +533,20 @@ impl Caches {
         let _ = self.za_keys.insert(fp, keys, now);
     }
 
-    /// Sweep of expired resident keys. A cached authentication whose keys
-    /// are swept is refused on its next hit (see `za_insert_keys`). Returns
-    /// the number of entries removed.
+    /// Sweep of expired resident keys. The swept fills' HTTP halves are
+    /// withdrawn (task 5 fix wave 2, F4), since only a resident fill reaches
+    /// them. Returns the number of fills removed.
     pub fn za_sweep_keys(&self, now: std::time::Instant) -> usize {
-        self.za_keys.sweep(now).len()
+        let displaced = self.za_keys.sweep(now);
+        let swept = displaced.len();
+        self.za_withdraw_displaced(displaced);
+        swept
+    }
+
+    /// Removes every resident entry of `account_id` and withdraws its fills'
+    /// HTTP halves (task 5 fix wave 2, F4).
+    pub fn za_remove_account_keys(&self, account_id: u32) {
+        self.za_withdraw_displaced(self.za_keys.remove_account(account_id));
     }
 
     pub fn za_account_page_origin(&self) -> Option<Arc<hyper::header::HeaderValue>> {
@@ -691,6 +790,8 @@ pub struct Core {
     pub smtp: SmtpConfig,
     pub spam: SpamFilterConfig,
     pub groupware: GroupwareConfig,
+    #[cfg(feature = "exchange")]
+    pub exchange: ExchangeConfig,
     pub metadata: MetadataConfig,
     pub metrics: Metrics,
     pub blob: BlobConfig,

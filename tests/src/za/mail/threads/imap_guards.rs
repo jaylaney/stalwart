@@ -138,10 +138,13 @@ async fn session<T: SessionStream>(
         server: test.server.clone(),
         session_id: 0,
         mailboxes: Default::default(),
-        stream_tx: Arc::new(tokio::sync::Mutex::new(stream_tx)),
+        stream_tx: Arc::new(tokio::sync::Mutex::new(
+            imap::core::compress::DeflateWriter::new(stream_tx),
+        )),
         state: Default::default(),
         remote_addr: "127.0.0.1".parse().unwrap(),
         in_flight: None,
+        za_refused: Default::default(),
     });
     let mailbox = Arc::new(SelectedMailbox {
         id: MailboxId {

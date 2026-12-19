@@ -242,6 +242,7 @@ pub async fn webdav_tests() {
     } else {
         cal_scheduling::test(&test).await;
     }
+    za_variants::calendar_writer_parity(&test).await;
 
     if key_accounts_mode() {
         // Vault records are exempt from the empty-store scan only while their

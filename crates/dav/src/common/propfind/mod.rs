@@ -16,7 +16,7 @@ pub(crate) use get::requested_href;
 
 use super::{
     ArchivedResource, CacheFit, CachedItem, DavCollection, DavQuery, DavQueryFilter,
-    DavQueryResource,
+    DavQueryResource, assert_propfind_permission,
     uri::{DavUriResource, SyncCursor, UriResource},
 };
 use crate::{
@@ -49,7 +49,9 @@ use dead::{DeadDemand, DeadPresence, dead_property_names};
 use get::{get, multiget};
 use groupware::{
     DavCalendarResource, DavResourceName,
-    calendar::{SCHEDULE_INBOX_ID, alerts::DefaultAlertsResolver},
+    calendar::{
+        SCHEDULE_INBOX_ID, alerts::DefaultAlertsResolver, attendee_view::AttendeeViewResolver,
+    },
 };
 use http_proto::HttpResponse;
 use hyper::StatusCode;
@@ -154,17 +156,7 @@ impl PropFindRequestHandler for Server {
                 | Collection::Calendar
                 | Collection::AddressBook
                 | Collection::CalendarEventNotification => {
-                    // Validate permissions
-                    access_token.enforce_permission(match resource.collection {
-                        Collection::FileNode => Permission::DavFilePropFind,
-                        Collection::Calendar
-                        | Collection::CalendarEvent
-                        | Collection::CalendarEventNotification => Permission::DavCalPropFind,
-                        Collection::AddressBook | Collection::ContactCard => {
-                            Permission::DavCardPropFind
-                        }
-                        _ => unreachable!(),
-                    })?;
+                    assert_propfind_permission(access_token, resource.collection)?;
 
                     self.handle_dav_query(
                         access_token,
@@ -241,17 +233,7 @@ impl PropFindRequestHandler for Server {
 
             if return_children {
                 let ids = if !matches!(resource.collection, Collection::Principal) {
-                    // Validate permissions
-                    access_token.enforce_permission(match resource.collection {
-                        Collection::FileNode => Permission::DavFilePropFind,
-                        Collection::Calendar
-                        | Collection::CalendarEvent
-                        | Collection::CalendarEventNotification => Permission::DavCalPropFind,
-                        Collection::AddressBook | Collection::ContactCard => {
-                            Permission::DavCardPropFind
-                        }
-                        _ => unreachable!(),
-                    })?;
+                    assert_propfind_permission(access_token, resource.collection)?;
                     RoaringBitmap::from_iter(
                         access_token.all_ids_by_collection(resource.collection),
                     )
@@ -542,6 +524,7 @@ impl PropFindRequestHandler for Server {
         };
         let mut instances_exceeded = false;
         let mut default_alerts = DefaultAlertsResolver::default();
+        let mut attendee_views = AttendeeViewResolver::default();
         let mut paths = paths.into_iter();
 
         'outer: loop {
@@ -639,6 +622,7 @@ impl PropFindRequestHandler for Server {
                             event.inner,
                             content.stored(),
                             &mut default_alerts,
+                            &mut attendee_views,
                         )
                         .await?
                 {

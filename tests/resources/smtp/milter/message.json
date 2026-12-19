@@ -4,17 +4,17 @@
             {
                 "AddHeader": {
                     "name": "X-Hello",
-                    "value": "World"
+                    "value": [87, 111, 114, 108, 100]
                 }
             },
             {
                 "AddHeader": {
                     "name": "X-CR",
-                    "value": "LF\r\n"
+                    "value": [76, 70, 13, 10]
                 }
             }
         ],
-        "result": "X-Hello: World\r\nX-CR: LF\r\nFrom: John Doe <john@example.org>\r\nTo: Mary Smith <mary.smith@example.org>\r\nReferences: a\r\nReferences: b\r\nX-Mailer: Test\r\nX-1: 1\r\nX-2: 2\r\nX-3: 3\r\nSubject: Saying Hello\r\n\r\nThis is a message just to say hello.\r\n"
+        "result": "From: John Doe <john@example.org>\r\nTo: Mary Smith <mary.smith@example.org>\r\nReferences: a\r\nReferences: b\r\nX-Mailer: Test\r\nX-1: 1\r\nX-2: 2\r\nX-3: 3\r\nSubject: Saying Hello\r\nX-Hello: World\r\nX-CR: LF\r\n\r\nThis is a message just to say hello.\r\n"
     },
     {
         "modifications": [
@@ -35,7 +35,7 @@
             {
                 "AddHeader": {
                     "name": "X-Spam",
-                    "value": "Yes"
+                    "value": [89, 101, 115]
                 }
             },
             {
@@ -57,7 +57,7 @@
                 }
             }
         ],
-        "result": "X-Spam: Yes\r\nFrom: John Doe <john@example.org>\r\nTo: Mary Smith <mary.smith@example.org>\r\nReferences: a\r\nReferences: b\r\nX-Mailer: Test\r\nX-1: 1\r\nX-2: 2\r\nX-3: 3\r\nSubject: Saying Hello\r\n\r\n123456"
+        "result": "From: John Doe <john@example.org>\r\nTo: Mary Smith <mary.smith@example.org>\r\nReferences: a\r\nReferences: b\r\nX-Mailer: Test\r\nX-1: 1\r\nX-2: 2\r\nX-3: 3\r\nSubject: Saying Hello\r\nX-Spam: Yes\r\n\r\n123456"
     },
     {
         "modifications": [
@@ -65,21 +65,21 @@
                 "ChangeHeader": {
                     "index": 1,
                     "name": "References",
-                    "value": ""
+                    "value": []
                 }
             },
             {
                 "ChangeHeader": {
                     "index": 1,
                     "name": "References",
-                    "value": "z"
+                    "value": [122]
                 }
             },
             {
                 "ChangeHeader": {
                     "index": 1,
                     "name": "Subject",
-                    "value": "[SPAM] Saying Hello"
+                    "value": [91, 83, 80, 65, 77, 93, 32, 83, 97, 121, 105, 110, 103, 32, 72, 101, 108, 108, 111]
                 }
             }
         ],
@@ -91,21 +91,21 @@
                 "ChangeHeader": {
                     "index": 1,
                     "name": "X-Some-Header",
-                    "value": "Some Value"
+                    "value": [83, 111, 109, 101, 32, 86, 97, 108, 117, 101]
                 }
             },
             {
                 "InsertHeader": {
                     "index": 2,
                     "name": "References",
-                    "value": "<my-new-ref>"
+                    "value": [60, 109, 121, 45, 110, 101, 119, 45, 114, 101, 102, 62]
                 }
             },
             {
                 "InsertHeader": {
                     "index": 10,
                     "name": "X-3",
-                    "value": "z"
+                    "value": [122]
                 }
             },
             {
@@ -127,7 +127,7 @@
                 }
             }
         ],
-        "result": "X-Some-Header: Some Value\r\nFrom: John Doe <john@example.org>\r\nTo: Mary Smith <mary.smith@example.org>\r\nReferences: a\r\nReferences: <my-new-ref>\r\nReferences: b\r\nX-Mailer: Test\r\nX-1: 1\r\nX-2: 2\r\nX-3: z\r\nX-3: 3\r\nSubject: Saying Hello\r\n\r\n456123"
+        "result": "From: John Doe <john@example.org>\r\nTo: Mary Smith <mary.smith@example.org>\r\nReferences: <my-new-ref>\r\nReferences: a\r\nReferences: b\r\nX-Mailer: Test\r\nX-1: 1\r\nX-2: 2\r\nX-3: 3\r\nSubject: Saying Hello\r\nX-3: z\r\nX-Some-Header: Some Value\r\n\r\n456123"
     },
     {
         "modifications": [
@@ -140,10 +140,10 @@
                 "InsertHeader": {
                     "index": 1,
                     "name": "References",
-                    "value": "<my-new-ref>"
+                    "value": [60, 109, 121, 45, 110, 101, 119, 45, 114, 101, 102, 62]
                 }
             }
         ],
-        "result": "X-Quarantine: Virus found!\r\nFrom: John Doe <john@example.org>\r\nTo: Mary Smith <mary.smith@example.org>\r\nReferences: <my-new-ref>\r\nReferences: a\r\nReferences: b\r\nX-Mailer: Test\r\nX-1: 1\r\nX-2: 2\r\nX-3: 3\r\nSubject: Saying Hello\r\n\r\nThis is a message just to say hello.\r\n"
+        "result": "X-Quarantine: Virus found!\r\nReferences: <my-new-ref>\r\nFrom: John Doe <john@example.org>\r\nTo: Mary Smith <mary.smith@example.org>\r\nReferences: a\r\nReferences: b\r\nX-Mailer: Test\r\nX-1: 1\r\nX-2: 2\r\nX-3: 3\r\nSubject: Saying Hello\r\n\r\nThis is a message just to say hello.\r\n"
     }
 ]

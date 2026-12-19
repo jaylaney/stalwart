@@ -311,7 +311,7 @@ async fn keyed_bearer_reads_sealed_data(test: &TestServer, owner: &Account) {
     assert_eq!(za_bearer_session(&keyed).await.0, 200);
     let cache = &test.server.inner.cache;
     assert!(cache.za_keys.contains_account(id));
-    assert!(cache.http_auth.get(&keyed).is_some());
+    assert!(cache.za_keyed_half("Bearer", &keyed).is_some());
 
     let basic = DummyWebDavClient::new(id, OWNER, STRONG, OWNER);
     assert_eq!(
@@ -331,7 +331,13 @@ async fn tampered_or_foreign_secret_is_401(test: &TestServer, owner: &Account) {
     let id = owner.id().document_id();
     let (grant, keyed, issued) = keyed_grant(test, id).await;
     assert_eq!(za_bearer_session(&keyed).await.0, 200);
-    assert!(test.server.inner.cache.http_auth.get(&keyed).is_some());
+    assert!(
+        test.server
+            .inner
+            .cache
+            .za_keyed_half("Bearer", &keyed)
+            .is_some()
+    );
 
     let upstream = za_split_token(&keyed).0;
     let (other_grant, other_issued, _, _) = issued_for(test, OWNER, id).await;
@@ -575,13 +581,16 @@ async fn keyed_entry_bounded_by_token_expiry(test: &TestServer, id: u32) {
     );
     let cache = &test.server.inner.cache;
     assert!(
-        cache.http_auth.get(&keyed).is_none(),
+        cache.za_keyed_half("Bearer", &keyed).is_none(),
         "an expired token's entry was published"
     );
     assert!(
         cache
             .za_keys
-            .get(&cache.za_fingerprint(&keyed), std::time::Instant::now())
+            .get(
+                &cache.za_http_fingerprint("Bearer", &keyed),
+                std::time::Instant::now()
+            )
             .is_none(),
         "an expired token's keys were made resident"
     );
@@ -629,7 +638,7 @@ async fn keyed_entry_ends_before_signed_expiry(test: &TestServer, id: u32) {
     );
     let cache = &test.server.inner.cache;
     assert!(
-        cache.http_auth.get(&keyed).is_some(),
+        cache.za_keyed_half("Bearer", &keyed).is_some(),
         "no entry was published before the signed expiry, so the lowering was not tested"
     );
     tokio::time::sleep_until(sealed + Duration::from_millis(16_200)).await;
@@ -639,13 +648,16 @@ async fn keyed_entry_ends_before_signed_expiry(test: &TestServer, id: u32) {
         "a cache entry outlived its token's signed expiry"
     );
     assert!(
-        cache.http_auth.get(&keyed).is_none(),
+        cache.za_keyed_half("Bearer", &keyed).is_none(),
         "an expired token's entry stayed cached"
     );
     assert!(
         cache
             .za_keys
-            .get(&cache.za_fingerprint(&keyed), std::time::Instant::now())
+            .get(
+                &cache.za_http_fingerprint("Bearer", &keyed),
+                std::time::Instant::now()
+            )
             .is_none(),
         "an expired token's keys stayed resident"
     );
@@ -695,13 +707,16 @@ async fn expired_second_decode_publishes_nothing(test: &TestServer, id: u32) {
     za_test::set(None);
     let cache = &test.server.inner.cache;
     assert!(
-        cache.http_auth.get(&keyed).is_none(),
+        cache.za_keyed_half("Bearer", &keyed).is_none(),
         "an entry was published after the signed expiry"
     );
     assert!(
         cache
             .za_keys
-            .get(&cache.za_fingerprint(&keyed), std::time::Instant::now())
+            .get(
+                &cache.za_http_fingerprint("Bearer", &keyed),
+                std::time::Instant::now()
+            )
             .is_none(),
         "keys were made resident after the signed expiry"
     );
@@ -1417,7 +1432,7 @@ async fn deleted_grant_evicted_before_cleanup(test: &TestServer, app: &Arc<ZaOAu
     let id = test.account(OWNER).id().document_id();
     let cache = &test.server.inner.cache;
     assert_eq!(za_bearer_session(&tokens.access).await.0, 200);
-    assert!(cache.http_auth.get(&tokens.access).is_some());
+    assert!(cache.za_keyed_half("Bearer", &tokens.access).is_some());
     assert!(cache.za_keys.contains_account(id));
 
     let parked = HookParked::start(id, test_hooks::set_token_forget_pause, {
@@ -1446,7 +1461,7 @@ async fn deleted_grant_evicted_before_cleanup(test: &TestServer, app: &Arc<ZaOAu
         "a deleted grant's token was served while its cleanup was parked"
     );
     assert!(
-        cache.http_auth.get(&tokens.access).is_none(),
+        cache.za_keyed_half("Bearer", &tokens.access).is_none(),
         "a deleted grant's session stayed cached while its cleanup was parked"
     );
     assert!(
@@ -1479,7 +1494,7 @@ async fn assert_password_opens(test: &TestServer, id: u32, totp: Option<&str>, s
                 .za_verify_password(id, STRONG, totp)
                 .await
                 .unwrap(),
-            ZaVerification::Valid(_)
+            ZaVerification::Valid(..)
         ),
         "the password no longer opens the keys after {step}"
     );
@@ -1759,6 +1774,18 @@ async fn device_grant(client: &ZaOAuthClient) -> OAuthResponse {
         .json()
         .await
         .unwrap_or_else(|_| panic!("device authorization response is invalid"));
+    let poll = [
+        ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ("device_code", codes.device_code.as_str()),
+        ("client_id", client.client_id.as_str()),
+    ];
+    // A valid device code that is not yet approved.
+    let (status, pending) = token_form(&poll).await;
+    assert_eq!(status, 400);
+    assert!(
+        pending["error"].as_str() == Some("authorization_pending"),
+        "the pending device code did not answer authorization_pending"
+    );
     let approval: Value = http
         .post(format!("{SERVER_URL}/api/auth"))
         .json(&json!({
@@ -1777,11 +1804,7 @@ async fn device_grant(client: &ZaOAuthClient) -> OAuthResponse {
     assert!(approval == json!({ "type": "verified" }));
     let response = http
         .post(format!("{SERVER_URL}/auth/token"))
-        .form(&[
-            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-            ("device_code", codes.device_code.as_str()),
-            ("client_id", client.client_id.as_str()),
-        ])
+        .form(&poll)
         .send()
         .await
         .unwrap_or_else(|_| panic!("device code exchange failed"))
@@ -1962,9 +1985,29 @@ async fn malformed_code_lookups_miss_the_handoff(test: &TestServer, app: &ZaOAut
         ("client_id", app.client_id.as_str()),
         ("device_code", alias.as_str()),
     ];
+    // A well-formed code the server never issued: the lookup runs and misses,
+    // since the planted entry sits at the alias.
+    let missing_code = [
+        ("grant_type", "authorization_code"),
+        ("client_id", app.client_id.as_str()),
+        ("redirect_uri", app.redirect_uri.as_str()),
+        ("code", ALIAS_CODE),
+        ("code_verifier", PKCE_VERIFIER),
+    ];
+    let missing_device_code = [
+        ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ("client_id", app.client_id.as_str()),
+        ("device_code", ALIAS_CODE),
+    ];
+    // v1.2.3: upstream's `is_issued_code` refuses a malformed device code
+    // with `invalid_grant` before any lookup (the released fork's
+    // `is_server_code` answered `expired_token`); a well-formed code that is
+    // not stored is `expired_token`.
     for (form, expected) in [
         (&authorization_code[..], "invalid_grant"),
-        (&device_code[..], "expired_token"),
+        (&device_code[..], "invalid_grant"),
+        (&missing_code[..], "invalid_grant"),
+        (&missing_device_code[..], "expired_token"),
     ] {
         let traced = Traced::start(EventType::variants());
         let (status, body) = token_form(form).await;

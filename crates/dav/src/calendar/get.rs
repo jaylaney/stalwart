@@ -20,7 +20,7 @@ use groupware::{
     cache::GroupwareCache,
     calendar::{
         CalendarEvent, CalendarEventContent, EVENT_HAS_ALARMS, alerts::DefaultAlertsResolver,
-        privacy::EventPrivacy,
+        attendee_view::AttendeeViewResolver, privacy::EventPrivacy,
     },
 };
 use http_proto::HttpResponse;
@@ -207,6 +207,7 @@ impl CalendarGetRequestHandler for Server {
                 event,
                 content.inner,
                 &mut DefaultAlertsResolver::default(),
+                &mut AttendeeViewResolver::default(),
             )
             .await?;
 

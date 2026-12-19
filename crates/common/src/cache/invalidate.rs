@@ -8,14 +8,14 @@ use crate::{
     Inner, Server,
     auth::{EmailAddressRef, EmailCache},
     gateway::resolver::KeyCacheKey,
-    ipc::{BroadcastEvent, CacheInvalidation, PushNotification},
+    ipc::{BroadcastEvent, CacheInvalidation, PushEvent, PushNotification},
     za::search::cache::EvictReason,
 };
 use ahash::AHashSet;
 use registry::{
     schema::{
         prelude::{Object, ObjectInner, ObjectType, Property},
-        structs::{Account, Credential, EmailAlias},
+        structs::{Account, Credential, DnsManagement, EmailAlias},
     },
     types::{id::ObjectId, list::List},
 };
@@ -84,6 +84,12 @@ impl Inner {
 pub struct CacheInvalidationBuilder {
     changes: AHashSet<CacheInvalidation>,
     revoke_oauth_grants: Vec<u32>,
+    // SPDX-SnippetBegin
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-License-Identifier: LicenseRef-SEL
+    #[cfg(feature = "enterprise")]
+    tenant_members: Vec<u32>,
+    // SPDX-SnippetEnd
 }
 
 impl CacheInvalidationBuilder {
@@ -189,6 +195,49 @@ impl CacheInvalidationBuilder {
                 }
             }
 
+            (ObjectInner::Account(current), ObjectInner::Account(new))
+                if let (Account::Resource(current), Account::Resource(new)) =
+                    (current.as_ref(), new.as_ref()) =>
+            {
+                let was_renamed =
+                    (current.name != new.name) || (current.domain_id != new.domain_id);
+                // SPDX-SnippetBegin
+                // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                // SPDX-License-Identifier: LicenseRef-SEL
+                #[cfg(feature = "enterprise")]
+                let tenant_changed = current.member_tenant_id != new.member_tenant_id;
+                // SPDX-SnippetEnd
+                #[cfg(not(feature = "enterprise"))]
+                let tenant_changed = false;
+                let aliases_changed = current.aliases != new.aliases;
+
+                if was_renamed
+                    || aliases_changed
+                    || tenant_changed
+                    || current.kind != new.kind
+                    || current.quotas != new.quotas
+                    || current.locale != new.locale
+                    || current.description != new.description
+                {
+                    self.invalidate(CacheInvalidation::Account(id));
+                }
+
+                if was_renamed || aliases_changed {
+                    self.invalidate_negative_email(&new_object.inner);
+                }
+
+                if tenant_changed
+                    || current.roles != new.roles
+                    || current.permissions != new.permissions
+                {
+                    self.invalidate(CacheInvalidation::AccessToken(id));
+                }
+
+                if was_renamed {
+                    self.invalidate(CacheInvalidation::GroupwareResources(id));
+                }
+            }
+
             (ObjectInner::Domain(current), ObjectInner::Domain(new)) => {
                 // SPDX-SnippetBegin
                 // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
@@ -206,6 +255,10 @@ impl CacheInvalidationBuilder {
                     || (current.catch_all_address != new.catch_all_address)
                     || (current.sub_addressing != new.sub_addressing)
                     || (current.allow_relaying != new.allow_relaying)
+                    || (current.dns_management.allows_subdomain_signing()
+                        != new.dns_management.allows_subdomain_signing())
+                    || (matches!(current.dns_management, DnsManagement::Automatic(_))
+                        != matches!(new.dns_management, DnsManagement::Automatic(_)))
                     || (current.enable != new.enable)
                 {
                     self.invalidate(CacheInvalidation::Domain(id));
@@ -256,11 +309,13 @@ impl CacheInvalidationBuilder {
             // SPDX-License-Identifier: LicenseRef-SEL
             #[cfg(feature = "enterprise")]
             (ObjectInner::Tenant(current), ObjectInner::Tenant(new)) => {
-                if (current.permissions != new.permissions)
-                    || (current.roles != new.roles)
-                    || (current.quotas != new.quotas)
-                {
+                let permissions_changed =
+                    (current.permissions != new.permissions) || (current.roles != new.roles);
+                if permissions_changed || (current.quotas != new.quotas) {
                     self.invalidate(CacheInvalidation::Tenant(id));
+                }
+                if permissions_changed && !self.tenant_members.contains(&id) {
+                    self.tenant_members.push(id);
                 }
 
                 if current.logo != new.logo {
@@ -377,6 +432,7 @@ impl CacheInvalidationBuilder {
             ObjectInner::Account(account) => match account.as_ref() {
                 Account::User(account) => (&account.name, account.domain_id, &account.aliases),
                 Account::Group(account) => (&account.name, account.domain_id, &account.aliases),
+                Account::Resource(account) => (&account.name, account.domain_id, &account.aliases),
             },
             ObjectInner::MailingList(list) => (&list.name, list.domain_id, &list.aliases),
             _ => return,
@@ -404,7 +460,7 @@ impl CacheInvalidationBuilder {
         current: &List<Credential>,
         new: &List<Credential>,
     ) {
-        if password_secret(current) != password_secret(new)
+        if (password_secret(current) != password_secret(new) || is_passkey_removed(current, new))
             && !self.revoke_oauth_grants.contains(&account_id)
         {
             self.revoke_oauth_grants.push(account_id);
@@ -425,7 +481,7 @@ impl Server {
     ) {
         changes.invalidate(CacheInvalidation::AccessToken(grantee_id));
         let result = match self.try_account(grantee_id).await {
-            Ok(Some(grantee)) if !grantee.is_user_account() => self
+            Ok(Some(grantee)) if grantee.is_group_account() => self
                 .registry()
                 .query::<RoaringBitmap>(
                     RegistryQuery::new(ObjectType::Account)
@@ -462,6 +518,16 @@ impl Server {
                 );
             }
         }
+
+        // SPDX-SnippetBegin
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+        // SPDX-License-Identifier: LicenseRef-SEL
+        #[cfg(feature = "enterprise")]
+        for tenant_id in std::mem::take(&mut changes.tenant_members) {
+            self.invalidate_tenant_members(tenant_id, &mut changes.changes)
+                .await?;
+        }
+        // SPDX-SnippetEnd
 
         let mut changes = changes.changes;
         if changes.is_empty() {
@@ -500,19 +566,10 @@ impl Server {
                             // SPDX-License-Identifier: LicenseRef-SEL
                             #[cfg(feature = "enterprise")]
                             ObjectType::Tenant => {
-                                // Invalidate all accounts of the tenant
                                 let tenant_id = linked_object.id().document_id();
                                 changes.insert(CacheInvalidation::Tenant(tenant_id));
-                                for account_id in self
-                                    .registry()
-                                    .query::<RoaringBitmap>(
-                                        RegistryQuery::new(ObjectType::Account)
-                                            .with_tenant(tenant_id.into()),
-                                    )
-                                    .await?
-                                {
-                                    changes.insert(CacheInvalidation::AccessToken(account_id));
-                                }
+                                self.invalidate_tenant_members(tenant_id, &mut changes)
+                                    .await?;
                             }
                             // SPDX-SnippetEnd
                             ObjectType::Role => {
@@ -536,6 +593,30 @@ impl Server {
         Ok(())
     }
 
+    // SPDX-SnippetBegin
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-License-Identifier: LicenseRef-SEL
+    #[cfg(feature = "enterprise")]
+    async fn invalidate_tenant_members(
+        &self,
+        tenant_id: u32,
+        changes: &mut AHashSet<CacheInvalidation>,
+    ) -> trc::Result<()> {
+        use trc::AddContext;
+
+        let account_ids = self
+            .registry()
+            .query::<RoaringBitmap>(
+                RegistryQuery::new(ObjectType::Account).with_tenant(tenant_id.into()),
+            )
+            .await
+            .caused_by(trc::location!())?;
+        changes.reserve(usize::try_from(account_ids.len()).unwrap_or_default());
+        changes.extend(account_ids.into_iter().map(CacheInvalidation::AccessToken));
+        Ok(())
+    }
+    // SPDX-SnippetEnd
+
     pub fn invalidate_all_local_caches(&self) {
         self.invalidate_all_local_negative_caches();
         // Before the clears: a loader in flight must not republish (see `try_account`).
@@ -543,6 +624,7 @@ impl Server {
             .cache
             .account_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.cache.za_keys.bump_all_epochs();
         self.inner.cache.access_tokens.clear();
         self.inner
             .cache
@@ -568,6 +650,18 @@ impl Server {
         // that `grant_revocations.clear` dropped above.
         self.inner.cache.za_keys.clear();
         self.inner.data.logos.lock().clear();
+        if self.core.network.roles.push_notifications {
+            let push_tx = self.inner.ipc.push_tx.clone();
+            tokio::spawn(async move {
+                if push_tx.send(PushEvent::AccessChangedAll).await.is_err() {
+                    trc::event!(
+                        Server(trc::ServerEvent::ThreadError),
+                        Details = "Error sending push access change.",
+                        CausedBy = trc::location!()
+                    );
+                }
+            });
+        }
     }
 
     pub fn invalidate_all_local_negative_caches(&self) {
@@ -594,6 +688,7 @@ impl Server {
         let mut http_auth_accounts = IdFilter::default();
         let mut revoked_grants: Vec<u64> = Vec::new();
         let mut revoked_key_accounts: Vec<u32> = Vec::new();
+        let mut za_auth_accounts = IdFilter::default();
         let mut domain_names = IdFilter::default();
         let mut email_accounts = IdFilter::default();
         let mut email_lists = IdFilter::default();
@@ -612,9 +707,10 @@ impl Server {
                     cache
                         .account_epoch
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    cache.za_keys.bump_account_epoch(*id);
                     cache.access_tokens.remove(id);
                     http_auth_accounts.insert(*id);
-                    cache.za_keys.remove_account(*id);
+                    cache.za_remove_account_keys(*id);
                     cache
                         .za_search
                         .remove_account(*id, EvictReason::Invalidation);
@@ -640,11 +736,14 @@ impl Server {
                     cache
                         .account_epoch
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    cache.za_keys.bump_account_epoch(*id);
                     cache.accounts.remove(id);
                     // Zero-access fork: drop HTTP auth here too, or an entry
                     // cached between the AccessToken and Account arms survives.
-                    http_auth_accounts.insert(*id);
-                    cache.za_keys.remove_account(*id);
+                    // Kept apart from `http_auth_accounts`, which also drives
+                    // upstream's push access re-check.
+                    za_auth_accounts.insert(*id);
+                    cache.za_remove_account_keys(*id);
                     cache
                         .za_search
                         .remove_account(*id, EvictReason::Invalidation);
@@ -716,6 +815,7 @@ impl Server {
 
         for filter in [
             &mut http_auth_accounts,
+            &mut za_auth_accounts,
             &mut domain_names,
             &mut email_accounts,
             &mut email_lists,
@@ -732,6 +832,7 @@ impl Server {
 
         if default_role_changed {
             cache.account_epoch.fetch_add(1, Ordering::SeqCst);
+            cache.za_keys.bump_all_epochs();
             cache.access_tokens.clear();
             cache.http_auth.retain(|_| false);
         } else {
@@ -746,6 +847,12 @@ impl Server {
                         .retain(|v| !http_auth_accounts.contains(v.account_id));
                 }
             }
+            // Zero-access fork: the Account arm's HTTP auth removal.
+            if !za_auth_accounts.is_empty() {
+                cache
+                    .http_auth
+                    .retain(|v| !za_auth_accounts.contains(v.account_id));
+            }
         }
 
         if !revoked_grants.is_empty() {
@@ -753,7 +860,7 @@ impl Server {
                 .grant_revocations
                 .evict(&cache.http_auth, &revoked_grants);
             for account_id in revoked_key_accounts {
-                cache.za_keys.remove_account(account_id);
+                cache.za_remove_account_keys(account_id);
             }
         }
 
@@ -798,6 +905,24 @@ impl Server {
         if !negative_emails.is_empty() {
             cache.emails_negative.retain(|key| {
                 !negative_emails.contains(&(key.domain_id, hash_local_part(&key.local_part)))
+            });
+        }
+
+        if self.core.network.roles.push_notifications && !http_auth_accounts.is_empty() {
+            let account_ids = std::mem::take(&mut http_auth_accounts.0);
+            let push_tx = self.inner.ipc.push_tx.clone();
+            tokio::spawn(async move {
+                if push_tx
+                    .send(PushEvent::AccessChanged { account_ids })
+                    .await
+                    .is_err()
+                {
+                    trc::event!(
+                        Server(trc::ServerEvent::ThreadError),
+                        Details = "Error sending push access change.",
+                        CausedBy = trc::location!()
+                    );
+                }
             });
         }
 
@@ -864,7 +989,91 @@ fn password_secret(credentials: &List<Credential>) -> Option<&str> {
     })
 }
 
+fn passkey_ids(credentials: &List<Credential>) -> impl Iterator<Item = Id> + '_ {
+    credentials
+        .iter()
+        .filter_map(|credential| match credential {
+            Credential::Passkey(passkey) => Some(passkey.credential_id),
+            _ => None,
+        })
+}
+
+fn is_passkey_removed(current: &List<Credential>, new: &List<Credential>) -> bool {
+    passkey_ids(current).any(|id| !passkey_ids(new).any(|new_id| new_id == id))
+}
+
 #[cfg(all(test, stalwart_tests))]
 #[rustfmt::skip]
 #[path = "../../../../../stalwart-tests/unit/common/src/cache/invalidate/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod passkey_policy_tests {
+    use super::*;
+    use registry::schema::{enums::PasskeyAlgorithm, structs::PasskeyCredential};
+
+    #[test]
+    fn passkey_removal_revokes_grants_for_the_account() {
+        let mut credentials = List::default();
+        credentials.push(Credential::Passkey(PasskeyCredential {
+            credential_id: Id::from(1u32),
+            ..Default::default()
+        }));
+        let mut changes = CacheInvalidationBuilder::default();
+
+        changes.process_credentials_update(21, &credentials, &List::default());
+
+        assert_eq!(changes.revoke_oauth_grants, vec![21]);
+    }
+
+    #[test]
+    fn passkey_addition_and_description_change_keep_existing_grants() {
+        let mut old = List::default();
+        let passkey = PasskeyCredential {
+            credential_id: Id::from(1u32),
+            ..Default::default()
+        };
+        old.push(Credential::Passkey(passkey.clone()));
+        let mut new = List::default();
+        new.push(Credential::Passkey(PasskeyCredential {
+            description: "Renamed".into(),
+            ..passkey
+        }));
+        new.push(Credential::Passkey(PasskeyCredential {
+            credential_id: Id::from(2u32),
+            ..Default::default()
+        }));
+        let mut changes = CacheInvalidationBuilder::default();
+
+        changes.process_credentials_update(21, &old, &new);
+
+        assert!(changes.revoke_oauth_grants.is_empty());
+    }
+
+    /// Pins upstream v1.2.3's comparator: a removal is a credential ID that
+    /// is gone, so new key material under the same ID is not one.
+    #[test]
+    fn replacing_key_material_under_the_same_credential_id_is_not_a_removal() {
+        let mut old = List::default();
+        old.push(Credential::Passkey(PasskeyCredential {
+            credential_id: Id::from(1u32),
+            key_id: "old-key-id".into(),
+            public_key: "old-public-key".into(),
+            algorithm: PasskeyAlgorithm::Es256,
+            ..Default::default()
+        }));
+        let mut new = List::default();
+        new.push(Credential::Passkey(PasskeyCredential {
+            credential_id: Id::from(1u32),
+            key_id: "new-key-id".into(),
+            public_key: "new-public-key".into(),
+            algorithm: PasskeyAlgorithm::Ed25519,
+            ..Default::default()
+        }));
+
+        assert!(!is_passkey_removed(&old, &new));
+        let mut changes = CacheInvalidationBuilder::default();
+        changes.process_credentials_update(21, &old, &new);
+        assert!(changes.revoke_oauth_grants.is_empty());
+    }
+}

@@ -21,6 +21,7 @@ use common::{
             GrantType,
             client::{ResolveContext, ResolveMode, ResolvedClient},
             grant::{GrantDeletion, GrantRotation, NewOAuthGrant, RECOVERY_ADMIN_GRANT_ID},
+            is_issued_code,
             oidc::StandardClaims,
             registration::GRANT_TYPE_DEVICE_CODE,
             scope::OAuthScopes,
@@ -30,6 +31,7 @@ use common::{
     cache::invalidate::CacheInvalidationBuilder,
     za::tokens::{ZaRefreshPrecheck, za_split_bearer},
 };
+use directory::core::secret::secret_eq;
 use encodify::base64::{STANDARD, URL_SAFE_NO_PAD};
 use http_proto::*;
 use hyper::{StatusCode, header::WWW_AUTHENTICATE};
@@ -288,11 +290,9 @@ impl TokenHandler for Server {
         ) else {
             return Ok(TokenResponse::error(ErrorType::InvalidRequest));
         };
-
-        let (code, suffix) = split_code(code);
-        if !is_server_code(code) {
+        let Some((code, suffix)) = za_issued_code(code) else {
             return Ok(TokenResponse::error(ErrorType::InvalidGrant));
-        }
+        };
         let Some(auth_code_) = self
             .in_memory_store()
             .key_get::<Archive<ArchiveBytes>>(KeyValue::<()>::build_key(KV_OAUTH, code.as_bytes()))
@@ -364,9 +364,8 @@ impl TokenHandler for Server {
         else {
             return Ok(TokenResponse::error(ErrorType::InvalidRequest));
         };
-
-        if !is_server_code(device_code) {
-            return Ok(TokenResponse::error(ErrorType::ExpiredToken));
+        if !is_issued_code(device_code) {
+            return Ok(TokenResponse::error(ErrorType::InvalidGrant));
         }
         let Some(auth_code_) = self
             .in_memory_store()
@@ -688,16 +687,19 @@ fn is_scope_subset(requested: &str, granted: &str) -> bool {
     })
 }
 
-/// The server issues codes and device codes as 40 ASCII alphanumeric
-/// characters. A lookup key built from other input could select another entry
-/// under the OAuth prefix, such as a zero-access hand-off (`~` and a code),
-/// whose bytes the archive reader would attach to its error.
-fn is_server_code(code: &str) -> bool {
-    code.len() == CODE_LEN && code.bytes().all(|ch| ch.is_ascii_alphanumeric())
+/// Release 6: a keyed authorization code carries a 43-character secret
+/// suffix, split off before upstream's v1.2.2 shape check (`is_issued_code`:
+/// 40 ASCII alphanumeric characters) sees the code. Only the issued part
+/// reaches the lookup, so a key built from other input cannot select another
+/// entry under the OAuth prefix, such as a zero-access hand-off (`~` and a
+/// code), whose bytes the archive reader would attach to its error.
+fn za_issued_code(code: &str) -> Option<(&str, ZaSuffix)> {
+    let (code, suffix) = split_code(code);
+    is_issued_code(code).then_some((code, suffix))
 }
 
-// Codes are generated with upstream's length and checked with the fork's: an upstream change
-// of the length stops the build here (final review FA-10).
+// The fork splits at its own length and upstream checks its own: an upstream change of the
+// length stops the build here (final review FA-10).
 const _: () = assert!(CODE_LEN == common::auth::oauth::DEVICE_CODE_LEN);
 
 pub struct NewGrantRequest<'x> {
@@ -818,17 +820,6 @@ fn verify_pkce(
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
     };
-    let constant_time_eq = |a: &[u8], b: &[u8]| {
-        if a.len() != b.len() {
-            return false;
-        }
-        let mut diff: u8 = 0;
-        for (x, y) in a.iter().zip(b.iter()) {
-            diff |= x ^ y;
-        }
-        diff == 0
-    };
-
     match (stored, verifier) {
         (ArchivedPkceCodeChallenge::None, None) => is_confidential,
         (ArchivedPkceCodeChallenge::S256(expected), Some(verifier))
@@ -838,7 +829,7 @@ fn verify_pkce(
             let mut computed = [0u8; PKCE_S256_LEN];
             URL_SAFE_NO_PAD
                 .encode_str(digest, &mut computed)
-                .is_ok_and(|computed| constant_time_eq(expected.as_bytes(), computed.as_bytes()))
+                .is_ok_and(|computed| secret_eq(expected.as_bytes(), computed.as_bytes()))
         }
         _ => false,
     }
@@ -871,5 +862,37 @@ mod za_tests {
         assert!(
             !token_response(TokenResponse::error(ErrorType::InvalidClient), true).is_untraced()
         );
+    }
+
+    /// The suffix is split before upstream's shape check, which alone decides
+    /// what reaches the lookup (`is_server_code` retired at v1.2.3).
+    #[test]
+    fn keyed_code_is_split_before_the_issued_check() {
+        let code = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0";
+        assert_eq!(code.len(), CODE_LEN);
+        let secret = vault::keys::Secret::from_bytes([0x3C; 32]);
+        let mut keyed = code.to_owned();
+        vault::tokens::append_code_secret(&mut keyed, &secret);
+
+        assert!(matches!(za_issued_code(code), Some((part, ZaSuffix::None)) if part == code));
+        assert!(matches!(
+            za_issued_code(&keyed),
+            Some((part, ZaSuffix::Secret(opened)))
+                if part == code && opened.as_bytes() == secret.as_bytes()
+        ));
+        for refused in [
+            format!("~{code}"),
+            code[..CODE_LEN - 1].to_owned(),
+            format!("{code}~"),
+            format!("{}-", &code[..CODE_LEN - 1]),
+            format!("{keyed}A"),
+            keyed[..keyed.len() - 1].to_owned(),
+            String::new(),
+        ] {
+            assert!(za_issued_code(&refused).is_none(), "{refused:?}");
+            // The device-code grant has no suffix and checks the whole value.
+            assert!(!is_issued_code(&refused), "{refused:?}");
+        }
+        assert!(!is_issued_code(&keyed));
     }
 }

@@ -1318,26 +1318,18 @@ pub async fn test_mid_pass_provisioning(test: &mut TestServer) {
     test.wait_for_tasks().await;
 }
 
-/// The plan's mid-pass deletion case, flipped by ruling 69: an ordinary
-/// account destroyed while its index pass is parked between two commit
-/// chunks may leave an orphan under its id (ruling 85: it depends on
-/// timing, so the case accepts none), and the orphan is inert.
-///
-/// Account destruction runs `unindex_account` and
-/// `clear_search_index_queue` outside the partition lock
-/// (`destroy_account.rs`), so the parked pass's chunk 1 (its second
-/// `Document` key, whose value lists the document's terms; a term of up to
-/// 16 bytes is stored verbatim) commits after the range delete: the
-/// destroyed account holds no vault record, so R58's assertion passes.
-/// Ruling 69 accepts this residual as retention, not access: 1.0 never
-/// reuses an account id (`Account` is `OBJ_SEQ_ID`, its ids come from
-/// `RegistryClass::IdCounter` through `add_and_get` and only grow), so no
-/// later account reads the orphan, and its partition does not retry. The
-/// case asserts that any orphan is the resumed pass's document, the
-/// inertness (no account holds the id, no queue entry is left, and an
-/// account created afterwards gets another one), and then removes any
-/// orphan so the suite's final emptiness check holds; in production it
-/// stays until the index is rebuilt.
+/// The plan's mid-pass deletion case. At 1.0 (ruling 69) account
+/// destruction ran `unindex_account` and `clear_search_index_queue` outside
+/// the partition lock, so a pass parked between two commit chunks could
+/// leave its chunk 1 as an orphan under the destroyed id (ruling 85).
+/// v1.2.3's `destroy_account` takes the partition's search-index lock
+/// (`try_lock_search_index`) before it clears the queue and unindexes, and
+/// runs that step after the rest of the destruction. While the pass is
+/// parked, holding that lock, the account's index therefore stays; once the
+/// pass resumes and releases it, destruction removes every key the pass
+/// wrote, so no orphan is left. The case asserts both, then the inertness
+/// it asserted before (no account holds the id, no queue entry is left, and
+/// an account created afterwards gets another one).
 pub async fn test_mid_pass_deletion(test: &mut TestServer) {
     println!("Running zero-access mid-pass deletion test...");
     test.wait_for_tasks().await;
@@ -1349,30 +1341,37 @@ pub async fn test_mid_pass_deletion(test: &mut TestServer) {
     let parked = park_between_chunks(test, id).await;
     admin.destroy_account(account).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while test.server.try_account(id).await.unwrap().is_some()
-        || !search_keys(test, id, SearchIndex::Email).await.is_empty()
-    {
+    while test.server.try_account(id).await.unwrap().is_some() {
         assert!(
             std::time::Instant::now() < deadline,
-            "the account's destruction did not complete"
+            "the account was not removed from the registry"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    // The destruction waits on the partition lock the parked pass holds.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let keys = search_keys(test, id, SearchIndex::Email).await;
+    assert!(
+        !keys.is_empty()
+            && keys
+                .document_ids()
+                .iter()
+                .all(|document_id| messages.contains(document_id)),
+        "the index changed while the pass held the partition lock: {keys:?}"
+    );
     parked.finish().await;
     drop(split);
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    while !search_keys(test, id, SearchIndex::Email).await.is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the account's destruction did not unindex it after the pass"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     wait_for_index_queue(test, id, Duration::from_secs(10)).await;
+    assert!(!internal_terms(test, id).await, "an orphaned term remains");
 
-    // The residual, timing-dependent (ruling 85): either no orphan, or the
-    // resumed chunk's document under the destroyed id and nothing else.
-    let keys = search_keys(test, id, SearchIndex::Email).await;
-    let orphans = keys.document_ids();
-    assert!(
-        orphans
-            .iter()
-            .all(|document_id| messages.contains(document_id)),
-        "ruling 85 allows only the resumed pass's document as an orphan under the \
-         destroyed id: {keys:?}"
-    );
     // Inert: no account holds the id, the partition is not retrying, and
     // an account created afterwards is given a new id.
     assert!(test.server.try_account(id).await.unwrap().is_none());
@@ -1387,12 +1386,6 @@ pub async fn test_mid_pass_deletion(test: &mut TestServer) {
         probe.id().document_id()
     );
     admin.destroy_account(probe).await;
-
-    // The fixture's cleanup: the orphan would fail the suite's final
-    // emptiness check.
-    unindex_search_account(test, SearchIndex::Email, id).await;
-    assert!(search_keys(test, id, SearchIndex::Email).await.is_empty());
-    assert!(!internal_terms(test, id).await);
     test.wait_for_tasks().await;
 }
 

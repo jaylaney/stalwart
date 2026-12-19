@@ -1,8 +1,10 @@
 # Security policy
 
 This repository is a personal fork of Stalwart that adds zero-access
-(encrypted-at-rest) calendar accounts. It has no releases yet, so there are
-no supported versions.
+(encrypted-at-rest) calendar accounts. Its releases so far are prereleases,
+listed in [`CHANGELOG-fork.md`](CHANGELOG-fork.md); none is a supported
+version, and a fix ships in a new release, as
+[`docs/releases.md`](docs/releases.md) describes.
 
 ## Reporting a vulnerability
 

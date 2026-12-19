@@ -8,7 +8,7 @@
 // 1.0 moved into a private test-support slot. The mock milter in the tests
 // crate (`tests/src/utils/milter.rs`) decodes the server's commands with
 // `Command::deserialize` and encodes its replies with `Response::serialize`.
-// 1.0 left the protocol types unchanged, so the code is 0.16's.
+// The v1.1.1 header modification values are serialized as raw bytes.
 
 use super::*;
 use std::net::IpAddr;
@@ -151,7 +151,7 @@ impl Response {
                         Command::build(SMFIR_ADDHEADER, name.len() as u32 + value.len() as u32 + 2);
                     buf.extend(name.as_bytes());
                     buf.push(0x00);
-                    buf.extend(value.as_bytes());
+                    buf.extend_from_slice(value);
                     buf.push(0x00);
                     buf
                 }
@@ -166,7 +166,7 @@ impl Response {
                     buf.extend(index.to_be_bytes().as_slice());
                     buf.extend(name.as_bytes());
                     buf.push(0x00);
-                    buf.extend(value.as_bytes());
+                    buf.extend_from_slice(value);
                     buf.push(0x00);
                     buf
                 }
@@ -181,7 +181,7 @@ impl Response {
                     buf.extend(index.to_be_bytes().as_slice());
                     buf.extend(name.as_bytes());
                     buf.push(0x00);
-                    buf.extend(value.as_bytes());
+                    buf.extend_from_slice(value);
                     buf.push(0x00);
                     buf
                 }

@@ -707,6 +707,7 @@ impl ZaEventWriter<'_> {
                 next_alarms,
                 scheduled,
                 lease,
+                path_lease: None,
                 uid: uid.clone(),
                 contexts,
             },
@@ -1395,6 +1396,9 @@ impl ZaEventWriter<'_> {
             &self.roles,
             schedule,
             (!is_user_data_only).then_some(&previous_event),
+            // External review F4: the stored row's range end, as upstream's
+            // `CalendarEvent/set` takes it.
+            calendar_event.inner.event_range_end(),
             &mut new_calendar_event,
             &mut new_content,
             account_id,

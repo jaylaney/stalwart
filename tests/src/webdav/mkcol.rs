@@ -231,10 +231,8 @@ pub async fn test(test: &TestServer) {
         .with_values([
             "A:comp.[name]:VJOURNAL",
             "A:comp.[name]:VTIMEZONE",
-            "A:comp.[name]:VAVAILABILITY",
             "A:comp.[name]:VALARM",
             "A:comp.[name]:VRESOURCE",
-            "A:comp.[name]:AVAILABLE",
             "A:comp.[name]:VTODO",
             "A:comp.[name]:VFREEBUSY",
             "A:comp.[name]:VEVENT",

@@ -75,7 +75,11 @@ pub async fn test(test: &TestServer) {
     let _event_2_id = response.created(1).id().to_string();
     let event_3_id = response.created(2).id().to_string();
 
-    // Jane should not have access to John's availability
+    // Jane sees John's availability before any grant: from 1.2, free-busy is
+    // granted by default within the tenant (`DefaultFreeBusy`, the account's
+    // `shareFreeBusy` default true) to ordinary accounts; 1.0 refused it until
+    // `mayReadFreeBusy` was granted. A key account still contributes no busy
+    // periods (the key-mode variant `calendar_availability`).
     let response = jane
         .jmap_method_calls(json!([[
             "Principal/getAvailability",
@@ -88,7 +92,7 @@ pub async fn test(test: &TestServer) {
             "0"
         ]]))
         .await;
-    response.list_array().assert_is_equal(json!([]));
+    response.list_array().assert_is_equal(john_busy());
 
     // Grant Jane free/busy access
     john.jmap_update(
@@ -124,57 +128,7 @@ pub async fn test(test: &TestServer) {
             "0"
         ]]))
         .await;
-    response.list_array().assert_is_equal(json!([
-      {
-        "utcStart": "2006-01-02T15:00:00Z",
-        "utcEnd": "2006-01-02T16:00:00Z",
-        "busyStatus": "confirmed",
-        "event": null,
-        "accountId": null
-      },
-      {
-        "utcStart": "2006-01-02T17:00:00Z",
-        "utcEnd": "2006-01-02T18:00:00Z",
-        "busyStatus": "confirmed",
-        "event": null,
-        "accountId": null
-      },
-      {
-        "utcStart": "2006-01-03T17:00:00Z",
-        "utcEnd": "2006-01-03T18:00:00Z",
-        "busyStatus": "confirmed",
-        "event": null,
-        "accountId": null
-      },
-      {
-        "utcStart": "2006-01-04T15:00:00Z",
-        "utcEnd": "2006-01-04T16:00:00Z",
-        "busyStatus": "tentative",
-        "event": null,
-        "accountId": null
-      },
-      {
-        "utcStart": "2006-01-04T19:00:00Z",
-        "utcEnd": "2006-01-04T20:00:00Z",
-        "busyStatus": "confirmed",
-        "event": null,
-        "accountId": null
-      },
-      {
-        "utcStart": "2006-01-05T17:00:00Z",
-        "utcEnd": "2006-01-05T18:00:00Z",
-        "busyStatus": "confirmed",
-        "event": null,
-        "accountId": null
-      },
-      {
-        "utcStart": "2006-01-06T19:00:00Z",
-        "utcEnd": "2006-01-06T20:00:00Z",
-        "busyStatus": "confirmed",
-        "event": null,
-        "accountId": null
-      }
-    ]));
+    response.list_array().assert_is_equal(john_busy());
 
     // Update availability to none
     john.jmap_update(
@@ -274,4 +228,59 @@ pub async fn test(test: &TestServer) {
     // Cleanup
     john.destroy_all_calendars().await;
     test.assert_is_empty().await;
+}
+
+/// John's busy periods in the test week, as an ordinary grantee sees them.
+fn john_busy() -> serde_json::Value {
+    json!([
+      {
+        "utcStart": "2006-01-02T15:00:00Z",
+        "utcEnd": "2006-01-02T16:00:00Z",
+        "busyStatus": "confirmed",
+        "event": null,
+        "accountId": null
+      },
+      {
+        "utcStart": "2006-01-02T17:00:00Z",
+        "utcEnd": "2006-01-02T18:00:00Z",
+        "busyStatus": "confirmed",
+        "event": null,
+        "accountId": null
+      },
+      {
+        "utcStart": "2006-01-03T17:00:00Z",
+        "utcEnd": "2006-01-03T18:00:00Z",
+        "busyStatus": "confirmed",
+        "event": null,
+        "accountId": null
+      },
+      {
+        "utcStart": "2006-01-04T15:00:00Z",
+        "utcEnd": "2006-01-04T16:00:00Z",
+        "busyStatus": "tentative",
+        "event": null,
+        "accountId": null
+      },
+      {
+        "utcStart": "2006-01-04T19:00:00Z",
+        "utcEnd": "2006-01-04T20:00:00Z",
+        "busyStatus": "confirmed",
+        "event": null,
+        "accountId": null
+      },
+      {
+        "utcStart": "2006-01-05T17:00:00Z",
+        "utcEnd": "2006-01-05T18:00:00Z",
+        "busyStatus": "confirmed",
+        "event": null,
+        "accountId": null
+      },
+      {
+        "utcStart": "2006-01-06T19:00:00Z",
+        "utcEnd": "2006-01-06T20:00:00Z",
+        "busyStatus": "confirmed",
+        "event": null,
+        "accountId": null
+      }
+    ])
 }

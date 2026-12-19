@@ -39,7 +39,7 @@ use smtp::{
     inbound::{
         hooks::{self, Request, SmtpResponse},
         milter::{
-            Macros, MilterClient, Modification,
+            Macros, MilterClient, Modification, Response,
             receiver::{FrameResult, Receiver},
         },
     },
@@ -557,6 +557,49 @@ fn milter_message_modifications() {
 }
 
 #[test]
+fn milter_header_reply_preserves_non_utf8() {
+    let name = "X".to_string();
+    let value = vec![0x80, 0xff];
+    let index = 0x01020304;
+    for (modification, frame) in [
+        (
+            Modification::AddHeader {
+                name: name.clone(),
+                value: value.clone(),
+            },
+            b"\0\0\0\x06hX\0\x80\xff\0".as_slice(),
+        ),
+        (
+            Modification::InsertHeader {
+                index,
+                name: name.clone(),
+                value: value.clone(),
+            },
+            b"\0\0\0\x0ai\x01\x02\x03\x04X\0\x80\xff\0".as_slice(),
+        ),
+        (
+            Modification::ChangeHeader {
+                index,
+                name: name.clone(),
+                value: value.clone(),
+            },
+            b"\0\0\0\x0am\x01\x02\x03\x04X\0\x80\xff\0".as_slice(),
+        ),
+    ] {
+        assert_eq!(Response::Modification(modification).serialize(), frame);
+        let Some(Response::Modification(
+            Modification::AddHeader { value: decoded, .. }
+            | Modification::InsertHeader { value: decoded, .. }
+            | Modification::ChangeHeader { value: decoded, .. },
+        )) = Response::deserialize(&frame[4..])
+        else {
+            panic!("Could not decode the binary milter header frame");
+        };
+        assert_eq!(decoded, value);
+    }
+}
+
+#[test]
 fn milter_frame_receiver() {
     let mut stream = Vec::new();
 
@@ -855,20 +898,26 @@ fn handle_mta_hook(request: Request, tests: Arc<Vec<HeaderTest>>) -> hooks::Resp
                     },
                     Modification::AddHeader { name, value } => hooks::Modification::AddHeader {
                         name: name.clone(),
-                        value: value.clone(),
+                        value: std::str::from_utf8(value)
+                            .expect("HTTP hook fixture header values must be UTF-8")
+                            .to_owned(),
                     },
                     Modification::InsertHeader { index, name, value } => {
                         hooks::Modification::InsertHeader {
                             index: *index,
                             name: name.clone(),
-                            value: value.clone(),
+                            value: std::str::from_utf8(value)
+                                .expect("HTTP hook fixture header values must be UTF-8")
+                                .to_owned(),
                         }
                     }
                     Modification::ChangeHeader { index, name, value } => {
                         hooks::Modification::ChangeHeader {
                             index: *index,
                             name: name.clone(),
-                            value: value.clone(),
+                            value: std::str::from_utf8(value)
+                                .expect("HTTP hook fixture header values must be UTF-8")
+                                .to_owned(),
                         }
                     }
                     Modification::Quarantine { reason } => hooks::Modification::AddHeader {

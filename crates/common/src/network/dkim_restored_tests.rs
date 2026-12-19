@@ -8,7 +8,7 @@ use super::*;
 
 // 1.0 formats dates with jiff; chrono is no longer a dependency.
 fn utc_today(fmt: &str) -> String {
-    strtime::format(fmt, &Timestamp::now().to_zoned(TimeZone::UTC)).unwrap()
+    strtime::format(fmt, &Timestamp::now().to_zoned_datetime(TimeZone::UTC)).unwrap()
 }
 
 #[test]

@@ -12,6 +12,7 @@ pub mod body_structure;
 pub mod condstore;
 pub mod copy_move;
 pub mod fetch;
+pub mod fetch_framing;
 pub mod idle;
 pub mod mailbox;
 pub mod managesieve;
@@ -260,8 +261,10 @@ pub async fn imap_tests() {
     if key_accounts_mode() {
         za_variants::search(&mut imap, &mut imap_check).await;
         za_variants::fetch(&mut imap, &mut imap_check).await;
+        fetch_framing::test(account, true).await;
     } else {
         fetch::test(&mut imap, &mut imap_check).await;
+        fetch_framing::test(account, false).await;
     }
     objectid::test(&test).await;
     if key_accounts_mode() {

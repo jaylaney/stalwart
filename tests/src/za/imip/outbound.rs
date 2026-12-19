@@ -257,6 +257,7 @@ async fn seam(test: &TestServer, owner: &Party) {
             from: owner.name.into(),
             to: Map::new(vec![to.into()]),
             is_from_organizer: true,
+            from_name: None,
             i_calendar_data: SEAM_ICS.into(),
             summary: serde_json::to_string(&ItipSummary::Invite(vec![])).unwrap(),
         },

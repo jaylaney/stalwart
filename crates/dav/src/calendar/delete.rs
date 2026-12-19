@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
-use super::assert_event_privacy_access;
 use crate::{
     DavError, DavMethod,
     common::{
@@ -19,18 +18,14 @@ use groupware::{
     DestroyArchive,
     cache::GroupwareCache,
     calendar::{
-        Calendar, CalendarEvent, CalendarEventContent, EVENT_HAS_ALARMS,
-        identity::ParticipantIdentityAddresses,
-        notification::{NotificationAudience, may_have_viewers},
+        Calendar, EVENT_HAS_ALARMS,
         pipeline::delete::{za_calendar_delete_target, za_delete_calendar, za_delete_event},
         privacy::EventViewer,
-        rights::EventAcl,
-        storage::{DirectChange, DirectChangeNotification, NotificationQuota},
+        write::{EventWriter, ItipMode},
     },
 };
 use http_proto::HttpResponse;
 use hyper::StatusCode;
-use registry::schema::enums::Permission;
 use store::write::BatchBuilder;
 use store::{
     ValueKey,
@@ -38,9 +33,8 @@ use store::{
 };
 use trc::AddContext;
 use types::{
-    acl::Acl,
     collection::{Collection, SyncCollection},
-    field::{CalendarEventField, PrincipalField},
+    field::PrincipalField,
 };
 
 pub(crate) trait CalendarDeleteRequestHandler: Sync + Send {
@@ -82,33 +76,31 @@ impl CalendarDeleteRequestHandler for Server {
             .ok_or(DavError::Code(StatusCode::NOT_FOUND))?;
         let document_id = delete_resource.document_id();
         let account_info = self.account_info(account_id).await?;
+        let writer = EventWriter {
+            server: self,
+            access_token,
+            account_id,
+            resources: &resources,
+            account_info: &account_info,
+        };
+        let itip = if headers.no_schedule_reply {
+            ItipMode::Suppress
+        } else {
+            ItipMode::Send
+        };
         // Release 4: a key account's write keeps its writer, owner and
-        // sender roles apart (delegated scheduling carries SENT-BY).
+        // sender roles apart (delegated scheduling carries SENT-BY). It is
+        // diverted to the pipeline before upstream's writer is reached.
         let za_keys = super::za_writer_keys(self, access_token, account_id).await?;
         let za_roles = match &za_keys {
             Some(_) => Some(super::za_roles(self, access_token, account_id).await?),
             None => None,
         };
-        let send_itip = self.core.groupware.itip_enabled
-            && !headers.no_schedule_reply
-            && !account_info.addresses().is_empty()
-            && access_token.has_permission(Permission::CalendarSchedulingSend);
 
-        // Fetch entry
-        let mut batch = BatchBuilder::new();
-        if za_keys.is_none() {
-            crate::common::za::za_ordinary_fence(self, &mut batch, account_id, None);
-        }
         if delete_resource.is_container() {
             // Deleting the default calendar is not allowed
             #[cfg(not(any(feature = "dev_mode", feature = "test_mode")))]
-            if self
-                .core
-                .groupware
-                .default_calendar_name
-                .as_ref()
-                .is_some_and(|name| name == delete_path)
-            {
+            if self.default_calendar_id(account_id).await? == Some(document_id) {
                 return Err(DavError::Condition(crate::DavErrorCondition::new(
                     StatusCode::FORBIDDEN,
                     dav_proto::schema::response::CalCondition::DefaultCalendarNeeded,
@@ -173,6 +165,11 @@ impl CalendarDeleteRequestHandler for Server {
             .await?;
 
             // Delete calendar and events
+            let mut batch = BatchBuilder::new();
+            if za_keys.is_none() {
+                // Upgrade ruling 173: this batch commits only on the upstream path.
+                crate::common::za::za_ordinary_fence(self, &mut batch, account_id, None);
+            }
             let cleanup = self
                 .preload_container_cleanup(
                     account_info.changed_by(),
@@ -202,7 +199,7 @@ impl CalendarDeleteRequestHandler for Server {
                     target,
                     &cleanup,
                     resources.format_resource(delete_resource).into(),
-                    send_itip,
+                    writer.sends_itip(itip),
                 )
                 .await?;
                 return Ok(HttpResponse::new(StatusCode::NO_CONTENT));
@@ -218,7 +215,7 @@ impl CalendarDeleteRequestHandler for Server {
                     &resources.event_ids_with_flags(EVENT_HAS_ALARMS),
                     &cleanup,
                     resources.format_resource(delete_resource).into(),
-                    send_itip,
+                    writer.sends_itip(itip),
                     &mut batch,
                 )
                 .await
@@ -230,79 +227,13 @@ impl CalendarDeleteRequestHandler for Server {
                 .with_collection(Collection::Principal)
                 .with_document(0)
                 .clear_if_equals(PrincipalField::DefaultCalendarId, document_id);
+            self.commit_batch(batch).await.caused_by(trc::location!())?;
         } else {
-            // Validate ACL
             let calendar_id = delete_resource
                 .parent_id()
                 .ok_or(DavError::Code(StatusCode::NOT_FOUND))?;
-            let is_owner = access_token.is_member(account_id);
-            assert_event_privacy_access(
-                delete_resource.resource.event_flags(),
-                EventViewer::new(is_owner),
-            )?;
-            let may_remove_items = is_owner
-                || resources.has_access_to_container(access_token, calendar_id, Acl::RemoveItems);
-            if !may_remove_items
-                && !EventAcl::for_calendar(&resources, access_token, calendar_id)
-                    .may_manage_own_items()
-            {
-                return Err(DavError::Code(StatusCode::FORBIDDEN));
-            }
+            let deletion = writer.prepare_delete(calendar_id, document_id).await?;
 
-            let event_ = self
-                .store()
-                .get_value::<Archive<ArchiveBytes>>(ValueKey::archive(
-                    account_id,
-                    Collection::CalendarEvent,
-                    document_id,
-                ))
-                .await
-                .caused_by(trc::location!())?
-                .ok_or(DavError::Code(StatusCode::NOT_FOUND))?;
-            let event = event_
-                .to_unarchived::<CalendarEvent>()
-                .caused_by(trc::location!())?;
-            let event_flags = event.inner.flags.to_native();
-            let may_notify = may_have_viewers(
-                access_token,
-                account_id,
-                &resources,
-                &[calendar_id],
-                NotificationAudience::of_event(event_flags),
-            );
-            let content_ = if !may_remove_items || may_notify {
-                self.store()
-                    .get_value::<Archive<ArchiveBytes>>(ValueKey::property(
-                        account_id,
-                        Collection::CalendarEvent,
-                        document_id,
-                        CalendarEventField::Content,
-                    ))
-                    .await
-                    .caused_by(trc::location!())?
-            } else {
-                None
-            };
-            let previous_event = content_
-                .as_ref()
-                .map(|content| content.deserialize::<CalendarEventContent>())
-                .transpose()
-                .caused_by(trc::location!())?
-                .map(|content| content.data.event);
-            if !may_remove_items {
-                let identities = self
-                    .account_identity_addresses(access_token.account_id())
-                    .await
-                    .caused_by(trc::location!())?;
-                if !previous_event
-                    .as_ref()
-                    .is_some_and(|ical| identities.event_ownership(ical).may_write_own())
-                {
-                    return Err(DavError::Code(StatusCode::FORBIDDEN));
-                }
-            }
-
-            // Validate headers
             self.validate_headers(
                 access_token,
                 headers,
@@ -310,7 +241,16 @@ impl CalendarDeleteRequestHandler for Server {
                     account_id,
                     collection: Collection::CalendarEvent,
                     document_id: document_id.into(),
-                    etag: format!("\"{}\"", event.inner.etag.to_native()).into(),
+                    etag: format!(
+                        "\"{}\"",
+                        deletion
+                            .event()
+                            .caused_by(trc::location!())?
+                            .inner
+                            .etag
+                            .to_native()
+                    )
+                    .into(),
                     path: delete_path,
                     ..Default::default()
                 }],
@@ -319,15 +259,21 @@ impl CalendarDeleteRequestHandler for Server {
             )
             .await?;
 
-            // Validate schedule tag
-            if headers.if_schedule_tag.is_some()
-                && event.inner.schedule_tag.as_ref().map(|t| t.to_native())
-                    != headers.if_schedule_tag
-            {
-                return Err(DavError::Code(StatusCode::PRECONDITION_FAILED));
-            }
-
             if let (Some(keys), Some(roles)) = (&za_keys, &za_roles) {
+                // Validate schedule tag
+                if headers.if_schedule_tag.is_some()
+                    && deletion
+                        .event()
+                        .caused_by(trc::location!())?
+                        .inner
+                        .schedule_tag
+                        .as_ref()
+                        .map(|t| t.to_native())
+                        != headers.if_schedule_tag
+                {
+                    return Err(DavError::Code(StatusCode::PRECONDITION_FAILED));
+                }
+                let (event_, content_) = deletion.za_into_parts();
                 za_delete_event(
                     self,
                     access_token,
@@ -340,47 +286,22 @@ impl CalendarDeleteRequestHandler for Server {
                     event_,
                     content_,
                     resources.format_resource(delete_resource).into(),
-                    send_itip,
+                    writer.sends_itip(itip),
                 )
                 .await?;
                 return Ok(HttpResponse::new(StatusCode::NO_CONTENT));
             }
 
-            // Delete event
-            if let Some(previous) = previous_event {
-                self.notify_direct_change(
-                    access_token,
-                    account_id,
-                    DirectChange::Destroyed {
-                        event_id: document_id,
-                        previous,
-                        calendar_ids: vec![calendar_id],
-                        event_flags,
-                    },
-                    Some(&resources),
-                    &mut NotificationQuota::default(),
-                    &mut batch,
-                )
-                .await
-                .caused_by(trc::location!())?;
-            }
-            DestroyArchive(event)
+            writer
                 .delete(
-                    self,
-                    &account_info,
-                    account_id,
-                    document_id,
-                    calendar_id,
-                    content_,
+                    deletion,
+                    headers.if_schedule_tag,
+                    itip,
                     resources.format_resource(delete_resource).into(),
-                    send_itip,
-                    &mut batch,
                 )
-                .await
-                .caused_by(trc::location!())?;
+                .await?;
         }
 
-        self.commit_batch(batch).await.caused_by(trc::location!())?;
         Ok(HttpResponse::new(StatusCode::NO_CONTENT))
     }
 }

@@ -28,7 +28,9 @@ use crate::{
         pop3::{Pop3Connection, ResponseType as Pop3Reply},
         server::TestServer,
         smtp::SmtpConnection,
-        za::{Conn, wait_for_delivery},
+        za::{
+            Conn, clear_planted_vault, plant_markerless_pending, wait_for_delivery, za_setup_token,
+        },
     },
     za::{
         STRONG,
@@ -45,8 +47,8 @@ use registry::{
         prelude::{ObjectType, Property},
         structs::{
             Expression, ExpressionMatch, MemoryLookupKey, MtaMilter, MtaStageData,
-            SieveSystemScript, SpamClassifier, SpamDnsblServer, SpamDnsblServerDomain, SpamRule,
-            SpamRuleHeader, SpamTag, SpamTagScore,
+            SieveSystemScript, SieveUserInterpreter, SpamClassifier, SpamDnsblServer,
+            SpamDnsblServerDomain, SpamRule, SpamRuleHeader, SpamSettings, SpamTag, SpamTagScore,
         },
     },
     types::{float::Float, list::List, map::Map},
@@ -110,13 +112,16 @@ pub async fn test(test: &mut TestServer) {
 
     delivery_leaves_no_content_in_events(test).await;
     delivery_sieve_runtime_error_is_redacted(test, &key, &plain).await;
+    ereject_reason_is_redacted(test, &key, &plain).await;
+    aligned_redirect_from_is_redacted(test, &key, &plain).await;
+    qr_fetch_error_is_redacted(test, &admin, &key, &plain).await;
     trusted_script_include_name_is_redacted(test).await;
     smtp_submission_by_a_key_account_is_redacted(test, &key, &plain).await;
     pipelined_rcpt_and_bdat_are_redacted(test, &key).await;
     key_rcpt_after_a_chunk_is_refused(test, &key, &plain).await;
     imap_session_is_redacted(&key, &plain).await;
     pop3_session_is_redacted(&key, &plain).await;
-    vacation_compile_error_reason_is_fixed(&plain).await;
+    vacation_compile_error_reason_is_fixed(test, &admin, &plain).await;
     autolearn_skips_key_transactions(test, &key).await;
     late_recipients_are_classified(test, &key).await;
 
@@ -396,6 +401,257 @@ fn assert_any_contains(values: &[String], needle: &str, what: &str) {
     );
 }
 
+/// A personal script that rejects the case's message with the subject in
+/// its reason (`ereject`, RFC 5429); the bounce, which has a Message-ID of
+/// its own, is kept.
+const EREJECT_SCRIPT: &str = r#"require ["ereject", "variables"];
+if header :contains "message-id" ".ereject@" {
+    ereject "no: ${header.subject}";
+}
+"#;
+const EREJECT_CANARY: &str = "ereject-canary";
+/// The same with a plain `reject` (RFC 5429 section 2.2), its own canary.
+const REJECT_SCRIPT: &str = r#"require ["reject", "variables"];
+if header :contains "message-id" ".plainreject@" {
+    reject "no: ${header.subject}";
+}
+"#;
+const REJECT_CANARY: &str = "reject-mdn-canary";
+/// A pending recipient issued its setup token through the endpoint.
+const PENDING_ISSUED: &str = "keymail77@example.com";
+/// A pending recipient whose issuance stopped before its marker.
+const PENDING_MARKERLESS: &str = "plainmail65@example.com";
+
+/// The recipients of `ereject_reason_is_redacted`.
+#[derive(Clone, Copy, PartialEq)]
+enum Recipient {
+    Key,
+    /// Passwordless, its script installed by the administrator, then its
+    /// token issued: its marker makes it a key account to every cached
+    /// check, so its transaction is masked as a key recipient's.
+    PendingIssued,
+    /// An ordinary account with a password and its script, then its stopped
+    /// issuance's record (`plant_markerless_pending`): cached as ordinary,
+    /// protected only by the fresh predicate B5 reads.
+    PendingMarkerless,
+    Plain,
+}
+
+/// Submits a message from `PLAIN` to `rcpt` with `subject`, its
+/// Message-ID ending in `.{tag}@example.com`, and waits for delivery; the
+/// events of that window.
+async fn submit_traced(
+    test: &TestServer,
+    plain: &Account,
+    rcpt: &str,
+    subject: &str,
+    tag: &str,
+) -> Vec<TracedEvent> {
+    let message = format!(
+        "From: <{PLAIN}>\r\n\
+         To: <{rcpt}>\r\n\
+         Subject: {subject}\r\n\
+         Message-ID: <{:016x}.{tag}@example.com>\r\n\
+         \r\n\
+         {tag} body\r\n",
+        store::rand::random::<u64>()
+    );
+    let traced = Traced::start(traced_types());
+    let mut conn = Conn::open_smtp(SUBMISSION_PORT).await;
+    conn.send("EHLO submit.test\r\n").await;
+    conn.until(&["250 "]).await;
+    conn.exchange(&format!("AUTH PLAIN {}\r\n", sasl_plain(plain)), "235")
+        .await;
+    conn.exchange(&format!("MAIL FROM:<{PLAIN}>\r\n"), "250")
+        .await;
+    conn.exchange(&format!("RCPT TO:<{rcpt}>\r\n"), "250").await;
+    conn.exchange("DATA\r\n", "354").await;
+    conn.exchange(&format!("{message}\r\n.\r\n"), "250").await;
+    conn.exchange("QUIT\r\n", "221").await;
+    wait_for_delivery(test).await;
+    traced.finish().await
+}
+
+/// Whether the sender's message `id` holds `needle`.
+async fn holds(test: &TestServer, account_id: u32, id: u32, needle: &str) -> bool {
+    let row = super::stored_metadata(test, account_id, id).await;
+    let blob = super::stored_blob(test, &row.unarchive().unwrap().blob_hash()).await;
+    blob.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
+/// Decision B5 (the 1.2.3 upgrade): an `ereject` reason quotes what the
+/// recipient's script chose, here the subject. For a protected recipient,
+/// enrolled or pending, both traces of the refusal, the delivery error
+/// (`MessageIngest(Error)`, its `Reason`) and the bounce's
+/// `Delivery(DsnPermFail)` (its `Details`), are redacted; the authenticated
+/// sender still reads the reason in its bounce. For the key recipient and
+/// the pending one issued its token through the endpoint no event carries
+/// the subject. The pending recipient whose issuance stopped before its
+/// marker reads as ordinary to every cached check, so its transaction's own
+/// traces (the SMTP session's raw input among them) carry the subject as an
+/// ordinary recipient's do; for it no event carries the reason. The
+/// ordinary recipient's traces are the control: both carry the reason.
+///
+/// A plain `reject` (X1) raises no delivery error: delivery answers `Ok`
+/// and queues an MDN holding the reason to the sender, so no
+/// `MessageIngest(Error)` or `DsnPermFail` is traced; for a key recipient
+/// no event carries its canary, and the sender's MDN does.
+async fn ereject_reason_is_redacted(test: &TestServer, key: &Account, plain: &Account) {
+    println!("ereject_reason_is_redacted");
+    let admin = test.account("admin@example.com");
+    let plain_id = plain.id().document_id();
+
+    let issued = admin
+        .create_passwordless_user_account(
+            PENDING_ISSUED,
+            STRONG,
+            "Pending ereject",
+            &[],
+            user_permissions(),
+        )
+        .await;
+    let mut client = admin.jmap_client().await;
+    client.set_default_account_id(issued.id_string());
+    client
+        .sieve_script_create("za-traces-ereject", EREJECT_SCRIPT, true)
+        .await
+        .unwrap();
+    za_setup_token(admin, PENDING_ISSUED).await;
+    let markerless = admin
+        .create_user_account(
+            PENDING_MARKERLESS,
+            STRONG,
+            "Pending ereject markerless",
+            &[],
+            user_permissions(),
+        )
+        .await;
+    markerless
+        .jmap_client()
+        .await
+        .sieve_script_create("za-traces-ereject", EREJECT_SCRIPT, true)
+        .await
+        .unwrap();
+    plant_markerless_pending(test, markerless.id().document_id()).await;
+
+    for (account, recipient) in [
+        (key, Recipient::Key),
+        (&issued, Recipient::PendingIssued),
+        (&markerless, Recipient::PendingMarkerless),
+        (plain, Recipient::Plain),
+    ] {
+        // The pending recipients' scripts are installed above.
+        let own_script = if matches!(recipient, Recipient::Key | Recipient::Plain) {
+            let client = account.jmap_client().await;
+            let script_id = client
+                .sieve_script_create("za-traces-ereject", EREJECT_SCRIPT, true)
+                .await
+                .unwrap()
+                .take_id();
+            Some((client, script_id))
+        } else {
+            None
+        };
+        let sender_before = message_ids(test, plain_id).await;
+        let events = submit_traced(test, plain, account.name(), EREJECT_CANARY, "ereject").await;
+        let reasons = values(
+            &events,
+            EventType::MessageIngest(MessageIngestEvent::Error),
+            Key::Reason,
+        );
+        let dsn = values(
+            &events,
+            EventType::Delivery(trc::DeliveryEvent::DsnPermFail),
+            Key::Details,
+        );
+        let name = account.name();
+        match recipient {
+            Recipient::Key | Recipient::PendingIssued => {
+                assert_all_redacted(&reasons, &format!("{name}'s ereject reason"));
+                assert_all_redacted(&dsn, &format!("{name}'s bounce trace"));
+                for event in &events {
+                    assert!(
+                        !content(event).contains(EREJECT_CANARY),
+                        "{:?} carries {name}'s ereject reason: {}",
+                        event.typ,
+                        event.text
+                    );
+                }
+            }
+            Recipient::PendingMarkerless => {
+                assert_all_redacted(&reasons, &format!("{name}'s ereject reason"));
+                assert_all_redacted(&dsn, &format!("{name}'s bounce trace"));
+                let reason = format!("no: {EREJECT_CANARY}");
+                for event in &events {
+                    assert!(
+                        !content(event).contains(&reason),
+                        "{:?} carries {name}'s ereject reason: {}",
+                        event.typ,
+                        event.text
+                    );
+                }
+            }
+            Recipient::Plain => {
+                assert_any_contains(&reasons, EREJECT_CANARY, "control: the ereject reason");
+                assert_any_contains(&dsn, EREJECT_CANARY, "control: the bounce trace");
+            }
+        }
+        // The sender reads the reason in its bounce, for every recipient.
+        let bounce = new_message(test, plain_id, &sender_before).await;
+        assert!(
+            holds(test, plain_id, bounce, EREJECT_CANARY).await,
+            "{name}: the sender's bounce carries the reason"
+        );
+        if let Some((client, script_id)) = own_script {
+            client.sieve_script_deactivate().await.unwrap();
+            client.sieve_script_destroy(&script_id).await.unwrap();
+        }
+    }
+    clear_planted_vault(test, markerless.id().document_id()).await;
+    admin.destroy_account(markerless).await;
+    admin.destroy_account(issued).await;
+
+    // A plain `reject` for the key recipient.
+    let client = key.jmap_client().await;
+    let script_id = client
+        .sieve_script_create("za-traces-reject", REJECT_SCRIPT, true)
+        .await
+        .unwrap()
+        .take_id();
+    let sender_before = message_ids(test, plain_id).await;
+    let events = submit_traced(test, plain, key.name(), REJECT_CANARY, "plainreject").await;
+    assert!(
+        values(
+            &events,
+            EventType::MessageIngest(MessageIngestEvent::Error),
+            Key::Reason
+        )
+        .is_empty()
+            && values(
+                &events,
+                EventType::Delivery(trc::DeliveryEvent::DsnPermFail),
+                Key::Details
+            )
+            .is_empty(),
+        "a plain reject raises no delivery error or bounce trace"
+    );
+    for event in &events {
+        assert!(
+            !content(event).contains(REJECT_CANARY),
+            "{:?} carries the key recipient's reject reason: {}",
+            event.typ,
+            event.text
+        );
+    }
+    let mdn = new_message(test, plain_id, &sender_before).await;
+    assert!(
+        holds(test, plain_id, mdn, REJECT_CANARY).await,
+        "control: the sender's MDN carries the rejected message's reason"
+    );
+    client.sieve_script_deactivate().await.unwrap();
+    client.sieve_script_destroy(&script_id).await.unwrap();
+}
+
 /// Ruling 135 (M14, mutation a057; mail spec 10, ruling R59): a key
 /// account's own Sieve script that fails at delivery on a value derived
 /// from the subject traces its runtime error with the marker as its
@@ -443,6 +699,150 @@ async fn delivery_sieve_runtime_error_is_redacted(
         client.sieve_script_deactivate().await.unwrap();
         client.sieve_script_destroy(&script_id).await.unwrap();
     }
+}
+
+/// A personal Sieve script that redirects every message.
+const REDIRECT_SCRIPT: &str = "redirect \"redirect-target@remote.test\";\r\n";
+/// The From address of `aligned_redirect_from_is_redacted`'s message, in the
+/// accounts' organizational domain.
+const ALIGNED_FROM: &str = "from-canary@example.com";
+
+/// Mail spec 10 (the 1.2.3 upgrade's Task 3, routed to Task 7): an
+/// unauthenticated message whose From is in the account's organizational
+/// domain is not redirected by the account's own script, and the
+/// `Sieve(NotSupported)` event that says so carries the marker as its From
+/// for a key account; no event of that delivery names the address, and the
+/// message is filed by the implicit keep. The ordinary account's same
+/// delivery is the control: its event names the aligned From, so the path
+/// was reached.
+async fn aligned_redirect_from_is_redacted(test: &TestServer, key: &Account, plain: &Account) {
+    println!("aligned_redirect_from_is_redacted");
+    for account in [key, plain] {
+        let account_id = account.id().document_id();
+        let client = account.jmap_client().await;
+        let script_id = client
+            .sieve_script_create("za-traces-redirect", REDIRECT_SCRIPT, true)
+            .await
+            .unwrap()
+            .take_id();
+        let before = message_ids(test, account_id).await;
+        let message = format!(
+            "From: Aligned <{ALIGNED_FROM}>\r\n\
+             To: {}\r\n\
+             Subject: subject-canary\r\n\
+             Message-ID: <{:016x}.msgid-canary@example.org>\r\n\
+             \r\n\
+             body-canary\r\n",
+            account.name(),
+            store::rand::random::<u64>()
+        );
+        let traced = Traced::start(traced_types());
+        deliver(test, SENDER, account.name(), &message).await;
+        let events = traced.finish().await;
+        new_message(test, account_id, &before).await;
+        let froms = values(
+            &events,
+            EventType::Sieve(SieveEvent::NotSupported),
+            Key::From,
+        );
+        if account.name() == KEY {
+            assert_all_redacted(&froms, "a key account's unredirected aligned From");
+            assert_no_canary(&events, "a key account's unredirected delivery");
+            for event in &events {
+                assert!(
+                    !content(event).contains(ALIGNED_FROM),
+                    "{:?} carries the aligned From: {}",
+                    event.typ,
+                    event.text
+                );
+            }
+        } else {
+            assert_any_contains(
+                &froms,
+                ALIGNED_FROM,
+                "control: the unredirected aligned From",
+            );
+        }
+        client.sieve_script_deactivate().await.unwrap();
+        client.sieve_script_destroy(&script_id).await.unwrap();
+    }
+}
+
+/// Mail spec 10 (Task 3 review B1): with the spam filter's remote QR-code
+/// fetch on, a delivery whose HTML references an image that cannot be
+/// fetched traces the fetch's error. The error's reason names the image's
+/// URL, which comes from the message, so a key account's delivery records
+/// the marker and no event carries the URL. The image's host refuses the
+/// connection at once (`127.0.0.1:1`; the test build admits loopback
+/// destinations). The ordinary account's same delivery is the control: its
+/// trace names the URL, so the QR path was reached. Each delivery's URL is
+/// unique, as the fetch's outcome is cached by URL.
+async fn qr_fetch_error_is_redacted(
+    test: &TestServer,
+    admin: &Account,
+    key: &Account,
+    plain: &Account,
+) {
+    println!("qr_fetch_error_is_redacted");
+    const QR_CANARY: &str = "qr-canary";
+    admin
+        .registry_update_setting(
+            SpamSettings {
+                qr_code_fetch_remote: true,
+                ..Default::default()
+            },
+            &[Property::QrCodeFetchRemote],
+        )
+        .await;
+    admin.reload_settings().await;
+    for account in [key, plain] {
+        let account_id = account.id().document_id();
+        let unique = store::rand::random::<u64>();
+        let url = format!("https://127.0.0.1:1/{unique:016x}.{QR_CANARY}.png");
+        let message = format!(
+            "From: Sender <sender@example.org>\r\n\
+             To: Recipient <recipient@example.com>\r\n\
+             Subject: QR fetch\r\n\
+             Message-ID: <{unique:016x}.qr@example.com>\r\n\
+             Date: Tue, 20 Oct 2026 10:00:00 +0000\r\n\
+             MIME-Version: 1.0\r\n\
+             Content-Type: text/html; charset=utf-8\r\n\
+             \r\n\
+             <html><body><p>Scan this code.</p><img src=\"{url}\"></body></html>\r\n"
+        );
+        let before = message_ids(test, account_id).await;
+        let traced = Traced::start(traced_types());
+        deliver(test, SENDER, account.name(), &message).await;
+        let events = traced.finish().await;
+        new_message(test, account_id, &before).await;
+        let carrying = events
+            .iter()
+            .filter(|event| content(event).contains(QR_CANARY))
+            .map(|event| event.text.as_str())
+            .collect::<Vec<_>>();
+        let fetch_errors = events
+            .iter()
+            .filter(|event| {
+                event.typ == EventType::Sieve(SieveEvent::RuntimeError)
+                    && (event.details == "Failed to send request"
+                        || event.details == "Outbound URL rejected")
+            })
+            .filter_map(|event| value(event, Key::Reason))
+            .collect::<Vec<_>>();
+        if account.name() == KEY {
+            assert!(
+                carrying.is_empty(),
+                "a key account's QR fetch error carries the image's URL: {carrying:?}"
+            );
+            assert_all_redacted(&fetch_errors, "a key account's QR fetch error");
+        } else {
+            assert_any_contains(&fetch_errors, QR_CANARY, "control: the QR fetch error");
+        }
+    }
+    admin
+        .registry_update_setting(SpamSettings::default(), &[Property::QrCodeFetchRemote])
+        .await;
+    admin.reload_settings().await;
 }
 
 /// Spec 10 (review F2): a delivery over LMTP to a key account leaves no
@@ -917,15 +1317,56 @@ fn is_position_reason(reason: &str) -> bool {
         .is_some_and(|(line, column)| line.parse::<u32>().is_ok() && column.parse::<u32>().is_ok())
 }
 
-/// Spec 10, issue #21: a vacation response whose script does not compile is
-/// traced with the error's position only, for every account. A text and an
-/// HTML body, each under the handler's 2048-byte limit, whose MIME-encoded
-/// body exceeds the untrusted compiler's string limit (4096 bytes by default)
-/// fail the handler's own compile; the unit test in
-/// `crates/jmap/src/vacation/set.rs` pins a compiler message that quotes the
-/// script.
-async fn vacation_compile_error_reason_is_fixed(plain: &Account) {
+/// The replacement trace in `managed_script_save` carries the undecodable
+/// script's error as its reason, rendered by `trc::Error`'s `Display`: the
+/// fixed event name, the inner reason and its `causedBy` location. Only the
+/// inner reason can carry script text, so it must be the position alone.
+fn is_wrapped_position_reason(reason: &str) -> bool {
+    reason
+        .strip_prefix("Unexpected store error (store.unexpected-error): reason = ")
+        .and_then(|rest| rest.split_once(", causedBy = "))
+        .is_some_and(|(inner, location)| {
+            is_position_reason(inner) && location.starts_with("crates/email/src/sieve/rules/")
+        })
+}
+
+/// Spec 10, issue #21: a managed (vacation) script that does not compile is
+/// traced with the error's position only, for every account.
+///
+/// At v1.2 `VacationResponse/set` builds the managed script through
+/// `managed_script_save` (`crates/email/src/sieve/rules/managed.rs`). A text
+/// and an HTML body, each under the handler's 2048-byte limit, whose
+/// MIME-encoded body exceeds the untrusted compiler's string limit (4096
+/// bytes before v1.2.3, 8192 from it, so the case lowers it) fail that compile; the failure is answered as a
+/// `notUpdated` error and is not traced. The traced compile reason is the
+/// stored script's: a managed script whose bytecode does not decode is
+/// recompiled from its source, and a source that does not compile is traced
+/// as the reason the script was replaced. The unit test of the same name in
+/// `managed.rs` pins a compiler message that quotes the script.
+async fn vacation_compile_error_reason_is_fixed(
+    test: &TestServer,
+    admin: &Account,
+    plain: &Account,
+) {
     println!("vacation_compile_error_reason_is_fixed");
+
+    // The live compile: refused, nothing traced carries the text. v1.2.3
+    // raised the untrusted interpreter's default string limit from 4096 to
+    // 8192 bytes, which the bounded vacation fields cannot exceed, so the
+    // case restores the earlier limit for the compile and the default after.
+    let set_string_limit = |max_string_length| async move {
+        admin
+            .registry_update_setting(
+                SieveUserInterpreter {
+                    max_string_length,
+                    ..Default::default()
+                },
+                &[Property::MaxStringLength],
+            )
+            .await;
+        admin.reload_settings().await;
+    };
+    set_string_limit(4096).await;
     let traced = Traced::start(traced_types());
     let reply = plain
         .jmap_method_call(
@@ -943,12 +1384,86 @@ async fn vacation_compile_error_reason_is_fixed(plain: &Account) {
         .await;
     let events = traced.finish().await;
     assert!(
-        reply.is_error_at(0),
+        !reply.is_error_at(0),
+        "the vacation update failed as a method: {:?}",
+        reply.response_at(0)
+    );
+    assert_eq!(
+        reply.not_updated("singleton")["type"],
+        "invalidProperties",
         "the vacation script compiled: {:?}",
         reply.response_at(0)
     );
-    // The HTTP body traces echo an ordinary account's own request, as upstream
-    // traces them (release 1 withholds them for key accounts).
+    assert_no_vacation_text(&events);
+    for reason in values(
+        &events,
+        EventType::Store(StoreEvent::UnexpectedError),
+        Key::Reason,
+    ) {
+        assert!(is_position_reason(&reason), "the traced reason: {reason:?}");
+    }
+    set_string_limit(SieveUserInterpreter::default().max_string_length).await;
+
+    // The stored script: a managed script whose bytecode does not decode and
+    // whose source does not compile, replaced by the next update.
+    let reply = plain
+        .jmap_method_call(
+            "VacationResponse/set",
+            json!({
+                "accountId": plain.id_string(),
+                "update": { "singleton": { "isEnabled": true, "subject": "away" } }
+            }),
+        )
+        .await;
+    reply.updated("singleton");
+    plant_undecodable_managed_script(test, plain.id().document_id()).await;
+    let traced = Traced::start(traced_types());
+    let reply = plain
+        .jmap_method_call(
+            "VacationResponse/set",
+            json!({
+                "accountId": plain.id_string(),
+                "update": { "singleton": { "isEnabled": false } }
+            }),
+        )
+        .await;
+    let events = traced.finish().await;
+    reply.updated("singleton");
+    assert_no_vacation_text(&events);
+    let reasons = values(
+        &events,
+        EventType::Store(StoreEvent::UnexpectedError),
+        Key::Reason,
+    );
+    assert!(!reasons.is_empty(), "no compile error traced");
+    for reason in reasons {
+        assert!(
+            is_wrapped_position_reason(&reason),
+            "the traced reason: {reason:?}"
+        );
+    }
+
+    // The managed script and the inactive copy of the replaced one.
+    use jmap_client::{core::query::Comparator, sieve::query};
+    let client = plain.jmap_client().await;
+    client.sieve_script_deactivate().await.unwrap();
+    let ids = client
+        .sieve_script_query(
+            None::<query::Filter>,
+            None::<Vec<Comparator<query::Comparator>>>,
+        )
+        .await
+        .unwrap()
+        .take_ids();
+    for id in ids {
+        client.sieve_script_destroy(&id).await.unwrap();
+    }
+}
+
+/// No event other than the HTTP body traces, which echo an ordinary
+/// account's own request as upstream traces them (release 1 withholds them
+/// for key accounts), carries the vacation text.
+fn assert_no_vacation_text(events: &[TracedEvent]) {
     for event in events.iter().filter(|event| {
         !matches!(
             event.typ,
@@ -962,15 +1477,63 @@ async fn vacation_compile_error_reason_is_fixed(plain: &Account) {
             event.text
         );
     }
-    let reasons = values(
-        &events,
-        EventType::Store(StoreEvent::UnexpectedError),
-        Key::Reason,
+}
+
+/// Replaces the account's managed script's bytecode with bytes that do not
+/// decode and its source with a script that does not compile, whose
+/// compiler message quotes `VACATION_CANARY`. The write goes through
+/// upstream's object index, so the blob links stay consistent.
+async fn plant_undecodable_managed_script(test: &TestServer, account_id: u32) {
+    use ::email::sieve::{SieveScript, rules::MANAGED_SCRIPT_ID};
+    use common::storage::index::ObjectIndexBuilder;
+    use store::{
+        ValueKey,
+        write::{Archive, ArchiveBytes, BatchBuilder},
+    };
+    use types::{blob_hash::BlobHash, collection::Collection};
+
+    let source = format!(
+        "require [\"vacation\"];\r\nvacation :subject \"s\" \"body\" \"{VACATION_CANARY}\";\r\n"
     );
-    assert!(!reasons.is_empty(), "no compile error traced");
-    for reason in reasons {
-        assert!(is_position_reason(&reason), "the traced reason: {reason:?}");
-    }
+    let server = &test.server;
+    let archive = server
+        .store()
+        .get_value::<Archive<ArchiveBytes>>(ValueKey::archive(
+            account_id,
+            Collection::SieveScript,
+            MANAGED_SCRIPT_ID,
+        ))
+        .await
+        .unwrap()
+        .expect("the managed script");
+    let current = archive.to_unarchived::<SieveScript>().unwrap();
+    let mut changes = archive.deserialize::<SieveScript>().unwrap();
+    let (blob_hash, hold) = server
+        .hold_blob(
+            account_id,
+            BlobHash::generate(source.as_bytes()),
+            source.as_bytes(),
+            60,
+            &server.core.blob.email,
+        )
+        .await
+        .unwrap();
+    changes.blob_hash = blob_hash;
+    changes.size = source.len() as u32;
+    changes.script = b"undecodable".to_vec();
+    let mut batch = BatchBuilder::new();
+    batch
+        .with_account_id(account_id)
+        .with_collection(Collection::SieveScript)
+        .with_document(MANAGED_SCRIPT_ID)
+        .custom(
+            ObjectIndexBuilder::new()
+                .with_current(current)
+                .with_changes(changes),
+        )
+        .unwrap();
+    hold.release(&mut batch);
+    server.commit_batch(batch).await.unwrap();
 }
 
 /// Mail spec 6.1 step 4: a transaction to a spam trap and a key account

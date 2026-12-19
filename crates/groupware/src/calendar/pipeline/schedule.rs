@@ -237,6 +237,15 @@ pub async fn za_schedule_create(
 }
 
 /// Resolves update scheduling. An update of user data alone has no old tree.
+///
+/// External review F4, upstream 1.2.0's rule (`EventWriter::update_locked`,
+/// `crates/groupware/src/calendar/write.rs:490-491`, and JMAP's
+/// `CalendarEvent/set`, `crates/jmap/src/calendar_event/set.rs:1126-1127`):
+/// the status is resolved with the later of the new range end and
+/// `stored_old_end`, the stored archive's `event_range_end()`, which the
+/// adapter reads from the row it updates. The row's range was derived at
+/// save time from the plaintext tree's precomputed data, which sealing keeps
+/// (`refresh_from_content`), so it does not depend on today's expansion limit.
 #[allow(clippy::too_many_arguments)]
 pub async fn za_schedule_update(
     server: &Server,
@@ -244,6 +253,7 @@ pub async fn za_schedule_update(
     roles: &ZaRoles,
     schedule: ZaScheduling,
     old: Option<&ICalendar>,
+    stored_old_end: i64,
     new_event: &mut CalendarEvent,
     new_content: &mut CalendarEventContent,
     owner_id: u32,
@@ -255,7 +265,7 @@ pub async fn za_schedule_update(
             server,
             token,
             &roles.sender,
-            new_content.data.event_range_end(),
+            new_content.data.event_range_end().max(stored_old_end),
             true,
         ),
     };

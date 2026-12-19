@@ -224,6 +224,7 @@ def test_shared_calendar_properties_and_etags(people):
     try:
         grant(users[0], slug, users[1], "edit")
         bob = actor_calendar(principals[1], calendar.url)
+        owner_colour = properties(principals[0].client, calendar.url)["calendar-color"]
         patch = (f'<D:propertyupdate xmlns:D="{DAV}" xmlns:A="{APPLE}"><D:set><D:prop>'
                  '<D:displayname>Bob personal name</D:displayname>'
                  '<A:calendar-color>#123456FF</A:calendar-color>'
@@ -233,9 +234,12 @@ def test_shared_calendar_properties_and_etags(people):
         bob_properties = properties(principals[1].client, bob.url)
         assert owner_properties["displayname"] == "Owner shared calendar"
         assert bob_properties["displayname"] == "Bob personal name"
-        assert owner_properties["calendar-color"] == bob_properties["calendar-color"] == "#123456FF"
-        # The If-Match race uses live per-principal properties: at 1.0 a calendar's dead
-        # properties (calendar-color) are not part of its ETag (below).
+        # From the 1.2.3 upgrade calendar-color is a live per-principal property: on a key
+        # calendar each principal's colour is sealed in its own personal bundle, so the
+        # grantee's colour leaves the owner's unchanged.
+        assert bob_properties["calendar-color"] == "#123456FF"
+        assert owner_properties["calendar-color"] == owner_colour
+        # The If-Match race on live per-principal properties.
         for client, url, tag, competing, stale, current, unconditional in (
             (principals[0].client, calendar.url, "displayname", "Competing owner name",
              "Stale owner name", "Current owner name", "Unconditional owner name"),
@@ -257,23 +261,27 @@ def test_shared_calendar_properties_and_etags(people):
             assert properties(client, url)[tag] == unconditional
         assert properties(principals[0].client, calendar.url)["calendar-description"] != (
             "Unconditional Bob note")
-        # 1.0 keeps a calendar's dead properties outside the archive whose hash is the
-        # collection's ETag: a dead-only PROPPATCH leaves the ETag unchanged, so an If-Match
-        # read before a competing change still matches; 207, and the last writer wins. The
-        # shared colour stays shared between owner and grantee.
-        for client, url, competing, stale in (
-            (principals[0].client, calendar.url, "#222222FF", "#333333FF"),
-            (principals[1].client, bob.url, "#444444FF", "#555555FF"),
+        # The colour races the same way: a colour PROPPATCH changes the principal's ETag, so
+        # an If-Match read before a competing colour change answers 412 and a fresh one 207.
+        # Each principal then reads its own last colour, not the other's.
+        for client, url, competing, stale, current in (
+            (principals[0].client, calendar.url, "#222222FF", "#333333FF", "#444444FF"),
+            (principals[1].client, bob.url, "#666666FF", "#777777FF", "#555555FF"),
         ):
             old_etag = properties(client, url)["getetag"]
             assert old_etag
             assert dav(client, url, "PROPPATCH",
                        property_patch("calendar-color", competing))[0] == 207
-            assert properties(client, url)["getetag"] == old_etag
+            fresh_etag = properties(client, url)["getetag"]
+            assert fresh_etag and fresh_etag != old_etag
             assert dav(client, url, "PROPPATCH", property_patch("calendar-color", stale),
-                       {"If-Match": old_etag})[0] == 207
-            assert properties(client, url)["calendar-color"] == stale
-        assert properties(principals[0].client, calendar.url)["calendar-color"] == "#555555FF"
+                       {"If-Match": old_etag})[0] == 412
+            assert properties(client, url)["calendar-color"] == competing
+            assert dav(client, url, "PROPPATCH", property_patch("calendar-color", current),
+                       {"If-Match": fresh_etag})[0] == 207
+            assert properties(client, url)["calendar-color"] == current
+        assert properties(principals[0].client, calendar.url)["calendar-color"] == "#444444FF"
+        assert properties(principals[1].client, bob.url)["calendar-color"] == "#555555FF"
     finally:
         calendar.delete()
 

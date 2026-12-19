@@ -27,8 +27,14 @@ use common::{
         oauth::{
             DEVICE_CODE_LEN, USER_CODE_ALPHABET, USER_CODE_LEN,
             client::{RequestOrigin, ResolveContext, ResolveMode, ResolvedClient},
+            is_issued_code,
             scope::OAuthScopes,
             supported_scopes,
+        },
+        passkey::{
+            PASSKEY_TIMEOUT_MS, PasskeyCeremony, PasskeyRp,
+            assertion::PasskeyAssertion,
+            server::{PASSKEY_PROTECTED_REASON, PasskeySignIn},
         },
     },
 };
@@ -162,6 +168,23 @@ pub enum LoginRequest {
         query: String,
         consent: bool,
     },
+    PasskeyOptions,
+    #[serde(rename_all = "camelCase")]
+    AuthCodePasskey {
+        credential: PasskeyAssertion,
+        query: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default)]
+        consent: Option<bool>,
+    },
+    #[serde(rename_all = "camelCase")]
+    AuthDevicePasskey {
+        credential: PasskeyAssertion,
+        code: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default)]
+        consent: Option<bool>,
+    },
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -186,6 +209,13 @@ pub enum LoginResponse {
     },
     Expired,
     Failure,
+    #[serde(rename_all = "camelCase")]
+    PasskeyOptions {
+        challenge: String,
+        rp_id: String,
+        timeout: u64,
+    },
+    PasskeyUnknown,
 }
 
 #[derive(Debug, serde::Serialize, PartialEq, Eq)]
@@ -256,18 +286,12 @@ impl OAuthApiHandler for Server {
         origin: RequestOrigin<'_>,
         body: Vec<u8>,
     ) -> trc::Result<HttpResponse> {
-        // Zero-access fork (upgrade ruling 176, A2): the body carries the
-        // secret and serde's messages can quote values, so only the error's
-        // category and position are reported, as `api/vault.rs` does.
+        // Upgrade ruling 176 (A2): the body carries the secret and serde's
+        // messages can quote values, so only the error's category and
+        // position are reported; upstream v1.2.x does the same.
         let request = serde_json::from_slice::<LoginRequest>(&body).map_err(|err| {
             trc::EventType::Resource(trc::ResourceEvent::BadParameters)
-                .reason(format!(
-                    "{:?} error at line {}, column {}",
-                    err.classify(),
-                    err.line(),
-                    err.column()
-                ))
-                .details("JSON deserialization failed")
+                .from_json_error_redacted(err)
         })?;
 
         let response = match request {
@@ -281,11 +305,25 @@ impl OAuthApiHandler for Server {
                 self.authorize_code(
                     session,
                     origin,
-                    LoginCredentials {
+                    LoginCredentials::Password {
                         account_name,
                         account_secret,
                         mfa_token,
                     },
+                    &query,
+                    consent,
+                )
+                .await?
+            }
+            LoginRequest::AuthCodePasskey {
+                credential,
+                query,
+                consent,
+            } => {
+                self.authorize_code(
+                    session,
+                    origin,
+                    LoginCredentials::Passkey(credential),
                     &query,
                     consent,
                 )
@@ -306,16 +344,47 @@ impl OAuthApiHandler for Server {
                 code,
                 consent,
             } => {
-                approve_device(
-                    self,
+                self.approve_device(
                     session,
-                    account_name,
-                    account_secret,
-                    mfa_token,
+                    &issuer(self, origin),
+                    LoginCredentials::Password {
+                        account_name,
+                        account_secret,
+                        mfa_token,
+                    },
                     &code,
                     consent,
                 )
                 .await?
+            }
+            LoginRequest::AuthDevicePasskey {
+                credential,
+                code,
+                consent,
+            } => {
+                self.approve_device(
+                    session,
+                    &issuer(self, origin),
+                    LoginCredentials::Passkey(credential),
+                    &code,
+                    consent,
+                )
+                .await?
+            }
+            LoginRequest::PasskeyOptions => {
+                let issuer = issuer(self, origin);
+                if let Some(rp) = PasskeyRp::from_issuer(&issuer) {
+                    LoginResponse::PasskeyOptions {
+                        challenge: self
+                            .issue_passkey_challenge(PasskeyCeremony::SignIn)
+                            .await?
+                            .encode(),
+                        rp_id: rp.id.into_owned(),
+                        timeout: PASSKEY_TIMEOUT_MS,
+                    }
+                } else {
+                    LoginResponse::Failure
+                }
             }
         };
 
@@ -404,13 +473,14 @@ impl OAuthApiHandler for Server {
                 credentials.used_basic,
             ));
         };
+        let origin = request_origin(req, session);
         let client = match self
             .resolve_token_client(
                 &client_id,
                 &credentials,
                 &ResolveContext {
                     mode: ResolveMode::Token,
-                    origin: Some(request_origin(req, session)),
+                    origin: Some(origin),
                     remote_ip: session.remote_ip,
                 },
                 OAuthGrantType::DeviceCode,
@@ -486,7 +556,15 @@ impl OAuthApiHandler for Server {
             .await?;
 
         // Build response
-        let base_url = &self.core.network.http.url_https;
+        let setup_origin =
+            if self.registry().is_bootstrap_mode() || self.registry().is_recovery_mode() {
+                resource_origin(self, origin)
+            } else {
+                None
+            };
+        let base_url = setup_origin
+            .as_deref()
+            .unwrap_or(&self.core.network.http.url_https);
         Ok(JsonResponse::new(DeviceAuthResponse {
             verification_uri: format!("{base_url}/device"),
             verification_uri_complete: format!("{base_url}/device/?code={user_code}"),
@@ -619,83 +697,127 @@ async fn authenticate_login(
     session: &HttpSessionData,
     client: &ResolvedClient,
     scopes: OAuthScopes,
-    username: String,
-    secret: String,
-    mfa_token: Option<String>,
+    credentials: LoginCredentials,
+    issuer: &str,
 ) -> trc::Result<Result<LoginAccount, LoginResponse>> {
-    match server
-        .authenticate_with_keys(&AuthRequest {
-            credentials: Credentials::Basic {
-                username,
-                secret,
-                mfa_token,
-            },
-            session_id: session.session_id,
-            remote_ip: session.remote_ip,
-        })
-        .await
-    {
-        Ok((authenticated, za_keys)) => {
-            let access_token = authenticated.access_token;
-            // Mail ruling R36: no code for an impersonated login of a key
-            // account (the authorization-code and device logins both pass here).
-            if server
-                .za_oauth_grant_refused(&access_token, session.session_id)
-                .await?
-            {
+    let (access_token, za_keys) = match credentials {
+        LoginCredentials::Password {
+            account_name,
+            account_secret,
+            mfa_token,
+        } => match server
+            .authenticate_with_keys(&AuthRequest {
+                credentials: Credentials::Basic {
+                    username: account_name,
+                    secret: account_secret,
+                    mfa_token,
+                },
+                session_id: session.session_id,
+                remote_ip: session.remote_ip,
+            })
+            .await
+        {
+            Ok((authenticated, za_keys)) => (authenticated.access_token, za_keys),
+            Err(err) => return login_failure(err, session),
+        },
+        LoginCredentials::Passkey(assertion) => {
+            let Some(rp) = PasskeyRp::from_issuer(issuer) else {
                 return Ok(Err(LoginResponse::Failure));
-            }
-            let account_id = access_token.account_id();
-            if access_token.is_secondary_credential() {
-                trc::event!(
-                    Security(trc::SecurityEvent::Unauthorized),
-                    AccountId = account_id,
-                    SpanId = session.session_id,
-                    Id = access_token.credential_id(),
-                    Reason = "App passwords and API keys cannot be used for OAuth sign-in.",
-                );
-                return Ok(Err(LoginResponse::Failure));
-            }
-            if access_token.is_main_credential_expired()
-                && !client.granted_scopes(scopes).allows_expired_credential()
-            {
-                trc::event!(
-                    Auth(trc::AuthEvent::CredentialExpired),
-                    AccountId = account_id,
-                    SpanId = session.session_id,
-                    Reason = "Main credential expired, refusing sign-in to third-party client.",
-                );
-                return Ok(Err(LoginResponse::Expired));
-            }
-
-            Ok(Ok(LoginAccount {
-                account_id,
-                // SPDX-SnippetBegin
-                // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
-                // SPDX-License-Identifier: LicenseRef-SEL
-                #[cfg(feature = "enterprise")]
-                tenant_id: access_token.tenant_id(),
-                // SPDX-SnippetEnd
-                credential_version: access_token.credential_version(),
-                za_keys,
-            }))
-        }
-        Err(err) => {
-            let response = match *err.as_ref() {
-                trc::EventType::Auth(trc::AuthEvent::MfaRequired) => LoginResponse::MfaRequired,
-                trc::EventType::Auth(_) | trc::EventType::Security(_) => LoginResponse::Failure,
-                _ => return Err(err),
             };
-            trc::error!(err.span_id(session.session_id));
-            Ok(Err(response))
+            match server
+                .authenticate_passkey(&assertion, &rp, session.remote_ip, session.session_id)
+                .await
+            {
+                Ok(PasskeySignIn::Authenticated(access_token)) => {
+                    let account_id = access_token.account_id();
+                    #[cfg(feature = "test_mode")]
+                    common::za::passkey_login_pause_point(account_id).await;
+                    // The passkey verifier refuses protected accounts itself;
+                    // this recheck covers an account that became protected
+                    // after that check and before the login completes.
+                    if server.za_is_protected_account(account_id).await? {
+                        trc::event!(
+                            Auth(trc::AuthEvent::Failed),
+                            AccountId = account_id,
+                            SpanId = session.session_id,
+                            Reason = PASSKEY_PROTECTED_REASON,
+                        );
+                        return Ok(Err(LoginResponse::Failure));
+                    }
+                    (access_token, None)
+                }
+                Ok(PasskeySignIn::UnknownCredential) => {
+                    return Ok(Err(LoginResponse::PasskeyUnknown));
+                }
+                Err(err) => return login_failure(err, session),
+            }
         }
+    };
+
+    // Mail ruling R36: neither browser nor device approval can issue a code
+    // for an impersonated login to a key account.
+    if server
+        .za_oauth_grant_refused(&access_token, session.session_id)
+        .await?
+    {
+        return Ok(Err(LoginResponse::Failure));
     }
+    let account_id = access_token.account_id();
+    if access_token.is_secondary_credential() {
+        trc::event!(
+            Security(trc::SecurityEvent::Unauthorized),
+            AccountId = account_id,
+            SpanId = session.session_id,
+            Id = access_token.credential_id(),
+            Reason = "App passwords and API keys cannot be used for OAuth sign-in.",
+        );
+        return Ok(Err(LoginResponse::Failure));
+    }
+    if access_token.is_main_credential_expired()
+        && !client.granted_scopes(scopes).allows_expired_credential()
+    {
+        trc::event!(
+            Auth(trc::AuthEvent::CredentialExpired),
+            AccountId = account_id,
+            SpanId = session.session_id,
+            Reason = "Main credential expired, refusing sign-in to third-party client.",
+        );
+        return Ok(Err(LoginResponse::Expired));
+    }
+
+    Ok(Ok(LoginAccount {
+        account_id,
+        // SPDX-SnippetBegin
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+        // SPDX-License-Identifier: LicenseRef-SEL
+        #[cfg(feature = "enterprise")]
+        tenant_id: access_token.tenant_id(),
+        // SPDX-SnippetEnd
+        credential_version: access_token.credential_version(),
+        za_keys,
+    }))
 }
 
-struct LoginCredentials {
-    account_name: String,
-    account_secret: String,
-    mfa_token: Option<String>,
+fn login_failure(
+    err: trc::Error,
+    session: &HttpSessionData,
+) -> trc::Result<Result<LoginAccount, LoginResponse>> {
+    let response = match *err.as_ref() {
+        trc::EventType::Auth(trc::AuthEvent::MfaRequired) => LoginResponse::MfaRequired,
+        trc::EventType::Auth(_) | trc::EventType::Security(_) => LoginResponse::Failure,
+        _ => return Err(err),
+    };
+    trc::error!(err.span_id(session.session_id));
+    Ok(Err(response))
+}
+
+enum LoginCredentials {
+    Password {
+        account_name: String,
+        account_secret: String,
+        mfa_token: Option<String>,
+    },
+    Passkey(PasskeyAssertion),
 }
 
 trait ConsentHandler: Sync + Send {
@@ -746,6 +868,14 @@ trait ConsentHandler: Sync + Send {
         credential_version: u64,
         issuer: &str,
         za_keys: Option<&SessionKeys>,
+    ) -> impl Future<Output = trc::Result<LoginResponse>> + Send;
+    fn approve_device(
+        &self,
+        session: &HttpSessionData,
+        issuer: &str,
+        credentials: LoginCredentials,
+        code: &str,
+        consent: Option<bool>,
     ) -> impl Future<Output = trc::Result<LoginResponse>> + Send;
 }
 
@@ -800,9 +930,8 @@ impl ConsentHandler for Server {
             session,
             &authorization.client,
             OAuthScopes::parse(authorization.scope.as_deref().unwrap_or_default()),
-            credentials.account_name,
-            credentials.account_secret,
-            credentials.mfa_token,
+            credentials,
+            &issuer,
         )
         .await?
         {
@@ -951,7 +1080,7 @@ impl ConsentHandler for Server {
         token: &str,
         query: &str,
     ) -> trc::Result<Option<(u32, u64)>> {
-        if token.len() != DEVICE_CODE_LEN || !token.bytes().all(|ch| ch.is_ascii_alphanumeric()) {
+        if !is_issued_code(token) {
             return Ok(None);
         }
         let key = KeyValue::<()>::build_key(KV_OAUTH, token.as_bytes());
@@ -1004,6 +1133,127 @@ impl ConsentHandler for Server {
         })
         .await
     }
+
+    async fn approve_device(
+        &self,
+        session: &HttpSessionData,
+        issuer: &str,
+        credentials: LoginCredentials,
+        code: &str,
+        consent: Option<bool>,
+    ) -> trc::Result<LoginResponse> {
+        let Some(consent) = consent.filter(|_| is_user_code(code)) else {
+            return Ok(LoginResponse::Failure);
+        };
+        let Some(stored) = self
+            .in_memory_store()
+            .key_get::<Archive<ArchiveBytes>>(KeyValue::<()>::build_key(KV_OAUTH, code.as_bytes()))
+            .await?
+        else {
+            return Ok(LoginResponse::Failure);
+        };
+        let oauth = stored
+            .unarchive::<OAuthCode>()
+            .caused_by(trc::location!())?;
+        if oauth.status != OAuthStatus::Pending {
+            return Ok(LoginResponse::Failure);
+        }
+
+        let denied = || {
+            (
+                OAuthStatus::Denied,
+                u32::MAX,
+                0,
+                self.core.oauth.oauth_expiry_user_code,
+                LoginResponse::Denied,
+            )
+        };
+        let (status, account_id, credential_version, expiry, response) = if consent {
+            match self
+                .resolve_oauth_client(
+                    oauth.client_id.as_str(),
+                    &ResolveContext {
+                        mode: ResolveMode::Token,
+                        origin: None,
+                        remote_ip: session.remote_ip,
+                    },
+                )
+                .await?
+            {
+                Ok(client) => match authenticate_login(
+                    self,
+                    session,
+                    &client,
+                    OAuthScopes::parse(oauth.scope.as_ref().map_or("", |scope| scope.as_str())),
+                    credentials,
+                    issuer,
+                )
+                .await?
+                {
+                    // SPDX-SnippetBegin
+                    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                    // SPDX-License-Identifier: LicenseRef-SEL
+                    #[cfg(feature = "enterprise")]
+                    Ok(login) if !client.allows_tenant(login.tenant_id) => denied(),
+                    // SPDX-SnippetEnd
+                    Ok(login) => {
+                        // D9: a device grant never receives the password step's keys.
+                        drop(login.za_keys);
+                        (
+                            OAuthStatus::Authorized,
+                            login.account_id,
+                            login.credential_version,
+                            self.core.oauth.oauth_expiry_auth_code,
+                            LoginResponse::Verified,
+                        )
+                    }
+                    Err(LoginResponse::Expired) => {
+                        let (status, account_id, credential_version, expiry, _) = denied();
+                        (
+                            status,
+                            account_id,
+                            credential_version,
+                            expiry,
+                            LoginResponse::Expired,
+                        )
+                    }
+                    Err(response) => return Ok(response),
+                },
+                Err(_) => denied(),
+            }
+        } else {
+            denied()
+        };
+
+        let value = Archiver::new(OAuthCode {
+            status,
+            account_id,
+            credential_version,
+            client_id: oauth.client_id.to_string(),
+            nonce: oauth.nonce.as_ref().map(|nonce| nonce.to_string()),
+            params: String::new(),
+            code_challenge: PkceCodeChallenge::None,
+            scope: oauth.scope.as_ref().map(|scope| scope.to_string()),
+        })
+        .untrusted()
+        .serialize()
+        .caused_by(trc::location!())?;
+
+        if !self
+            .in_memory_store()
+            .key_delete(KeyValue::<()>::build_key(KV_OAUTH, code.as_bytes()))
+            .await?
+        {
+            return Ok(LoginResponse::Failure);
+        }
+        self.in_memory_store()
+            .key_set(
+                KeyValue::with_prefix(KV_OAUTH, oauth.params.as_bytes(), value).expires(expiry),
+            )
+            .await?;
+
+        Ok(response)
+    }
 }
 
 /// A consent token and an authorization code both store their hand-off first
@@ -1044,128 +1294,6 @@ async fn issue_login_entry(
         let _ = server.za_handoff_delete(key_id).await;
     }
     stored?;
-    Ok(response)
-}
-
-async fn approve_device(
-    server: &Server,
-    session: &HttpSessionData,
-    account_name: String,
-    account_secret: String,
-    mfa_token: Option<String>,
-    code: &str,
-    consent: Option<bool>,
-) -> trc::Result<LoginResponse> {
-    let Some(consent) = consent.filter(|_| is_user_code(code)) else {
-        return Ok(LoginResponse::Failure);
-    };
-    let Some(stored) = server
-        .in_memory_store()
-        .key_get::<Archive<ArchiveBytes>>(KeyValue::<()>::build_key(KV_OAUTH, code.as_bytes()))
-        .await?
-    else {
-        return Ok(LoginResponse::Failure);
-    };
-    let oauth = stored
-        .unarchive::<OAuthCode>()
-        .caused_by(trc::location!())?;
-    if oauth.status != OAuthStatus::Pending {
-        return Ok(LoginResponse::Failure);
-    }
-
-    let denied = || {
-        (
-            OAuthStatus::Denied,
-            u32::MAX,
-            0,
-            server.core.oauth.oauth_expiry_user_code,
-            LoginResponse::Denied,
-        )
-    };
-    let (status, account_id, credential_version, expiry, response) = if consent {
-        match server
-            .resolve_oauth_client(
-                oauth.client_id.as_str(),
-                &ResolveContext {
-                    mode: ResolveMode::Token,
-                    origin: None,
-                    remote_ip: session.remote_ip,
-                },
-            )
-            .await?
-        {
-            Ok(client) => match authenticate_login(
-                server,
-                session,
-                &client,
-                OAuthScopes::parse(oauth.scope.as_ref().map_or("", |scope| scope.as_str())),
-                account_name,
-                account_secret,
-                mfa_token,
-            )
-            .await?
-            {
-                // SPDX-SnippetBegin
-                // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
-                // SPDX-License-Identifier: LicenseRef-SEL
-                #[cfg(feature = "enterprise")]
-                Ok(login) if !client.allows_tenant(login.tenant_id) => denied(),
-                // SPDX-SnippetEnd
-                Ok(login) => {
-                    // D9: a device grant never receives the password step's keys.
-                    drop(login.za_keys);
-                    (
-                        OAuthStatus::Authorized,
-                        login.account_id,
-                        login.credential_version,
-                        server.core.oauth.oauth_expiry_auth_code,
-                        LoginResponse::Verified,
-                    )
-                }
-                Err(LoginResponse::Expired) => {
-                    let (status, account_id, credential_version, expiry, _) = denied();
-                    (
-                        status,
-                        account_id,
-                        credential_version,
-                        expiry,
-                        LoginResponse::Expired,
-                    )
-                }
-                Err(response) => return Ok(response),
-            },
-            Err(_) => denied(),
-        }
-    } else {
-        denied()
-    };
-
-    let value = Archiver::new(OAuthCode {
-        status,
-        account_id,
-        credential_version,
-        client_id: oauth.client_id.to_string(),
-        nonce: oauth.nonce.as_ref().map(|nonce| nonce.to_string()),
-        params: String::new(),
-        code_challenge: PkceCodeChallenge::None,
-        scope: oauth.scope.as_ref().map(|scope| scope.to_string()),
-    })
-    .untrusted()
-    .serialize()
-    .caused_by(trc::location!())?;
-
-    if !server
-        .in_memory_store()
-        .key_delete(KeyValue::<()>::build_key(KV_OAUTH, code.as_bytes()))
-        .await?
-    {
-        return Ok(LoginResponse::Failure);
-    }
-    server
-        .in_memory_store()
-        .key_set(KeyValue::with_prefix(KV_OAUTH, oauth.params.as_bytes(), value).expires(expiry))
-        .await?;
-
     Ok(response)
 }
 

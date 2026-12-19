@@ -10,16 +10,21 @@
 
 use super::{
     STRONG,
-    fanout::{KEY1_CAL, MKCALENDAR, NO_REPLY, Party, START_A, invite, uid_copies},
+    dav_seal::resource_id,
+    fanout::{CONTENT_TYPE, KEY1_CAL, MKCALENDAR, NO_REPLY, Party, START_A, invite, uid_copies},
 };
 use crate::utils::{
     http::HttpRequest,
     server::TestServer,
-    za::{HookParked, inbox_ids, new_inbox_items, plant_sealed_event, za_uid_leases},
+    za::{HookParked, inbox_ids, new_inbox_items, plant_sealed_event, za_uid_leases, za_unlock},
 };
-use common::za::{lease::ZaUidLease, test_hooks};
+use common::{
+    auth::AccessToken,
+    za::{lease::ZaUidLease, test_hooks},
+};
+use dav::common::create::za_test_conditional_event_create;
 use groupware::calendar::seal::TokenPairs;
-use hyper::Method;
+use hyper::{Method, StatusCode};
 use std::{future::Future, time::Duration};
 
 /// A PUT with its own client and a 5-second timeout; resolves to the status.
@@ -380,6 +385,100 @@ pub async fn test(test: &mut TestServer) {
         .await
         .with_status(hyper::StatusCode::NO_CONTENT);
 
+    // (f) A protected DAV create reserves its UID and path before fan-out.
+    // A second create of another UID at that path gets a temporary failure.
+    let name = "fo-path.ics";
+    let path = format!("{KEY1_CAL}{name}");
+    let other_path = format!("{KEY1_CAL}fo-other-path.ics");
+    let uid = "za-lease-path";
+    let other_uid = "za-lease-other-path";
+    let other_event = invite(other_uid, START_A, &[]);
+    let create_only = [CONTENT_TYPE, ("if-none-match", "*")];
+    let parked = HookParked::start(
+        key2.id,
+        test_hooks::set_fan_out_pause,
+        put(
+            key1.name,
+            STRONG,
+            path.clone(),
+            invite(uid, START_A, &["key2@example.com"]),
+        ),
+    )
+    .await;
+    assert_eq!(
+        za_uid_leases(test).await,
+        2,
+        "the create should hold its UID lease and DAV path reservation during fan-out"
+    );
+    let contested = put(key1.name, STRONG, path.clone(), other_event.clone()).await;
+    let original_status = parked.finish().await;
+    assert_eq!(
+        contested,
+        StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+        "a competing create acquired the held path"
+    );
+    assert_eq!(original_status, StatusCode::CREATED.as_u16());
+    assert_eq!(za_uid_leases(test).await, 0, "a create left a reservation");
+
+    let original = key1
+        .client
+        .request("GET", &path, "")
+        .await
+        .with_status(StatusCode::OK);
+    assert!(
+        original
+            .body
+            .as_ref()
+            .unwrap()
+            .contains(&format!("UID:{uid}"))
+    );
+    let calendar_id = resource_id(test, key1.id, "default").await;
+    let owner = AccessToken::new_maybe_invalid(test.server.access_token(key1.id).await.unwrap())
+        .with_session_keys(za_unlock(test, key1.id, STRONG).await);
+    assert_eq!(
+        za_test_conditional_event_create(&test.server, &owner, calendar_id, name).await,
+        Err(StatusCode::PRECONDITION_FAILED),
+        "the protected create admission accepted an occupied path"
+    );
+    assert_eq!(
+        za_uid_leases(test).await,
+        0,
+        "conditional admission left a path reservation"
+    );
+
+    key1.client
+        .request_with_headers("PUT", &path, create_only, other_event.clone())
+        .await
+        .with_status(StatusCode::PRECONDITION_FAILED);
+    let saved = key1
+        .client
+        .request("GET", &path, "")
+        .await
+        .with_status(StatusCode::OK);
+    assert_eq!(saved.etag(), original.etag());
+    assert_eq!(saved.body.unwrap(), original.body.unwrap());
+    assert_eq!(uid_copies(test, key1.id, uid).await, 1);
+    assert_eq!(uid_copies(test, key1.id, other_uid).await, 0);
+
+    key1.client
+        .request_with_headers("PUT", &other_path, create_only, other_event)
+        .await
+        .with_status(StatusCode::CREATED);
+    let other = key1
+        .client
+        .request("GET", &other_path, "")
+        .await
+        .with_status(StatusCode::OK)
+        .body
+        .unwrap();
+    assert!(other.contains(&format!("UID:{other_uid}")));
+    assert_eq!(uid_copies(test, key1.id, other_uid).await, 1);
+    assert_eq!(
+        za_uid_leases(test).await,
+        0,
+        "the distinct conditional create left a reservation"
+    );
+
     // Cleanup.
     for name in [
         "fo-stale-drained",
@@ -387,6 +486,8 @@ pub async fn test(test: &mut TestServer) {
         "fo-commit-other",
         "fo-race-a",
         "fo-busy",
+        "fo-path",
+        "fo-other-path",
     ] {
         key1.client
             .request_with_headers("DELETE", &format!("{KEY1_CAL}{name}.ics"), [NO_REPLY], "")

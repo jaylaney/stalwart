@@ -1571,9 +1571,13 @@ async fn group_member_stale_token(
 }
 
 /// Ruling R33: the owner's IMAP session opened while its account was plain
-/// holds no keys (the login derived none). Once the account is provisioned
-/// it still reads flags, its NOOP reports another session's flag change,
-/// and content FETCH and thread-valued requests answer `NO [NOPERM]`.
+/// holds no keys (the login derived none). At 1.0 it stayed open keyless
+/// after provisioning (reading flags, refused content and thread-valued
+/// requests). v1.2.3 checks each IMAP command's access and ends a session
+/// whose credential changed, for every account, and provisioning changes
+/// the account's credential (its binding, release 6 D19): the stale
+/// session's next command now ends it with `BYE`. The keyed session opened
+/// after provisioning serves the mapped identities.
 async fn owner_stale_keyless_session(test: &mut TestServer, admin: &Account) -> Account {
     println!("owner_stale_keyless_session");
     let mut owner = admin
@@ -1606,40 +1610,15 @@ async fn owner_stale_keyless_session(test: &mut TestServer, admin: &Account) -> 
         (mapped.to_string(), thread.to_string())
     );
 
-    // The stale socket remains selected and keyless after the keyed
-    // socket has proved this reply's non-singleton wire identity.
-    for command in [
-        "UID FETCH 2 (OBJECTID)".to_string(),
-        format!("UID SEARCH EMAILID {singleton}"),
-        format!("UID SEARCH EMAILID {}", Id::from_parts(root_id, u32::MAX)),
-        format!("UID SEARCH OR EMAILID {mapped} NOT THREADID {thread}"),
-        format!("UID SORT (ARRIVAL) UTF-8 THREADID {thread}"),
-        format!("UID THREAD REFERENCES UTF-8 EMAILID {mapped}"),
-        "UID THREAD REFERENCES UTF-8 ALL".to_string(),
-    ] {
-        imap.send(&command).await;
-        let lines = imap
-            .assert_read(Type::Tagged, ResponseType::No)
-            .await
-            .assert_response_code("NOPERM")
-            .assert_contains(ZA_MAIL_KEYLESS);
-        assert!(
-            lines.iter().all(|line| {
-                !line.contains("EMAILID ")
-                    && !line.contains("THREADID ")
-                    && !["* SEARCH", "* ESEARCH", "* SORT", "* THREAD"]
-                        .iter()
-                        .any(|prefix| line.starts_with(prefix))
-            }),
-            "{command}: {lines:?}"
-        );
-    }
-    imap.send(&format!("UID SEARCH OR EMAILID {mapped} BODY absent"))
-        .await;
-    imap.assert_read(Type::Tagged, ResponseType::No)
-        .await
-        .assert_response_code("CANNOT")
-        .assert_contains(common::za::ZA_MAIL_SEARCH_REFUSED);
+    // The stale socket's next command ends its session.
+    imap.send("UID FETCH 2 (OBJECTID)").await;
+    let bye = imap.read(Type::Untagged).await;
+    assert!(
+        bye.last()
+            .is_some_and(|line| line.starts_with("* BYE Account access changed")),
+        "{bye:?}"
+    );
+    imap.assert_disconnect().await;
 
     tokio::time::timeout(Duration::from_secs(5), async {
         keyed.send(&format!("UID SEARCH EMAILID {mapped}")).await;
@@ -1686,30 +1665,6 @@ async fn owner_stale_keyless_session(test: &mut TestServer, admin: &Account) -> 
     .await
     .expect("mapped identity commands must complete");
 
-    imap.send("NOOP").await;
-    imap.assert_read(Type::Tagged, ResponseType::Ok)
-        .await
-        .assert_contains("\\Flagged");
-    imap.send("FETCH 1 (FLAGS)").await;
-    imap.assert_read(Type::Tagged, ResponseType::Ok)
-        .await
-        .assert_contains("\\Flagged");
-    assert_imap_refused(&mut imap, "FETCH 1 (BODY[])").await;
-
-    imap.send(&format!("UID SORT (CC) UTF-8 THREADID {thread}"))
-        .await;
-    imap.assert_read(Type::Tagged, ResponseType::No)
-        .await
-        .assert_contains("Sorting by CC is not supported.");
-
-    imap.send("UID SEARCH ALL").await;
-    imap.assert_read(Type::Tagged, ResponseType::Ok)
-        .await
-        .assert_equals("* SEARCH 1 2");
-    imap.send("UID SORT (ARRIVAL) UTF-8 ALL").await;
-    let sorted = imap.assert_read(Type::Tagged, ResponseType::Ok).await;
-    assert_eq!(imap_matched_uids(&sorted, "* SORT"), [1, 2]);
-    imap.send_ok("LOGOUT").await;
     owner
 }
 
@@ -1835,10 +1790,12 @@ async fn master_user_login_is_foreign(admin: &Account, key: &Account, plain: &Ac
 }
 
 /// Ruling R35: an IMAP master-user session opened while the account was
-/// plain is not the owner's once the account is provisioned: STORE and a
-/// flag FETCH answer `NO [NOPERM]`, its NOOP completes without an update of
-/// the owner's flag change, and DELETE, RENAME, CREATE and SUBSCRIBE on the
-/// account's mailbox names answer `NO [NOPERM]` and change nothing.
+/// plain is not the owner's once the account is provisioned. At 1.0 it
+/// stayed open and was refused (`NO [NOPERM]`) on STORE, a flag FETCH and
+/// the by-name mailbox writes. v1.2.3 ends a session whose account's
+/// credential changed, and provisioning changes it (release 6 D19): the
+/// stale session's next command now ends it with `BYE`, and the owner's
+/// keyed session finds its mailboxes and subscriptions unchanged.
 /// Returns the provisioned account.
 async fn impersonated_session_is_foreign(test: &mut TestServer, admin: &Account) -> Account {
     println!("impersonated_session_is_foreign");
@@ -1851,7 +1808,6 @@ async fn impersonated_session_is_foreign(test: &mut TestServer, admin: &Account)
             user_permissions(),
         )
         .await;
-    let account_id = account.id().document_id();
     let mut imap = ImapConnection::connect(b"_i ").await;
     imap.authenticate(&format!("{IMPERSONATED}%{}", admin.name()), admin.secret())
         .await;
@@ -1873,22 +1829,14 @@ async fn impersonated_session_is_foreign(test: &mut TestServer, admin: &Account)
     keyed.send(r#"LSUB "" "*""#).await;
     let subscribed = keyed.assert_read(Type::Tagged, ResponseType::Ok).await;
 
-    let traced = Traced::start(&[EventType::Security(SecurityEvent::Unauthorized)]);
-    assert_imap_refused(&mut imap, "STORE 1 +FLAGS (\\Seen)").await;
-    assert_imap_refused(&mut imap, "FETCH 1 (FLAGS)").await;
-    imap.send("NOOP").await;
-    let lines = imap.assert_read(Type::Tagged, ResponseType::Ok).await;
-    assert_eq!(lines.len(), 1, "an update after NOOP: {lines:?}");
-    // Review New 2: the by-name writes on the account's mailboxes.
-    for command in [
-        "DELETE \"gates folder\"",
-        "RENAME \"gates folder\" \"gates renamed\"",
-        "CREATE \"gates new\"",
-        "SUBSCRIBE \"gates folder\"",
-    ] {
-        assert_imap_refused(&mut imap, command).await;
-    }
-    imap.send_ok("LOGOUT").await;
+    imap.send("STORE 1 +FLAGS (\\Seen)").await;
+    let bye = imap.read(Type::Untagged).await;
+    assert!(
+        bye.last()
+            .is_some_and(|line| line.starts_with("* BYE Account access changed")),
+        "{bye:?}"
+    );
+    imap.assert_disconnect().await;
     keyed.send(r#"LIST "" "*""#).await;
     let listed = keyed.assert_read(Type::Tagged, ResponseType::Ok).await;
     assert!(
@@ -1896,27 +1844,15 @@ async fn impersonated_session_is_foreign(test: &mut TestServer, admin: &Account)
             && !listed
                 .iter()
                 .any(|line| line.contains("gates renamed") || line.contains("gates new")),
-        "a refused write changed the mailboxes: {listed:?}"
+        "the ended session changed the mailboxes: {listed:?}"
     );
     keyed.send(r#"LSUB "" "*""#).await;
     assert_eq!(
         keyed.assert_read(Type::Tagged, ResponseType::Ok).await,
         subscribed,
-        "a refused write changed the subscriptions"
+        "the ended session changed the subscriptions"
     );
     keyed.send_ok("LOGOUT").await;
-    let refused = traced
-        .finish()
-        .await
-        .into_iter()
-        .filter(|e| e.details == KEYLESS_REFUSED)
-        .map(|e| e.account_id)
-        .collect::<Vec<_>>();
-    assert_eq!(
-        refused,
-        vec![Some(u64::from(account_id)); 6],
-        "the refusals"
-    );
     account
 }
 

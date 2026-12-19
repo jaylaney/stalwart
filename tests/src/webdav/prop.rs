@@ -401,8 +401,6 @@ pub async fn test(test: &TestServer, assisted_discovery: bool) {
                             CalDavProperty::SupportedCalendarComponentSet,
                         ))
                         .with_values([
-                            "A:comp.[name]:VAVAILABILITY",
-                            "A:comp.[name]:AVAILABLE",
                             "A:comp.[name]:VRESOURCE",
                             "A:comp.[name]:VTODO",
                             "A:comp.[name]:DAYLIGHT",

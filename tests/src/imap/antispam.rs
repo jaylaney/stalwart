@@ -36,7 +36,10 @@ pub async fn test(test: &TestServer) {
     assert_eq!(admin.spam_training_samples().await, vec![]);
 
     // Train the classifier via APPEND
-    imap.append("INBOX", HAM[0]).await;
+    // v1.2.0 trains the classifier from an IMAP APPEND only into Junk or with
+    // $Junk or $NotJunk (`crates/imap/src/op/append.rs`), so ham is appended
+    // to INBOX with $NotJunk.
+    imap.append_with_flags("INBOX", "$NotJunk", HAM[0]).await;
     imap.append("Junk Mail", SPAM[0]).await;
     let samples = account.spam_training_samples().await;
     assert_eq!(samples.iter().filter(|x| !x.1.is_spam).count(), 1);
@@ -54,7 +57,7 @@ pub async fn test(test: &TestServer) {
 
     // Add the remaining messages via APPEND
     for message in HAM.iter().skip(1) {
-        imap.append("INBOX", message).await;
+        imap.append_with_flags("INBOX", "$NotJunk", message).await;
     }
     for message in SPAM.iter().skip(3) {
         imap.append("Junk Mail", message).await;

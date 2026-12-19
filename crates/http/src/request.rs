@@ -24,6 +24,7 @@ use crate::{
         },
     },
     form::FormHandler,
+    is_exchange_enabled,
     stream::InFlightStream,
 };
 use common::{
@@ -42,10 +43,16 @@ use common::{
 };
 use compact_str::{CompactString, ToCompactString};
 use dav::{DavMethod, request::DavRequestHandler};
+#[cfg(feature = "exchange")]
+use exchange::{
+    ExchangeRequestHandler,
+    request::{AUTODISCOVER_CAPABILITY_HEADERS, AutodiscoverDocument},
+};
 use groupware::DavResourceName;
 use http_proto::{
     DownloadResponse, HttpContext, HttpRequest, HttpResponse, HttpResponseBody, HttpSessionData,
     JsonProblemResponse, ToHttpResponse, form_urlencoded,
+    range::ByteRange,
     request::{fetch_body, fetch_body_untraced, traced_url},
 };
 use hyper::{
@@ -53,7 +60,7 @@ use hyper::{
     body::{self, Body},
     header::{
         self, CONNECTION, CONTENT_ENCODING, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST,
-        HeaderValue, X_FRAME_OPTIONS,
+        HeaderValue, IF_RANGE, RANGE, X_FRAME_OPTIONS,
     },
     server::conn::http1,
     service::service_fn,
@@ -67,7 +74,10 @@ use jmap::{
         request::RequestHandler,
         session::{SessionHandler, allowed_capabilities},
     },
-    blob::{download::BlobDownload, upload::BlobUpload},
+    blob::{
+        download::{BlobDownload, RangedContents},
+        upload::BlobUpload,
+    },
     websocket::upgrade::WebSocketUpgrade,
 };
 use jmap_proto::{
@@ -124,6 +134,12 @@ pub trait ParseHttp: Sync + Send {
         req: HttpRequest,
         session: HttpSessionData,
     ) -> impl Future<Output = trc::Result<HttpResponse>> + Send;
+
+    fn ban_scanned_path(
+        &self,
+        req: &HttpRequest,
+        session: &HttpSessionData,
+    ) -> impl Future<Output = trc::Result<bool>> + Send;
 }
 
 impl ParseHttp for Server {
@@ -179,16 +195,15 @@ impl ParseHttp for Server {
                         // Spec section 10, "Traces": a key account's request
                         // and response bodies are never traced.
                         let untraced = za_jmap_untraced(self, access_token.account_id()).await;
-                        let max_size = if !access_token.has_permission(Permission::UnlimitedUploads)
-                        {
-                            self.core.jmap.upload_max_size
-                        } else {
-                            0
-                        };
                         let bytes = if untraced {
-                            fetch_body_untraced(&mut req, max_size).await
+                            fetch_body_untraced(&mut req, self.core.jmap.request_max_size).await
                         } else {
-                            fetch_body(&mut req, max_size, session.session_id).await
+                            fetch_body(
+                                &mut req,
+                                self.core.jmap.request_max_size,
+                                session.session_id,
+                            )
+                            .await
                         }
                         .ok_or_else(|| trc::LimitEvent::SizeRequest.into_err())?;
 
@@ -199,16 +214,21 @@ impl ParseHttp for Server {
                         ) {
                             Ok(request) => request,
                             // Spec section 10, "Traces": the parser's details
-                            // and reason can echo the body.
-                            Err(err)
-                                if untraced
-                                    && err.matches(trc::EventType::Jmap(
-                                        trc::JmapEvent::NotRequest,
-                                    )) =>
-                            {
-                                return Err(trc::JmapEvent::NotRequest
-                                    .into_err()
-                                    .reason("invalid JMAP request"));
+                            // and reason can echo the body (v1.2.x adds
+                            // `NotJson` with the same excerpt, and
+                            // `UnknownCapability` with the requested name).
+                            Err(err) if untraced => {
+                                let event = [
+                                    trc::JmapEvent::NotRequest,
+                                    trc::JmapEvent::NotJson,
+                                    trc::JmapEvent::UnknownCapability,
+                                ]
+                                .into_iter()
+                                .find(|event| err.matches(trc::EventType::Jmap(*event)));
+                                return Err(match event {
+                                    Some(event) => event.into_err().reason("invalid JMAP request"),
+                                    None => err,
+                                });
                             }
                             Err(err) => return Err(err),
                         };
@@ -240,34 +260,75 @@ impl ParseHttp for Server {
                             path.next().and_then(BlobId::from_base32),
                             path.next(),
                         ) {
+                            let etag = format!("\"{blob_id}\"");
+                            let headers = req.headers();
+                            let range = headers
+                                .get(RANGE)
+                                .filter(|_| {
+                                    headers.get(IF_RANGE).is_none_or(|if_range| {
+                                        if_range.as_bytes() == etag.as_bytes()
+                                    })
+                                })
+                                .and_then(|value| value.to_str().ok())
+                                .and_then(ByteRange::parse);
+
                             // Ruling R30: the keyless refusal answers 403.
-                            let contents = match self.blob_contents(&blob_id, &access_token).await {
-                                Err(err) if za_is_keyless_refusal(&err) => {
-                                    return Ok(za_keyless_response());
-                                }
-                                contents => contents?,
-                            };
-                            return match contents {
-                                Some(contents) => {
-                                    let (prefix, blob) = contents.into_http_parts()?;
-                                    Ok(DownloadResponse {
-                                        filename: name.to_string(),
-                                        content_type: req
-                                            .uri()
-                                            .query()
-                                            .and_then(|q| {
-                                                form_urlencoded::parse(q.as_bytes())
-                                                    .find(|(k, _)| k == "accept")
-                                                    .map(|(_, v)| v.into_owned())
-                                            })
-                                            .unwrap_or("application/octet-stream".to_string()),
-                                        prefix,
-                                        blob,
+                            let (prefix, blob, range) = match range {
+                                None => match za_keyless_or(
+                                    self.blob_contents(&blob_id, &access_token).await,
+                                )? {
+                                    Err(response) => return Ok(response),
+                                    Ok(Some(contents)) => {
+                                        let (prefix, blob) = contents.into_http_parts()?;
+                                        (prefix, blob, None)
                                     }
-                                    .into_http_response())
-                                }
-                                None => Err(trc::ResourceEvent::NotFound.into_err()),
+                                    Ok(None) => {
+                                        return Err(trc::ResourceEvent::NotFound.into_err());
+                                    }
+                                },
+                                Some(range) => match za_keyless_or(
+                                    self.blob_contents_range(&blob_id, &access_token, range)
+                                        .await,
+                                )? {
+                                    Err(response) => return Ok(response),
+                                    Ok(Some(RangedContents::Partial {
+                                        prefix,
+                                        body,
+                                        range,
+                                    })) => (prefix, body, Some(range)),
+                                    Ok(Some(RangedContents::Unsatisfiable { total })) => {
+                                        return Ok(HttpResponse::new(
+                                            StatusCode::RANGE_NOT_SATISFIABLE,
+                                        )
+                                        .with_accept_ranges()
+                                        .with_etag(etag)
+                                        .with_content_range(format!("bytes */{total}")));
+                                    }
+                                    Ok(None) => {
+                                        return Err(trc::ResourceEvent::NotFound.into_err());
+                                    }
+                                },
                             };
+
+                            let content_type = req
+                                .uri()
+                                .query()
+                                .and_then(|q| {
+                                    form_urlencoded::parse(q.as_bytes())
+                                        .find(|(k, _)| k == "accept")
+                                        .map(|(_, v)| v.into_owned())
+                                })
+                                .unwrap_or("application/octet-stream".to_string());
+
+                            return Ok(DownloadResponse {
+                                filename: name.to_string(),
+                                content_type,
+                                etag,
+                                prefix,
+                                blob,
+                                range,
+                            }
+                            .into_http_response());
                         }
                     }
                     ("upload", &Method::POST) => {
@@ -356,14 +417,20 @@ impl ParseHttp for Server {
                         let HttpAuthenticated {
                             in_flight: _in_flight,
                             access_token,
-                            ..
+                            epoch,
                         } = self.authenticate_headers(&req, &session).await?;
                         let access_token =
                             access_token.assert_allows_oauth_scopes(OAuthScopes::INTEROPERABLE)?;
 
-                        // A stream outlives the key residency bound (spec 5).
+                        // A stream outlives the key residency bound (spec 5);
+                        // admitted from its verifying credential (Task 5), its
+                        // renewed OAuth scope checked again (fix wave, R13).
+                        let access_token = self
+                            .za_stream_admit(access_token.without_session_keys(), session.remote_ip)
+                            .await?
+                            .assert_allows_oauth_scopes(OAuthScopes::INTEROPERABLE)?;
                         return self
-                            .handle_event_source(req, access_token.without_session_keys())
+                            .handle_event_source(req, access_token, epoch, session.remote_ip)
                             .await;
                     }
                     ("ws", &Method::GET) => {
@@ -376,14 +443,15 @@ impl ParseHttp for Server {
                         let access_token =
                             access_token.assert_allows_oauth_scopes(OAuthScopes::INTEROPERABLE)?;
 
-                        // A WebSocket outlives the key residency bound (spec 5).
+                        // A WebSocket outlives the key residency bound (spec 5);
+                        // admitted from its verifying credential (Task 5), its
+                        // renewed OAuth scope checked again (fix wave, R13).
+                        let access_token = self
+                            .za_stream_admit(access_token.without_session_keys(), session.remote_ip)
+                            .await?
+                            .assert_allows_oauth_scopes(OAuthScopes::INTEROPERABLE)?;
                         return self
-                            .upgrade_websocket_connection(
-                                req,
-                                access_token.without_session_keys(),
-                                epoch,
-                                session,
-                            )
+                            .upgrade_websocket_connection(req, access_token, epoch, session)
                             .await;
                     }
                     ("session", &Method::GET) => {
@@ -425,7 +493,8 @@ impl ParseHttp for Server {
                             "DAV",
                             concat!(
                                 "1, 2, 3, access-control, extended-mkcol, calendar-access, ",
-                                "calendar-auto-schedule, calendar-no-timezone, addressbook"
+                                "calendar-auto-schedule, calendar-no-timezone, calendar-availability, ",
+                                "inbox-availability, addressbook"
                             ),
                         )
                         .with_header(
@@ -744,8 +813,56 @@ impl ParseHttp for Server {
                         .with_no_store());
                 }
             }
-            "autodiscover" | "Autodiscover" | "AutoDiscover" => {
+            segment
+                if matches!(segment, "autodiscover" | "Autodiscover" | "AutoDiscover")
+                    || (is_exchange_enabled(&self.core)
+                        && segment.eq_ignore_ascii_case("autodiscover")) =>
+            {
                 let document_name = path.next().unwrap_or_default();
+                #[cfg(feature = "exchange")]
+                if self.core.exchange.enabled
+                    && let Some(document) = AutodiscoverDocument::parse(document_name)
+                    && document.is_routed(req.method())
+                {
+                    let challenge = AuthChallenge::exchange(req.authorization());
+                    let resource_metadata = (challenge != AuthChallenge::Basic).then(|| {
+                        resource_metadata_url(
+                            self,
+                            request_origin(&req, &session),
+                            req.uri().path(),
+                        )
+                    });
+                    let result = async {
+                        let (_in_flight, access_token) = if req.authorization().is_some() {
+                            let HttpAuthenticated {
+                                in_flight,
+                                access_token,
+                                ..
+                            } = self.authenticate_headers(&req, &session).await?;
+                            (in_flight, Some(access_token))
+                        } else {
+                            self.is_http_anonymous_request_allowed(session.remote_ip)
+                                .await?;
+                            (None, None)
+                        };
+                        self.handle_exchange_autodiscover(req, document, access_token, &session)
+                            .await
+                    }
+                    .await;
+                    return Ok(match result {
+                        Ok(response) => response,
+                        Err(err) => {
+                            let response = AUTODISCOVER_CAPABILITY_HEADERS.iter().fold(
+                                err.into_http_response(challenge, || {
+                                    resource_metadata.unwrap_or_default()
+                                }),
+                                |response, (name, value)| response.with_header(*name, *value),
+                            );
+                            trc::error!(err.span_id(session.session_id));
+                            response
+                        }
+                    });
+                }
                 if req.method() == Method::POST
                     && document_name.eq_ignore_ascii_case("autodiscover.xml")
                 {
@@ -803,7 +920,8 @@ impl ParseHttp for Server {
                     }
                     "ready" => {
                         return Ok(JsonProblemResponse({
-                            if !self.core.storage.data.is_none() {
+                            let data = &self.core.storage.data;
+                            if data.is_active() && data.is_responsive() {
                                 StatusCode::OK
                             } else {
                                 StatusCode::SERVICE_UNAVAILABLE
@@ -914,6 +1032,37 @@ impl ParseHttp for Server {
                     .with_binary_body(LOGIN_PAGE));
             }
             external => {
+                #[cfg(feature = "exchange")]
+                if let Some(endpoint) = self.core.exchange.endpoint(external) {
+                    let HttpAuthenticated {
+                        in_flight: _in_flight,
+                        access_token,
+                        ..
+                    } = match self.authenticate_headers(&req, &session).await {
+                        Ok(authenticated) => authenticated,
+                        Err(err) => {
+                            let response = err.into_http_response(
+                                AuthChallenge::exchange(req.authorization()),
+                                || {
+                                    resource_metadata_url(
+                                        self,
+                                        request_origin(&req, &session),
+                                        req.uri().path(),
+                                    )
+                                },
+                            );
+                            trc::error!(err.span_id(session.session_id));
+                            return Ok(response);
+                        }
+                    };
+                    return Box::pin(self.handle_exchange_request(
+                        req,
+                        endpoint,
+                        access_token,
+                        &session,
+                    ))
+                    .await;
+                }
                 if path.next().is_none() {
                     if let Some((content_type, body)) = external
                         .strip_prefix(UI_ASSET_PREFIX)
@@ -933,7 +1082,7 @@ impl ParseHttp for Server {
                             .with_binary_body(*body));
                     } else if !external.is_empty() {
                         if !self.inner.data.applications.has_prefix(external)
-                            && ban_scanned_path(self, req.uri().path(), &session).await?
+                            && self.ban_scanned_path(&req, &session).await?
                         {
                             return Err(trc::ResourceEvent::NotFound.into_err());
                         }
@@ -982,35 +1131,48 @@ impl ParseHttp for Server {
         }
 
         // Block dangerous URLs
-        ban_scanned_path(self, req.uri().path(), &session).await?;
+        self.ban_scanned_path(&req, &session).await?;
 
         Err(trc::ResourceEvent::NotFound.into_err())
     }
-}
 
-async fn ban_scanned_path(
-    server: &Server,
-    path: &str,
-    session: &HttpSessionData,
-) -> trc::Result<bool> {
-    let banned = server.is_http_banned_path(path, session.remote_ip).await?;
-    if banned {
-        trc::event!(
-            Security(SecurityEvent::ScanBan),
-            SpanId = session.session_id,
-            RemoteIp = session.remote_ip,
-            Path = CompactString::from(path),
-        );
+    async fn ban_scanned_path(
+        &self,
+        req: &HttpRequest,
+        session: &HttpSessionData,
+    ) -> trc::Result<bool> {
+        if req
+            .headers()
+            .get("sec-fetch-site")
+            .is_some_and(|site| hashify::set!(site.as_bytes(), "cross-site", "same-site"))
+        {
+            return Ok(false);
+        }
+        let path = req.uri().path();
+        let banned = self.is_http_banned_path(path, session.remote_ip).await?;
+        if banned {
+            trc::event!(
+                Security(SecurityEvent::ScanBan),
+                SpanId = session.session_id,
+                RemoteIp = session.remote_ip,
+                Path = CompactString::from(path),
+            );
+        }
+        Ok(banned)
     }
-    Ok(banned)
 }
 
 async fn handle_session<T: SessionStream>(inner: Arc<Inner>, session: SessionData<T>) {
     let is_tls = session.stream.is_tls();
+    #[cfg(feature = "exchange")]
+    let title_case_headers = inner.shared_core.load().exchange.enabled;
+    #[cfg(not(feature = "exchange"))]
+    let title_case_headers = false;
 
     if let Err(http_err) = http1::Builder::new()
         .timer(TokioTimer::new())
         .keep_alive(true)
+        .title_case_headers(title_case_headers)
         .serve_connection(
             TokioIo::new(InFlightStream::new(session.stream, session.in_flight)),
             service_fn(|req: hyper::Request<body::Incoming>| {
@@ -1256,6 +1418,16 @@ fn za_keyless_response() -> HttpResponse {
     RequestError::blank(StatusCode::FORBIDDEN.as_u16(), "Forbidden", ZA_MAIL_KEYLESS)
         .into_http_response()
         .with_untraced_body()
+}
+
+/// Ruling R30 for a download, whole or ranged: the keyless refusal becomes
+/// `za_keyless_response`, any other error is returned as it is.
+fn za_keyless_or<T>(result: trc::Result<T>) -> trc::Result<Result<T, HttpResponse>> {
+    match result {
+        Ok(value) => Ok(Ok(value)),
+        Err(err) if za_is_keyless_refusal(&err) => Ok(Err(za_keyless_response())),
+        Err(err) => Err(err),
+    }
 }
 
 const PACC_HOST_PREFIX: &str = "ua-auto-config.";

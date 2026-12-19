@@ -5,6 +5,7 @@
 
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -86,7 +87,10 @@ class ReleaseMetadata(unittest.TestCase):
         )
         self.assertEqual(self.metadata()["STALWART_FORK_VERSION"], VERSION)
         manifest.write_text((ROOT / "crates/main/Cargo.toml").read_text())
-        self.assertEqual(self.metadata()["STALWART_FORK_VERSION"], VERSION)
+        release = ROOT / "fork-release.toml"
+        shutil.copyfile(release, self.root / release.name)
+        versions = re.findall(r'^ *version *= *"([^"\r\n]+)" *$', release.read_text(), re.MULTILINE)
+        self.assertEqual([self.metadata()["STALWART_FORK_VERSION"]], versions)
 
     def test_archive_has_explicit_unknown_and_prerelease_identity(self):
         metadata = self.metadata()

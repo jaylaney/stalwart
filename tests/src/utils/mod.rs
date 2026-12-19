@@ -14,6 +14,7 @@ pub mod imap;
 pub mod jmap;
 pub mod milter;
 pub mod oauth;
+pub mod passkey;
 pub mod pop3;
 pub mod push;
 pub mod registry;

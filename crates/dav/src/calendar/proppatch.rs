@@ -35,8 +35,10 @@ use dav_proto::{
 use groupware::{
     cache::GroupwareCache,
     calendar::{
-        Calendar, CalendarEvent, CalendarEventContent, SupportedComponent, Timezone,
+        Calendar, CalendarEvent, CalendarEventContent, MAX_SORT_ORDER, SupportedComponent,
+        Timezone,
         alerts::{CalendarAlarmsReschedule, CalendarSettings},
+        color::CssColor,
         privacy::EventViewer,
         seal::{
             ZaContainerOf, ZaEvent, calendar_view_in_domain, event_pairs_in_domain,
@@ -128,9 +130,25 @@ impl CalendarPropPatchRequestHandler for Server {
 
         // Verify ACL
         let is_owner = access_token.is_member(account_id);
+        let is_personal = request.ops.iter().all(|op| {
+            matches!(
+                op,
+                PropertyUpdateOp::Set(DavPropertyValue {
+                    property: DavProperty::CalDav(
+                        CalDavProperty::CalendarColor | CalDavProperty::CalendarOrder
+                    ),
+                    ..
+                }) | PropertyUpdateOp::Remove(DavProperty::CalDav(
+                    CalDavProperty::CalendarColor | CalDavProperty::CalendarOrder
+                ))
+            )
+        });
         if !is_owner {
             let (acl, document_id) = if resource.is_container() {
-                (Acl::Modify, resource.document_id())
+                (
+                    if is_personal { Acl::Read } else { Acl::Modify },
+                    resource.document_id(),
+                )
             } else {
                 assert_event_privacy_access(
                     resource.resource.event_flags(),
@@ -175,7 +193,9 @@ impl CalendarPropPatchRequestHandler for Server {
                 access_token,
                 account_id,
                 document_id,
-                Bitmap::new().with_item(Acl::Modify),
+                // The 1.2.3 upgrade: the grantee's own colour and order need
+                // `Read`, as upstream's check above.
+                Bitmap::new().with_item(if is_personal { Acl::Read } else { Acl::Modify }),
             )
             .await
             .map_err(|error| za_calendar_error(error, account_id, document_id))?
@@ -575,10 +595,12 @@ impl CalendarPropPatchRequestHandler for Server {
         }
 
         if headers.ret != Return::Minimal || !is_success {
+            let namespaces = items.namespaces();
             Ok(HttpResponse::new(StatusCode::MULTI_STATUS)
                 .with_xml_body(
                     MultiStatus::new(vec![Response::new_propstat(uri, items.build())])
                         .with_namespace(Namespace::CalDav)
+                        .with_namespaces(namespaces)
                         .to_string(),
                 )
                 .with_etag(etag))
@@ -660,6 +682,38 @@ impl CalendarPropPatchRequestHandler for Server {
                         );
                     }
                 }
+                (DavProperty::CalDav(CalDavProperty::CalendarColor), DavValue::String(color)) => {
+                    if let Some(rgb) = CssColor::parse_rgb(&color) {
+                        calendar.preferences_mut(personal_id).color =
+                            Some(CssColor::Rgb(rgb).to_string());
+                        items.insert_ok(property.property);
+                    } else {
+                        items.insert_error_with_description(
+                            property.property,
+                            StatusCode::CONFLICT,
+                            "Invalid color",
+                        );
+                    }
+                }
+                (DavProperty::CalDav(CalDavProperty::CalendarColor), DavValue::Null) => {
+                    calendar.preferences_mut(personal_id).color = None;
+                    items.insert_ok(property.property);
+                }
+                (DavProperty::CalDav(CalDavProperty::CalendarOrder), DavValue::Uint64(order)) => {
+                    if let Some(order) = u32::try_from(order)
+                        .ok()
+                        .filter(|order| *order < MAX_SORT_ORDER)
+                    {
+                        calendar.preferences_mut(personal_id).sort_order = order;
+                        items.insert_ok(property.property);
+                    } else {
+                        items.insert_error_with_description(
+                            property.property,
+                            StatusCode::CONFLICT,
+                            "Invalid calendar order",
+                        );
+                    }
+                }
                 (DavProperty::WebDav(WebDavProperty::CreationDate), DavValue::Timestamp(dt)) => {
                     calendar.created = dt;
                     items.insert_ok(property.property);
@@ -691,7 +745,8 @@ impl CalendarPropPatchRequestHandler for Server {
                             components
                                 .0
                                 .into_iter()
-                                .map(|v| SupportedComponent::from(v.0)),
+                                .map(|v| SupportedComponent::from(v.0))
+                                .filter(SupportedComponent::is_storable),
                         )
                         .into_inner();
                         if calendar.supported_components != 0 {
@@ -803,6 +858,14 @@ fn remove_calendar_properties(
             DavProperty::CalDav(CalDavProperty::CalendarTimezone)
             | DavProperty::CalDav(CalDavProperty::TimezoneId) => {
                 calendar.preferences_mut(personal_id).time_zone = Timezone::Default;
+                items.insert_ok(property);
+            }
+            DavProperty::CalDav(CalDavProperty::CalendarColor) => {
+                calendar.preferences_mut(personal_id).color = None;
+                items.insert_ok(property);
+            }
+            DavProperty::CalDav(CalDavProperty::CalendarOrder) => {
+                calendar.preferences_mut(personal_id).sort_order = 0;
                 items.insert_ok(property);
             }
             _ => {
